@@ -5,6 +5,8 @@ import cn.hutool.core.util.ArrayUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.kitex.common.core.entity.BaseCore;
+import com.kitex.common.core.exception.CheckedException;
+import com.kitex.common.security.annotation.Inner;
 import com.kitex.common.core.entity.SearchPage;
 import com.kitex.common.core.util.R;
 import com.kitex.common.excel.annotation.ResponseExcel;
@@ -20,6 +22,7 @@ import com.kitex.mom.wms.vo.WmsInNoticeExcelVO;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import com.kitex.mom.wms.service.inNotice.WmsUnreceivedNoticeVoidService;
 import lombok.RequiredArgsConstructor;
 import org.springdoc.core.annotations.ParameterObject;
 import org.springframework.http.HttpHeaders;
@@ -39,6 +42,8 @@ import java.util.List;
 @Tag(description = "WmsProductInNoticeController", name = "成品入库通知单")
 @SecurityRequirement(name = HttpHeaders.AUTHORIZATION)
 public class WmsProductInNoticeController {
+
+    private final WmsUnreceivedNoticeVoidService unreceivedVoid;
 
     private final String billType = InBillTypeEnum.PRODUCT.getCode();
 
@@ -110,19 +115,44 @@ public class WmsProductInNoticeController {
     @PostMapping("/addInNotice")
 //	@PreAuthorize("@pms.hasPermission('wms_wmsInNotice_add')")
     public R save(@RequestBody WmsInNoticeEntity wmsInNotice) {
+        if ("mes_task".equals(wmsInNotice.getDocumentTable())
+                || StrUtil.startWith(wmsInNotice.getSourceRequestId(), "MES_TASK_IN_WMS")) {
+            throw new CheckedException("生产工单的成品通知须从 MES 完工入库发起");
+        }
         wmsInNotice.setBillType(billType);
         WmsInNoticeHandler handler = WmsInNoticeFactory.getHandler(billType);
         return R.ok(handler.saveDeep(wmsInNotice));
     }
 
-    /**
-     * 作废
-     */
+    /** MES 正向申请与撤销占用使用同一可信来源；手工通知仍走新增页面。 */
+    @Inner
+    @PostMapping("/internal/fromMes")
+    public R<Boolean> fromMes(@RequestBody WmsInNoticeEntity notice) {
+        requireMesOrder(notice);
+        return R.ok(WmsInNoticeFactory.getHandler(billType).saveDeep(notice));
+    }
+
+    /** 车间原命令发送结果未知时，核实同一张已登记的成品通知。 */
+    @Inner
+    @PostMapping("/internal/fromMes/confirm-original")
+    public R<Boolean> confirmOriginal(@RequestBody WmsInNoticeEntity notice) {
+        requireMesOrder(notice);
+        return R.ok(WmsInNoticeFactory.getHandler(billType).confirmOriginal(notice));
+    }
+
+    private void requireMesOrder(WmsInNoticeEntity notice) {
+        if (!billType.equals(notice.getBillType()) || !"mes_task".equals(notice.getDocumentTable())
+                || notice.getDocumentId() == null || notice.getDocumentId() <= 0) {
+            throw new CheckedException("MES 成品通知缺少原工单身份");
+        }
+    }
+
+    /** 作废原仓通知并尝试回写。未取得确认时返回 PENDING，原号保留供后台或岗位重试。 */
     @GetMapping("/voidObj")
     public R voidObj(@RequestParam Long id) {
         WmsInNoticeHandler handler = WmsInNoticeFactory.getHandler(billType);
-        handler.voidObjs(id);
-        return R.ok();
+        handler.voidObjs(id, billType);
+        return R.ok(unreceivedVoid.dispatch(id), null);
     }
 
     /**

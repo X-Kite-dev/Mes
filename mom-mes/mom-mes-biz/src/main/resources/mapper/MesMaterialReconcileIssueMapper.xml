@@ -39,7 +39,7 @@
               FROM mes_warehouse_live_stock
               WHERE del_flag = '0' AND reservation_no IS NOT NULL AND reservation_no != ''
               UNION ALL
-              SELECT reservation_no, requirement_mat_code, mat_code, 0, 0, 0, 0, COALESCE (feed_num, 0), COALESCE (used_num, 0), 0, 0
+              SELECT reservation_no, requirement_mat_code, mat_code, 0, 0, 0, 0, COALESCE (feed_num, 0) - mom_mes.mom_feed_withdrawn_426(tenant_id,factory_code,id), COALESCE (used_num, 0), 0, 0
               FROM mes_warehouse_feed
               WHERE del_flag = '0' AND reservation_no IS NOT NULL AND reservation_no != ''
               UNION ALL

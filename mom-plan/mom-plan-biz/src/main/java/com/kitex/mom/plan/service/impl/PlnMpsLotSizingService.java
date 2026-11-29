@@ -1,12 +1,14 @@
 package com.kitex.mom.plan.service.impl;
 
 import cn.hutool.core.util.StrUtil;
+import cn.hutool.json.JSONUtil;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.util.R;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.mom.mdm.dto.MdmProductionLotPolicyCatalogDTO;
 import com.kitex.mom.mdm.dto.MdmProductionLotPolicyCatalogQueryDTO;
 import com.kitex.mom.mdm.entity.MdmProductionLotPolicyEntity;
+import com.kitex.mom.mdm.enums.MaterialInboundAllocationMode;
 import com.kitex.mom.mdm.feign.RemoteMdmProductionLotPolicyService;
 import com.kitex.mom.plan.entity.PlnMpsLineEntity;
 import lombok.RequiredArgsConstructor;
@@ -14,14 +16,13 @@ import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.*;
 
 /**
  * MPS生产批量策略解析与数量约束。
  *
- * <p>没有配置正式策略的产品保持原有精确需求量逻辑；一旦存在ACTIVE策略，候选桶就必须
+ * <p>所有候选桶均须满足物料整件或可分割的计量口径；存在 ACTIVE 策略时，还必须
  * 同时满足最小、最大和整批倍数。MDM不可用、目录冲突或策略内容不合法时故障关闭。</p>
  */
 @Service
@@ -32,12 +33,15 @@ public class PlnMpsLotSizingService {
     private static final int MAX_BATCHES = 500;
     private final RemoteMdmProductionLotPolicyService policyService;
 
+    private final PlnBatchMaterialQuantities materialQuantities;
+
+    /** 读取当前组织的物料计量口径和有效批量版本，生成预览、提交及复核共用的证据。 */
     public Catalog load(String factoryCode, Collection<String> productCodes) {
-        List<String> products = productCodes == null ? List.of() : productCodes.stream()
-                .filter(StrUtil::isNotBlank).map(String::trim).distinct().sorted().toList();
-        if (StrUtil.isBlank(factoryCode) || products.isEmpty()) {
+        if (StrUtil.isBlank(factoryCode) || productCodes == null || productCodes.isEmpty()
+                || productCodes.stream().anyMatch(code -> StrUtil.isBlank(code) || !code.equals(code.trim()))) {
             throw new CheckedException("生产批量策略查询缺少工厂或产品范围");
         }
+        List<String> products = productCodes.stream().distinct().sorted().toList();
         if (products.size() > MAX_BATCHES) {
             throw new CheckedException("生产批量策略单次查询最多500个产品");
         }
@@ -59,8 +63,17 @@ public class PlnMpsLotSizingService {
         List<String> missing = response.getData().getProductsWithoutPolicy();
         // 缺失集合也是权威事实，不能把返回半份目录当作“其余产品未配置”后绕过正式约束。
         requireCompleteCatalog(factoryCode, products, policies, missing, effective);
+        var modes = materialQuantities.load(factoryCode, products);
+        List<String> wholeProducts = products.stream()
+                .filter(code -> modes.get(code) == MaterialInboundAllocationMode.WHOLE_IN_ORDER)
+                .toList();
+        String fingerprint = response.getData().getEvidenceFingerprint();
+        // 全部可分割时仍可复核旧候选。任一产品改为整件后，原冻结依据即失效。
+        if (!wholeProducts.isEmpty()) {
+            fingerprint = PlnMpsExecutionEvidenceReader.hash(JSONUtil.toJsonStr(List.of(fingerprint, wholeProducts)));
+        }
         return new Catalog(Collections.unmodifiableMap(policies), List.copyOf(missing),
-                response.getData().getEvidenceFingerprint());
+                Set.copyOf(wholeProducts), fingerprint);
     }
 
     /**
@@ -71,10 +84,10 @@ public class PlnMpsLotSizingService {
         List<String> violations = new ArrayList<>();
         for (PlnMpsLineEntity line : lines) {
             MdmProductionLotPolicyEntity policy = catalog.policies.get(line.getProductCode());
-            if (policy == null) continue;
-            String violation = violation(line.getPlanQuantity(), policy);
+            String violation = violation(line.getPlanQuantity(), policy, catalog.whole(line.getProductCode()));
             if (violation != null) {
-                violations.add(line.getDemandNo() + "#" + line.getBucketNo() + "：" + violation);
+                violations.add(line.getDemandNo() + "#" + line.getBucketNo() + " 物料[" + line.getProductCode()
+                        + "] 计划日 " + line.getPlannedDate() + "：" + violation);
             }
         }
         if (!violations.isEmpty()) {
@@ -83,8 +96,17 @@ public class PlnMpsLotSizingService {
         return catalog;
     }
 
-    public String violation(BigDecimal quantity, MdmProductionLotPolicyEntity policy) {
-        if (quantity == null || quantity.signum() <= 0) return "批量必须大于0";
+    /** 核验单个候选时间桶。整件限制在没有独立批量策略时同样生效。 */
+    String violation(BigDecimal quantity, MdmProductionLotPolicyEntity policy, boolean whole) {
+        if (quantity == null || quantity.signum() <= 0) {
+            return "批量必须大于0";
+        }
+        if (whole && quantity.stripTrailingZeros().scale() > 0) {
+            return "数量" + text(quantity) + "含小数，整件物料须按整数编制";
+        }
+        if (policy == null) {
+            return null;
+        }
         if (quantity.compareTo(policy.getMinimumBatchQuantity()) < 0) {
             return "数量" + text(quantity) + "小于最小批量" + text(policy.getMinimumBatchQuantity());
         }
@@ -98,115 +120,23 @@ public class PlnMpsLotSizingService {
     }
 
     /**
-     * 在日容量上限内选取一个合法批量，并保证余量存在完整的合法批次数量解。
-     *
-     * <p>只检查“余量不少于最小批量”不够。例如最小60、最大70，余量90仍然不可拆分。
-     * 本方法按后续批次数求出本次批量的可行区间，优先靠近经济批量，再以较大批量打破平局。</p>
+     * 从正式批量上下限和物料口径推导可用批量。没有可执行批量时仍保留上下限供计划员诊断。
+     * 没有正式策略时最大值取本次需求量，允许在窗口内按可用产能拆分。
      */
-    public BigDecimal allocatable(BigDecimal quantityLeft, BigDecimal capacityQuantity,
-                                  MdmProductionLotPolicyEntity policy) {
-        if (quantityLeft == null || capacityQuantity == null
-                || quantityLeft.signum() <= 0 || capacityQuantity.signum() <= 0) {
-            return BigDecimal.ZERO.setScale(SCALE);
+    PlnMpsLotRange range(BigDecimal quantity, MdmProductionLotPolicyEntity policy, boolean whole) {
+        BigDecimal multiple = policy == null ? BigDecimal.ONE.scaleByPowerOfTen(-SCALE) : policy.getBatchMultiple();
+        BigDecimal step = multiple;
+        if (whole) {
+            // 倍数约分为 a/b，整件与该倍数的最小公共步长为 a。例如 1.5 件的合法整件批量是 3、6……
+            BigDecimal exact = multiple.stripTrailingZeros();
+            BigInteger divisor = BigInteger.TEN.pow(Math.max(0, exact.scale()));
+            BigInteger numerator = exact.multiply(new BigDecimal(divisor)).toBigIntegerExact();
+            step = new BigDecimal(numerator.divide(numerator.gcd(divisor)));
         }
-        if (policy == null) {
-            return quantityLeft.min(capacityQuantity).setScale(SCALE, RoundingMode.DOWN);
-        }
-        requireValidPolicy(policy);
-        if (quantityLeft.compareTo(policy.getMinimumBatchQuantity()) < 0
-                || quantityLeft.remainder(policy.getBatchMultiple()).compareTo(BigDecimal.ZERO) != 0) {
-            return BigDecimal.ZERO.setScale(SCALE);
-        }
-        BigDecimal multiple = policy.getBatchMultiple();
-        BigInteger total = units(quantityLeft, multiple);
-        BigInteger minimum = units(policy.getMinimumBatchQuantity(), multiple);
-        BigInteger maximum = units(policy.getMaximumBatchQuantity(), multiple);
-        BigInteger economic = units(policy.getEconomicBatchQuantity(), multiple);
-        BigInteger ceiling = capacityQuantity.divide(multiple, 0, RoundingMode.DOWN)
-                .toBigIntegerExact().min(maximum).min(total);
-        if (ceiling.compareTo(minimum) < 0) {
-            return BigDecimal.ZERO.setScale(SCALE);
-        }
-        if (total.compareTo(ceiling) <= 0) {
-            return quantityLeft.setScale(SCALE, RoundingMode.UNNECESSARY);
-        }
-        BigInteger firstCount = ceilDivide(total.subtract(ceiling), maximum);
-        BigInteger lastCount = total.subtract(minimum).divide(minimum).min(BigInteger.valueOf(MAX_BATCHES - 1));
-        if (firstCount.compareTo(BigInteger.valueOf(MAX_BATCHES - 1)) > 0) {
-            throw new CheckedException("需求至少需要超过500个合法批次，请缩小本次MPS编制范围");
-        }
-        BigInteger best = null;
-        BigInteger bestDistance = null;
-        for (int count = firstCount.intValueExact(); count <= lastCount.intValueExact(); count++) {
-            BigInteger remainingBatches = BigInteger.valueOf(count);
-            BigInteger lower = minimum.max(total.subtract(maximum.multiply(remainingBatches)));
-            BigInteger upper = ceiling.min(total.subtract(minimum.multiply(remainingBatches)));
-            if (lower.compareTo(upper) > 0) {
-                continue;
-            }
-            BigInteger candidate = economic.max(lower).min(upper);
-            BigInteger distance = candidate.subtract(economic).abs();
-            if (best == null || distance.compareTo(bestDistance) < 0
-                    || (distance.equals(bestDistance) && candidate.compareTo(best) > 0)) {
-                best = candidate;
-                bestDistance = distance;
-            }
-        }
-        return best == null ? BigDecimal.ZERO.setScale(SCALE)
-                : multiple.multiply(new BigDecimal(best)).setScale(SCALE, RoundingMode.UNNECESSARY);
-    }
-
-    /**
-     * 将需求总量确定性拆成合法生产批次，不改变总量。
-     *
-     * <p>该方法不依赖RCCP，用于尚未启用粗能力控制的工厂先完成生产批量整形；
-     * 总量小于最小批量或不满足整批倍数时没有守恒解，返回空集合交由上层明确阻断。</p>
-     */
-    public List<BigDecimal> split(BigDecimal totalQuantity, MdmProductionLotPolicyEntity policy) {
-        requireValidPolicy(policy);
-        if (totalQuantity == null || totalQuantity.compareTo(policy.getMinimumBatchQuantity()) < 0
-                || totalQuantity.remainder(policy.getBatchMultiple()).signum() != 0) {
-            return List.of();
-        }
-        BigDecimal multiple = policy.getBatchMultiple();
-        BigInteger total = units(totalQuantity, multiple);
-        BigInteger minimum = units(policy.getMinimumBatchQuantity(), multiple);
-        BigInteger maximum = units(policy.getMaximumBatchQuantity(), multiple);
-        BigInteger economic = units(policy.getEconomicBatchQuantity(), multiple);
-        BigInteger least = ceilDivide(total, maximum);
-        BigInteger most = total.divide(minimum);
-        if (least.compareTo(most) > 0) {
-            return List.of();
-        }
-        if (least.compareTo(BigInteger.valueOf(MAX_BATCHES)) > 0) {
-            throw new CheckedException("需求至少需要" + least + "个合法批次，超过单个MPS版本500桶限制");
-        }
-        // 先选择经济批量附近的可行批次数，避免贪心拆分在最后一批才发现不可守恒。
-        BigInteger preferred = new BigDecimal(total).divide(new BigDecimal(economic), 0, RoundingMode.HALF_UP)
-                .toBigIntegerExact();
-        int count = preferred.max(least).min(most.min(BigInteger.valueOf(MAX_BATCHES))).intValueExact();
-        List<BigDecimal> result = new ArrayList<>(count);
-        BigInteger remaining = total;
-        for (int left = count; left > 0; left--) {
-            BigInteger following = BigInteger.valueOf(left - 1L);
-            BigInteger lower = minimum.max(remaining.subtract(maximum.multiply(following)));
-            BigInteger upper = maximum.min(remaining.subtract(minimum.multiply(following)));
-            BigInteger quantity = economic.max(lower).min(upper);
-            result.add(multiple.multiply(new BigDecimal(quantity)).setScale(SCALE, RoundingMode.UNNECESSARY));
-            remaining = remaining.subtract(quantity);
-        }
-        return List.copyOf(result);
-    }
-
-    /**
-     * 换算为整批单位，所有可行区间运算保持整数精确性。
-     */
-    private BigInteger units(BigDecimal quantity, BigDecimal multiple) {
-        return quantity.divide(multiple, 0, RoundingMode.UNNECESSARY).toBigIntegerExact();
-    }
-
-    private BigInteger ceilDivide(BigInteger quantity, BigInteger divisor) {
-        return quantity.add(divisor).subtract(BigInteger.ONE).divide(divisor);
+        BigDecimal minimum = policy == null ? step : policy.getMinimumBatchQuantity();
+        BigDecimal maximum = policy == null ? quantity : policy.getMaximumBatchQuantity();
+        BigDecimal economic = policy == null ? quantity : policy.getEconomicBatchQuantity();
+        return new PlnMpsLotRange(step, minimum, maximum, economic);
     }
 
     private void requireCompleteCatalog(String factory, List<String> products,
@@ -264,6 +194,11 @@ public class PlnMpsLotSizingService {
 
     public record Catalog(Map<String, MdmProductionLotPolicyEntity> policies,
                           List<String> productsWithoutPolicy,
-                          String evidenceFingerprint) {
+                          Set<String> wholeProducts, String evidenceFingerprint) {
+
+        /** 产品范围在目录加载时已核全，此集合仅索引其中按整件执行的物料。 */
+        boolean whole(String product) {
+            return wholeProducts.contains(product);
+        }
     }
 }

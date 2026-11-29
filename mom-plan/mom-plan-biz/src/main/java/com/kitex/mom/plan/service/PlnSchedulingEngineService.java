@@ -77,6 +77,15 @@ public interface PlnSchedulingEngineService {
     List<PlnApsMesDispatchDTO.MesOrderReceipt> issueToMesWithReceipts(PlnIssueModuleDTO command);
 
     /**
+     * 续办已领取过的原下达单。调用方须锁定原单并核验发布时冻结的下达单元。
+     * 生产中的来源先核对原工单，拆批只能补发有同一来源排产回传佐证的其余锁定批次。
+     *
+     * @param command 原下达单冻结的来源计划及车间
+     * @return 按原批次顺序排列的 MES 工单回执
+     */
+    List<PlnApsMesDispatchDTO.MesOrderReceipt> resumeMesDispatch(PlnIssueModuleDTO command);
+
+    /**
      * 根据产品产率和工作日历，计算从指定开始日起的排产结束日期。
      * 无工艺路线或产率为 0 时降级返回 startDate（单日兜底）。
      *

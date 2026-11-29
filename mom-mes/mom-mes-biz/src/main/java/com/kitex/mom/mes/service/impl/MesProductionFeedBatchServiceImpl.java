@@ -201,11 +201,7 @@ public class MesProductionFeedBatchServiceImpl
                     .eq(MesWarehouseFeedEntity::getTaskCode, task.getCode()).eq(MesWarehouseFeedEntity::getProduceTaskCode, arrange.getProduceTaskCode())
                     .eq(MesWarehouseFeedEntity::getArrangeCode, arrangeCode).eq(MesWarehouseFeedEntity::getFeedNum, consumption.getFeedNum())
                     .eq(MesWarehouseFeedEntity::getMatUnit, consumption.getMatUnit()).eq(MesWarehouseFeedEntity::getIsLock, false);
-            if (actual.getUsedNum() == null) {
-                update.isNull(MesWarehouseFeedEntity::getUsedNum);
-            } else {
-                update.eq(MesWarehouseFeedEntity::getUsedNum, consumption.getUsedBeforeNum());
-            }
+            update.eq(MesWarehouseFeedEntity::getUsedNum, consumption.getUsedBeforeNum());
             require(feeds.update(null, update.set(MesWarehouseFeedEntity::getUsedNum, consumption.getUsedAfterNum())) == 1,
                     "总投料实际CAS必要写失败");
             var savedFeed = feeds.selectById(actual.getId());

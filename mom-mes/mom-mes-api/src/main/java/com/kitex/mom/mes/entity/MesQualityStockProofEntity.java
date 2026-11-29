@@ -19,6 +19,9 @@ import java.math.BigDecimal;
 @EqualsAndHashCode(callSuper = true)
 public class MesQualityStockProofEntity extends BaseEntity<MesQualityStockProofEntity> {
     private String factoryCode;
+    /** 实际驱动本次转换的质检事件主键，非事件驱动或历史证据为空。 */
+    @JsonSerialize(using = ToStringSerializer.class)
+    private Long inspectionEventId;
     private String proofVersion;
     private String produceTaskCode;
     @JsonSerialize(using = ToStringSerializer.class)

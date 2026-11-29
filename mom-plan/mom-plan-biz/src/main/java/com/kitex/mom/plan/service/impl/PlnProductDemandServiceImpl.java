@@ -1008,7 +1008,7 @@ public class PlnProductDemandServiceImpl extends ServiceImpl<PlnProductDemandMap
             if (plnProductDemandEntities.stream().anyMatch(supplementPlanning::isStaged))
                 throw new CheckedException("补产未形成可下达MRP结果，请检查BOM和物料属性");
             formalPlanningGate.revalidate(planningPolicy);
-            return R.ok();
+            return R.ok("本次未生成物料需求行，计划需求仍为已接收");
         }
         applySubstituteSuggestions(completableFutures, usableStockMap, physicalStockMap,
                 stockRowsByMaterial, materialMap);
@@ -1035,7 +1035,7 @@ public class PlnProductDemandServiceImpl extends ServiceImpl<PlnProductDemandMap
                             .filter(row -> Objects.equals(row.getPlanDemandNo(), demand.getDemandNo())).toList(),
                     sourceBuckets.getOrDefault(demand.getId(), List.of()));
         }
-        return R.ok();
+        return R.ok("本次生成 " + completableFutures.size() + " 行 MRP 结果");
     }
 
     /**
@@ -1055,7 +1055,7 @@ public class PlnProductDemandServiceImpl extends ServiceImpl<PlnProductDemandMap
                                                     AtomicInteger stockAllocationSequence,
                                                     AtomicReference<String> errorMsg) {
         if (CollUtil.isEmpty(bomData) || bomData.size() == 1) {
-            errorMsg.set(String.format("客户订单号【%s】产品名称【%s】产品编码【%s】没有BOM信息",
+            errorMsg.set(String.format("计划需求号【%s】产品名称【%s】产品编码【%s】没有BOM信息",
                     plnProductDemandEntity.getDemandNo(), plnProductDemandEntity.getProductName(), plnProductDemandEntity.getProductCode()));
             return new ArrayList<>();
         }
@@ -1744,11 +1744,13 @@ public class PlnProductDemandServiceImpl extends ServiceImpl<PlnProductDemandMap
 
     private String complianceMessage(MdmBomSubstituteOptionDTO option, String customerCode, LocalDate requiredDate) {
         LocalDate validationDate = requiredDate.isAfter(LocalDate.now()) ? requiredDate : LocalDate.now();
+        // 早期 BOM 仅保存替代料编码，未限定供应商。指定供应商的策略仍须逐项核对有效认证。
+        List<String> suppliers = Optional.ofNullable(option.getCertifiedSupplierCodes()).orElseGet(List::of);
         if (CollUtil.isNotEmpty(option.getApplicableCustomerCodes())
                 && !option.getApplicableCustomerCodes().contains(customerCode)) {
             return "当前客户不在BOM替代授权范围";
         }
-        if (CollUtil.isNotEmpty(option.getCertifiedSupplierCodes())
+        if (!suppliers.isEmpty()
                 && (StrUtil.isBlank(option.getSupplierCertificateRef()) || option.getSupplierCertificateValidEnd() == null)) {
             return "供应商认证依据不完整";
         }
@@ -1762,7 +1764,7 @@ public class PlnProductDemandServiceImpl extends ServiceImpl<PlnProductDemandMap
                         && !hasCurrentAuthorization("CUSTOMER_APPROVAL", option.getSubstituteCode(), customerCode, validationDate)) {
                     return "客户替代批准已暂停、撤销或在需求日期前失效";
                 }
-                for (String supplierCode : option.getCertifiedSupplierCodes()) {
+                for (String supplierCode : suppliers) {
                     if (!hasCurrentAuthorization("SUPPLIER_CERTIFICATION", option.getSubstituteCode(), supplierCode, validationDate)) {
                         return "供应商[" + supplierCode + "]认证已暂停、撤销或在需求日期前失效";
                     }
@@ -1786,7 +1788,10 @@ public class PlnProductDemandServiceImpl extends ServiceImpl<PlnProductDemandMap
     private boolean hasCurrentAuthorization(String type, String materialCode, String partnerCode, LocalDate bizDate) {
         R<List<MdmMaterialAuthorizationEntity>> response = remoteMaterialAuthorizationService.active(
                 type, materialCode, partnerCode, bizDate);
-        return response != null && response.isOk() && CollUtil.isNotEmpty(response.getData());
+        if (response == null || !response.isOk() || response.getData() == null) {
+            throw new CheckedException("替代料授权台账未返回有效查询结果");
+        }
+        return !response.getData().isEmpty();
     }
 
     private boolean isCompliantStock(WmsLiveStockEntity stock, MdmBomSubstituteOptionDTO option) {

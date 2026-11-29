@@ -1,5 +1,6 @@
 package com.kitex.mom.mes.service.impl;
 
+import cn.hutool.core.util.StrUtil;
 import cn.hutool.core.bean.BeanUtil;
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -22,6 +23,7 @@ import com.kitex.mom.mes.mapper.MesDispatchCorrectionMapper;
 import com.kitex.mom.mes.service.MesDispatchReturnService;
 import com.kitex.mom.mes.service.MesIdentifierBindingGroupService;
 import com.kitex.mom.mes.service.MesTaskArrangeService;
+import com.kitex.mom.mes.vo.MesDispatchAllocationVO.Worksite;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -65,6 +67,8 @@ public class MesDispatchCorrectionService {
 	private final MesExecutionCommandCancellationService cancellations;
 
 	private final RemoteClassesService shifts;
+
+	private final MesDispatchWorksites worksites;
 
 	/**
 	 * 兼容历史只读调用，缺少明确日期时只返回阻断，不能产生新修正事实。
@@ -275,9 +279,10 @@ public class MesDispatchCorrectionService {
 		} else if (!target.windowEnd().isAfter(now())) {
 			blockers.add("目标班次已结束，不能新增修正申请或批准；请重新选择未结束班次");
 		}
-		List<String> allowed = csv(produce.getWorksiteCodes());
+		var positions = worksites.eligible(worksites.load(task), produce);
+		var allowed = positions.stream().map(Worksite::code).toList();
 		if (selected.isEmpty() || !allowed.containsAll(selected)) {
-			blockers.add("目标工位不属于原工序授权候选");
+			blockers.add("目标工位当前不可派，请核对工厂建模、原工序候选及 APS 资源");
 		}
 		if (Objects.equals(targetShift, arrange.getShiftCode()) &&
 				new HashSet<>(selected).equals(new HashSet<>(csv(arrange.getWorksiteCodes())))) {
@@ -337,13 +342,10 @@ public class MesDispatchCorrectionService {
 			choice.setTargetShiftOccurrence(item);
 			return choice;
 		}).toList());
-		List<String> names = csv(produce.getWorksiteNames());
-		var choices = new ArrayList<MesDispatchCorrectionDTO.Choice>();
-		for (int i = 0; i < allowed.size(); i++) {
-			choices.add(new MesDispatchCorrectionDTO.Choice(allowed.get(i),
-					i < names.size() ? names.get(i) : allowed.get(i)));
-		}
-		preview.setCandidateWorksites(choices);
+		preview.setCandidateWorksites(positions.stream()
+				.map(site -> new MesDispatchCorrectionDTO.Choice(site.code(),
+						site.lineCode() + " / " + StrUtil.blankToDefault(site.name(), site.code())))
+				.toList());
 		var facts = new LinkedHashMap<String, Object>();
 		facts.put("contractVersion", MesDispatchCorrectionDTO.VERSION);
 		facts.put("arrange", arrange);

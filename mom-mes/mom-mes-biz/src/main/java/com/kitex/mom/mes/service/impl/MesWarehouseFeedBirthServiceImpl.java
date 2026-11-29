@@ -6,14 +6,17 @@ import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.util.SecurityUtils;
+import com.kitex.mom.mes.dto.MesWarehouseFeedBalanceDTO;
 import com.kitex.mom.mes.dto.MesWarehouseFeedBirthDTO;
 import com.kitex.mom.mes.dto.MesWarehouseStockOutReceiptDTO;
 import com.kitex.mom.mes.entity.*;
 import com.kitex.mom.mes.mapper.MesWarehouseFeedBirthLineMapper;
 import com.kitex.mom.mes.mapper.MesWarehouseFeedBirthMapper;
+import com.kitex.mom.mes.mapper.MesWarehouseFeedMapper;
 import com.kitex.mom.mes.service.MesWarehouseFeedBirthService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -36,6 +39,7 @@ public class MesWarehouseFeedBirthServiceImpl
     private static final int MAX_DOCUMENT = 16 * 1024 * 1024;
 
     private final MesWarehouseFeedBirthLineMapper lines;
+    private final MesWarehouseFeedMapper feeds;
     private final MesPhysicalTransformCodec codec;
     private final MesActualFactoryAccessService access;
 
@@ -95,6 +99,47 @@ public class MesWarehouseFeedBirthServiceImpl
             throw new CheckedException("原投料出生完整来源数量不守恒");
         return new MesWarehouseFeedBirthDTO("RECORDED", birth, children);
     }
+
+	/** {@inheritDoc} */
+	@Override
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesWarehouseFeedBirthDTO evidenceWithBalance(Long feedId) {
+		var original = evidence(feedId);
+		var feed = feeds.selectOne(new LambdaQueryWrapper<MesWarehouseFeedEntity>()
+				.select(MesWarehouseFeedEntity::getFeedNum, MesWarehouseFeedEntity::getUsedNum, MesWarehouseFeedEntity::getMatUnit, MesWarehouseFeedEntity::getWithdrawnNum)
+				.eq(MesWarehouseFeedEntity::getTenantId, TenantContextHolder.getTenantId())
+				.eq(MesWarehouseFeedEntity::getFactoryCode, access.require("read"))
+				.eq(MesWarehouseFeedEntity::getId, feedId));
+		Map<Long, BigDecimal> withdrawals = new LinkedHashMap<>();
+		for (var row : baseMapper.postedSources(TenantContextHolder.getTenantId(), access.require("read"), feedId)) {
+			withdrawals.put(row.outflowId(), row.quantity());
+		}
+		return new MesWarehouseFeedBirthDTO(original.status(), original.birth(), original.sources(), balance(feed, original, withdrawals));
+	}
+
+	/**
+	 * 已耗数量只记在投料行。即使全部消耗都出自同一来源，也不能超过该来源的投入量；
+	 * 同理，任一来源的未耗量既不能超过其投入量，也不能超过全行未耗量。
+	 */
+	private MesWarehouseFeedBalanceDTO balance(MesWarehouseFeedEntity feed, MesWarehouseFeedBirthDTO original, Map<Long, BigDecimal> withdrawals) {
+		String unit = feed == null ? null : feed.getMatUnit();
+		BigDecimal remaining = feed == null ? null : feed.remainingQuantity();
+		if (remaining == null) {
+			return new MesWarehouseFeedBalanceDTO(null, unit, Map.of());
+		}
+		var birth = original.birth();
+		if (birth != null && (!unit.equals(birth.getUnit()) || feed.getFeedNum().compareTo(birth.getQuantity()) != 0)) {
+			return new MesWarehouseFeedBalanceDTO(null, unit, Map.of());
+		}
+
+		BigDecimal used = feed.getUsedNum();
+		Map<String, MesWarehouseFeedBalanceDTO.Range> ranges = new LinkedHashMap<>();
+		for (var line : original.sources()) {
+			BigDecimal net = line.getQuantity().subtract(withdrawals.getOrDefault(line.getOutflowId(), BigDecimal.ZERO));
+			ranges.put(line.getOutflowId().toString(), MesWarehouseFeedBalanceDTO.Range.forSource(net, used, remaining));
+		}
+		return new MesWarehouseFeedBalanceDTO(remaining.stripTrailingZeros().toPlainString(), unit, ranges);
+	}
 
     /**
      * feed保存、OUT、出生主/子账和原操作履历必须共用当前事务。

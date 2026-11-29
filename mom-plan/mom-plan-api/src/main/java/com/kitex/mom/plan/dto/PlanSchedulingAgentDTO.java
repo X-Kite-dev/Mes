@@ -1,5 +1,6 @@
 package com.kitex.mom.plan.dto;
 
+import com.kitex.mom.plan.entity.PlnApsA3ApprovalEntity;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 import lombok.experimental.Accessors;
@@ -114,6 +115,28 @@ public final class PlanSchedulingAgentDTO {
         private String applicantCode;
         @Schema(description = "审批人编码，必须与申请人分离")
         private String approverCode;
+
+        /**
+         * 从 PLAN 已核验的 A3 审批生成正式发布命令。首次发布和回查沿用同一组冻结字段计算指纹。
+         *
+         * @param scenarioNo 审批所绑定情景的实际编号
+         * @param approval 经过当前组织及实名审批人校验的原审批记录
+         * @return 用于核对本次发布身份与载荷的命令
+         */
+        public static PublishCommand fromApproval(String scenarioNo, PlnApsA3ApprovalEntity approval) {
+            PublishCommand command = new PublishCommand();
+            command.setFactoryCode(approval.getFactoryCode());
+            command.setScenarioNo(scenarioNo);
+            command.setRequestId(approval.getPublishRequestId());
+            command.setSelectedTaskId(approval.getSelectedTaskId());
+            command.setExpectedScenarioFingerprint(approval.getScenarioFingerprint());
+            command.setExpectedSelectionFingerprint(approval.getSelectionFingerprint());
+            command.setAgentApprovalId(approval.getId());
+            command.setAgentApprovalNo(approval.getApprovalNo());
+            command.setApplicantCode(approval.getApplicantCode());
+            command.setApproverCode(approval.getApproverCode());
+            return command;
+        }
     }
 
     @Data

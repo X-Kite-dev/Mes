@@ -10,6 +10,8 @@ import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.common.seq.api.feign.RemoteSeqConfigService;
 import com.kitex.mom.mdm.dto.MdmFactoryPlanningPolicyDTO;
+import com.kitex.mom.mdm.entity.MdmMaterialEntity;
+import com.kitex.mom.mdm.enums.MaterialInboundAllocationMode;
 import com.kitex.mom.mdm.feign.RemoteMaterialService;
 import com.kitex.mom.mdm.feign.RemoteMdmFactoryPlanningPolicyService;
 import com.kitex.mom.mdm.feign.RemoteMdmRouteEngineeringService;
@@ -179,12 +181,28 @@ public class MesManualTaskService {
         return p;
     }
 
+    /** 产品选择与首次建单都取当前组织生效的物料。已受理原号仅回读原工单。 */
+    private MdmMaterialEntity activeProduct(String productCode, String factory) {
+        var response = materials.getDetails(productCode);
+        var product = response == null ? null : response.getData();
+        require(response != null && response.isOk() && product != null
+                        && Objects.equals(product.getMaterialCode(), productCode)
+                        && Objects.equals(product.getTenantId(), tenant())
+                        && Objects.equals(product.getFactoryCode(), factory)
+                        && Boolean.TRUE.equals(product.getStatus()) && "0".equals(product.getDelFlag())
+                        && product.getMaterialName() != null && !product.getMaterialName().isBlank(),
+                "当前工厂没有启用的该产品");
+        return product;
+    }
+
+    /** 返回产品当前计量口径及精确的工程版本选项，供新建前录入数量。 */
     @Transactional(readOnly = true)
     public MesManualTaskView.Candidates candidates(String product) {
         String factory = access.require("read");
         installed();
         independentPolicy(factory);
         require(product != null && !product.isBlank() && product.length() <= 100, "请选择产品");
+        var mode = MaterialInboundAllocationMode.fromCode(activeProduct(product, factory).getInboundAllocationMode());
         var response = packages.productionCandidates(product);
         require(response != null && response.isOk() && response.getData() != null, "已发布工程版本候选读取失败");
         var rows = response.getData();
@@ -208,6 +226,7 @@ public class MesManualTaskService {
                 factory,
                 String.valueOf(actor()),
                 product,
+                mode.name(),
                 List.copyOf(rows));
     }
 
@@ -223,20 +242,9 @@ public class MesManualTaskService {
                 facts.original(tenant(), factory, PREFIX + c.getRequestId()).isEmpty(),
                 "原手工工单缺少永久回执，请核查原件，不能重复新建");
         var policy = independentPolicy(factory);
-        var materialResponse = materials.getDetails(c.getMatCode());
-        var m = materialResponse == null ? null : materialResponse.getData();
-        require(
-                materialResponse != null
-                        && materialResponse.isOk()
-                        && m != null
-                        && Objects.equals(m.getMaterialCode(), c.getMatCode())
-                        && Objects.equals(m.getTenantId(), tenant())
-                        && Objects.equals(m.getFactoryCode(), factory)
-                        && Boolean.TRUE.equals(m.getStatus())
-                        && "0".equals(m.getDelFlag())
-                        && m.getMaterialName() != null
-                        && !m.getMaterialName().isBlank(),
-                "当前工厂没有启用的该产品");
+        var m = activeProduct(c.getMatCode(), factory);
+        var mode = MaterialInboundAllocationMode.fromCode(m.getInboundAllocationMode());
+        mode.checkWorkOrderQuantity(c.getQuantity());
         var query = new MesTaskReceiveDTO();
         query.setFactoryCode(factory);
         query.setMatCode(c.getMatCode());
@@ -265,6 +273,7 @@ public class MesManualTaskService {
                         .setPlanStartDate(c.getPlanStartDate())
                         .setPlanEndDate(c.getPlanEndDate())
                         .setNoticeNum(c.getQuantity())
+                        .setInboundAllocationMode(mode.name())
                         .setPlannedNum(BigDecimal.ZERO)
                         .setCompleteNum(BigDecimal.ZERO)
                         .setInStockNum(BigDecimal.ZERO)
@@ -299,7 +308,9 @@ public class MesManualTaskService {
         require(tasks.insert(task) == 1, "手工工单未保存，已回滚");
         var row = record(c, factory, "ACCEPTED", task);
         require(facts.insert(row) == 1, "建单回执未保存，已整体回滚");
-        return response(row, c, factory);
+        var accepted = response(row, c, factory);
+        require(mode.name().equals(accepted.task().inboundAllocationMode()), "原工单未保存物料计量口径，建单已回滚");
+        return accepted;
     }
 
     @Transactional(readOnly = true)
@@ -350,6 +361,9 @@ public class MesManualTaskService {
 		String factory = current.getFactoryCode();
 		require(owns(current) && "CREATE".equals(current.getStatus()), "手工工单已下达或不存在，不能修改");
 		taskCommands.requireNoChildren(current);
+		require(incoming.getInboundAllocationMode() == null
+						|| Objects.equals(incoming.getInboundAllocationMode(), current.getInboundAllocationMode()),
+				"工单计量口径已在建单时确定，不能在草稿中修改");
 		var workshop = frozenWorkshop(engineering.verifyBeforeIssue(current));
 		require(sameOrAbsent(incoming.getWorkshopCode(), workshop.code())
 						&& sameOrAbsent(incoming.getWorkshopName(), workshop.name()),
@@ -536,6 +550,7 @@ public class MesManualTaskService {
                             t.getStatus(),
                             t.getDelFlag(),
                             t.getEngineeringVersionNo(),
+                            t.getInboundAllocationMode(),
                             row.getCreatedAt().toString());
         } else
             require(

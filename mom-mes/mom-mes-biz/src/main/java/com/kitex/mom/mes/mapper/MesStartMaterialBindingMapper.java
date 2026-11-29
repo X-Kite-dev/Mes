@@ -45,11 +45,11 @@ public interface MesStartMaterialBindingMapper {
             + "+(SELECT count(*) FROM mom_mes.mes_task_report_unqualified WHERE tenant_id=#{tenant} AND factory_code=#{factory} AND arrange_code=#{arrange})")
     long reports(@Param("tenant") Long tenant, @Param("factory") String factory, @Param("arrange") String arrange);
 
-    @Select("SELECT * FROM mom_mes.mes_warehouse_feed WHERE tenant_id=#{tenant} AND factory_code=#{factory} AND arrange_code=#{arrange} ORDER BY id LIMIT 101")
+    @Select("SELECT *, mom_mes.mom_feed_withdrawn_426(tenant_id,factory_code,id) AS withdrawn_num FROM mom_mes.mes_warehouse_feed WHERE tenant_id=#{tenant} AND factory_code=#{factory} AND arrange_code=#{arrange} ORDER BY id LIMIT 101")
     @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
     List<MesWarehouseFeedEntity> candidates(@Param("tenant") Long tenant, @Param("factory") String factory, @Param("arrange") String arrange);
 
-    @Select("<script>SELECT * FROM mom_mes.mes_warehouse_feed WHERE tenant_id=#{tenant} AND factory_code=#{factory} AND id IN "
+    @Select("<script>SELECT *, mom_mes.mom_feed_withdrawn_426(tenant_id,factory_code,id) AS withdrawn_num FROM mom_mes.mes_warehouse_feed WHERE tenant_id=#{tenant} AND factory_code=#{factory} AND id IN "
             + "<foreach item='id' collection='ids' open='(' separator=',' close=')'>#{id}</foreach> ORDER BY id"
             + "<if test='locked'> FOR UPDATE NOWAIT</if></script>")
     @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)

@@ -101,11 +101,11 @@ public final class MesMobileExecutionDTO {
          */
         private String actualWorksiteCode;
         /**
-         * 原派工明确允许选择的工位全集。
+         * 原派工本次可执行工位，接收后仅核实际工位。历史派工位置保留在 facts。
          */
         private List<Worksite> worksiteCandidates;
         /**
-         * 已核定的原菜单权限、执行人、状态和移动开关。
+         * 按执行权限、状态、移动开关和适用的当前工位校验得到的动作。
          */
         private List<String> allowedActions;
         /**
@@ -128,7 +128,7 @@ public final class MesMobileExecutionDTO {
          */
         private String code;
         /**
-         * 原派工对应显示名称，不改变候选身份。
+         * 当前可执行工位的产线与名称，仅用于显示。
          */
         private String name;
     }

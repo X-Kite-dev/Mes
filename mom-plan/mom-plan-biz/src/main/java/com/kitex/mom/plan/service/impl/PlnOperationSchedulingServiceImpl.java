@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kitex.common.core.constant.CommonConstants;
@@ -15,6 +16,7 @@ import com.kitex.common.core.util.R;
 import com.kitex.mom.mdm.dto.*;
 import com.kitex.mom.mdm.entity.*;
 import com.kitex.mom.mdm.feign.*;
+import com.kitex.mom.mdm.vo.MdmFactoryModelAncestorVO;
 import com.kitex.mom.mdm.vo.MdmProcessProcedureWorkVO;
 import com.kitex.mom.mdm.vo.MdmProcessRouteWorkingVO;
 import com.kitex.mom.plan.constant.SchedulingOperationStatusEnum;
@@ -102,7 +104,7 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         SchedulingInputs inputs = loadInputs(issues, rangeStart);
         Map<String, List<BookedInterval>> bookings = loadBookings(taskId, null,
                 rangeStart.minusDays(CHANGEOVER_LOOKBACK_DAYS).atStartOfDay(),
-                rangeStart.plusDays(MAX_CALENDAR_DAYS).atTime(LocalTime.MAX));
+                schedulingEnd(rangeStart));
         addDeviceUnavailableBookings(bookings, inputs.devices);
         addToolingUnavailableBookings(bookings, inputs.tooling);
         Map<String, BigDecimal> toolingLifeReservations = loadToolingLifeReservations(taskId, null);
@@ -135,7 +137,7 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         int window = Objects.requireNonNullElse(crossPriorityWindowDays, "DELIVERY_FIRST".equals(strategy) ? 0 : "CHANGEOVER_FIRST".equals(strategy) ? 7 : 2);
         if (window < 0 || window > 30) throw new CheckedException("交期窗口须为0至30天，不能静默截断配置");
         LocalDate start = Objects.requireNonNullElse(rangeStart, LocalDate.now());
-        ChangeoverCatalog catalog = loadChangeoverCatalog(issues, start.minusDays(1).atStartOfDay(), start.plusDays(MAX_CALENDAR_DAYS).atTime(LocalTime.MAX));
+        ChangeoverCatalog catalog = loadChangeoverCatalog(issues, start.atStartOfDay(), schedulingEnd(start));
         boolean preserve = "DELIVERY_FIRST".equals(strategy) || issues.size() < 2 || !catalog.verified || !catalog.governanceRequired;
         String observation = !catalog.verified ? "换型目录不可核验，后续有限产能须故障关闭" : preserve ? "保持规则评分交期顺序" : "按冻结交期窗口与换型估计求解，实际资源仍须独立校验";
         var jobs = issues.stream().map(i -> new com.kitex.mom.plan.service.solver.SequenceProblem.Job(
@@ -236,10 +238,11 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
                         .map(PlnSchedulingTaskDetailEntity::getScheduledDate).filter(Objects::nonNull)
                         .min(LocalDate::compareTo).orElse(LocalDate.now()));
         List<PlnIssueEntity> issueRefs = new ArrayList<>(issues.values());
-        SchedulingInputs inputs = loadInputs(issueRefs, rangeStart);
+        boolean physicalBatches = ledger.getBatches().stream().anyMatch(item -> isSplitOrMerged(item.getHeader()));
+        SchedulingInputs inputs = loadInputs(issueRefs, rangeStart, physicalBatches);
         Map<String, List<BookedInterval>> bookings = loadBookings(taskId, null,
                 rangeStart.minusDays(CHANGEOVER_LOOKBACK_DAYS).atStartOfDay(),
-                rangeStart.plusDays(MAX_CALENDAR_DAYS).atTime(LocalTime.MAX));
+                schedulingEnd(rangeStart));
         addDeviceUnavailableBookings(bookings, inputs.devices);
         addToolingUnavailableBookings(bookings, inputs.tooling);
         Map<String, BigDecimal> toolingLifeReservations = loadToolingLifeReservations(taskId, null);
@@ -267,15 +270,6 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
                         .min(LocalDate::compareTo).orElse(rangeStart);
             }
             schedulingIssue.setScheduledDate(requestedStart);
-            LocalDate materialReady = item.getAllocations().stream()
-                    .map(PlnSchedulingBatchAllocationEntity::getIssueId).map(details::get).filter(Objects::nonNull)
-                    .map(PlnSchedulingTaskDetailEntity::getMaterialAvailableDate).filter(Objects::nonNull)
-                    .max(LocalDate::compareTo).orElse(null);
-            schedulingIssue.setMaterialAvailableDate(materialReady);
-            schedulingIssue.setMaterialAvailableTime(item.getAllocations().stream()
-                    .map(PlnSchedulingBatchAllocationEntity::getIssueId).map(details::get)
-                    .filter(Objects::nonNull).map(PlnSchedulingTaskDetailEntity::getMaterialAvailableTime)
-                    .filter(Objects::nonNull).max(LocalDateTime::compareTo).orElse(null));
             List<PlnSchedulingTaskDetailEntity> sourceMaterialDetails = item.getAllocations().stream()
                     .map(PlnSchedulingBatchAllocationEntity::getIssueId).map(details::get)
                     .filter(Objects::nonNull).toList();
@@ -347,7 +341,7 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         SchedulingInputs inputs = loadInputs(List.of(issue), startDate);
         Map<String, List<BookedInterval>> bookings = loadBookings(taskId, issue.getId(),
                 startDate.minusDays(CHANGEOVER_LOOKBACK_DAYS).atStartOfDay(),
-                startDate.plusDays(MAX_CALENDAR_DAYS).atTime(LocalTime.MAX));
+                schedulingEnd(startDate));
         addDeviceUnavailableBookings(bookings, inputs.devices);
         addToolingUnavailableBookings(bookings, inputs.tooling);
         Map<String, BigDecimal> toolingLifeReservations = loadToolingLifeReservations(taskId, issue.getId());
@@ -376,6 +370,13 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
     public PlnOperationScheduleEvaluationDTO previewLocalReplan(Long proposalTaskId, Long originalTaskId,
                                                                 PlnIssueEntity issue, LocalDateTime startTime,
                                                                 String candidateStrategy) {
+        return previewLocalReplan(proposalTaskId, originalTaskId, issue, startTime, candidateStrategy, null);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public PlnOperationScheduleEvaluationDTO previewLocalReplan(Long proposalTaskId, Long originalTaskId,
+            PlnIssueEntity issue, LocalDateTime startTime, String candidateStrategy, PlnSchedulingBatchEntity batch) {
         if (proposalTaskId == null || originalTaskId == null || issue == null || issue.getId() == null || startTime == null) {
             throw new CheckedException("局部重排预演参数不完整");
         }
@@ -383,29 +384,50 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         if (!Set.of("RECOVERY_FIRST", "MINIMUM_DISRUPTION", "CHANGEOVER_STABLE").contains(strategy)) {
             throw new CheckedException("不支持的局部重排候选策略：" + candidateStrategy);
         }
+        Long batchId = batch == null ? null : batch.getId();
+        if (batch != null) {
+            applyBatchMaterialContext(issue, shortageSourceDetails(batch));
+            LocalDateTime ready = materialReadyAt(issue.getMaterialAvailableDate(), issue.getMaterialAvailableTime());
+            if (ready != null && ready.isAfter(startTime)) {
+                startTime = ready;
+            }
+            issue.setMaterialAvailableTime(startTime);
+            issue.setMaterialAvailableDate(startTime.toLocalDate());
+        }
         LocalDate startDate = startTime.toLocalDate();
-        SchedulingInputs inputs = loadInputs(List.of(issue), startDate);
+        SchedulingInputs inputs = loadInputs(List.of(issue), startDate, batch != null);
         Map<String, List<BookedInterval>> bookings = loadBookings(proposalTaskId, null,
                 startDate.minusDays(CHANGEOVER_LOOKBACK_DAYS).atStartOfDay(),
-                startDate.plusDays(MAX_CALENDAR_DAYS).atTime(LocalTime.MAX),
-                originalTaskId, issue.getId());
+                schedulingEnd(startDate),
+                originalTaskId, issue.getId(), batchId);
         addDeviceUnavailableBookings(bookings, inputs.devices);
         addToolingUnavailableBookings(bookings, inputs.tooling);
         Map<String, BigDecimal> toolingLifeReservations = loadToolingLifeReservations(
-                proposalTaskId, null, originalTaskId, issue.getId());
+                proposalTaskId, null, originalTaskId, issue.getId(), batchId);
         List<PlnSchedulingOperationEntity> preferred = operationMapper.selectList(
                 new LambdaQueryWrapper<PlnSchedulingOperationEntity>()
                         .eq(PlnSchedulingOperationEntity::getTaskId, originalTaskId)
                         .eq(PlnSchedulingOperationEntity::getIssueId, issue.getId())
+                        .eq(batchId != null, PlnSchedulingOperationEntity::getSchedulingBatchId, batchId)
                         .orderByAsc(PlnSchedulingOperationEntity::getOperationSeq));
-        if (preferred.isEmpty()) throw new CheckedException("局部重排缺少原正式工序快照");
+        if (preferred.isEmpty()) {
+            throw new CheckedException("局部重排缺少原正式工序快照");
+        }
         PlanOutcome outcome = planIssue(proposalTaskId, issue, startTime, inputs, bookings,
                 toolingLifeReservations, new LocalReplanChoicePolicy(strategy, preferred));
         if (Boolean.TRUE.equals(outcome.evaluation.getHardBlocked())
                 && !SchedulingOperationStatusEnum.COMPLETION_AFTER_DEMAND.getCode().equals(outcome.evaluation.getStatus())) {
             throw new CheckedException("局部重排预演失败：" + outcome.evaluation.getSummary());
         }
-        outcome.operations.forEach(operationMapper::insert);
+        for (var operation : outcome.operations) {
+            if (batch != null) {
+                operation.setSchedulingBatchId(batchId);
+                operation.setSchedulingBatchNo(batch.getBatchNo());
+                operation.setSchedulingBatchType(batch.getBatchType());
+                operation.setBatchAllocationSnapshot(batch.getAllocationSnapshot());
+            }
+            operationMapper.insert(operation);
+        }
         applyEvaluation(issue, outcome.evaluation);
         return outcome.evaluation;
     }
@@ -448,7 +470,7 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         SchedulingInputs inputs = loadInputs(orderedIssues, rangeStart.toLocalDate());
         Map<String, List<BookedInterval>> bookings = loadBookingsExcludingScope(proposalTaskId, excluded,
                 rangeStart.minusDays(CHANGEOVER_LOOKBACK_DAYS),
-                rangeStart.plusDays(MAX_CALENDAR_DAYS).with(LocalTime.MAX));
+                schedulingEnd(rangeStart.toLocalDate()));
         addDeviceUnavailableBookings(bookings, inputs.devices);
         addToolingUnavailableBookings(bookings, inputs.tooling);
         Map<String, BigDecimal> toolingLifeReservations = loadToolingLifeReservationsExcludingScope(
@@ -482,8 +504,29 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
     @Transactional(rollbackFor = Exception.class)
     public void validateLocalReplan(PlnIssueEntity issue, List<PlnSchedulingOperationEntity> operations,
                                     Long originalTaskId, Long issueId) {
+        validateLocalReplan(issue, operations, originalTaskId, issueId, null, Set.of());
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void validateLocalReplan(PlnIssueEntity issue, List<PlnSchedulingOperationEntity> operations,
+            Long originalTaskId, Long issueId, PlnSchedulingBatchEntity batch) {
+        Set<String> nodes = operations == null ? Set.of() : operations.stream()
+                .map(PlnFrozenRouteNodeIdentity::key).collect(Collectors.toSet());
+        validateLocalReplan(issue, operations, originalTaskId, issueId, batch, nodes);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void validateLocalReplan(PlnIssueEntity issue, List<PlnSchedulingOperationEntity> operations,
+            Long originalTaskId, Long issueId, PlnSchedulingBatchEntity batch, Set<String> movedNodes) {
+        Long batchId = batch == null ? null : batch.getId();
         if (issue == null || CollUtil.isEmpty(operations) || originalTaskId == null || issueId == null) {
             throw new CheckedException("局部重排发布校验参数不完整");
+        }
+        if (batch != null && (movedNodes == null || movedNodes.isEmpty() || !operations.stream()
+                .map(PlnFrozenRouteNodeIdentity::key).collect(Collectors.toSet()).containsAll(movedNodes))) {
+            throw new CheckedException("执行批复核缺少本轮调整的准确路线节点");
         }
         operations.stream().flatMap(item -> operationKeys(item).stream()).distinct().sorted()
                 .forEach(operationMapper::acquireResourceTransactionLock);
@@ -494,8 +537,14 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         List<PlnSchedulingOperationEntity> others = operationMapper.selectList(
                 new LambdaQueryWrapper<PlnSchedulingOperationEntity>()
                         .eq(PlnSchedulingOperationEntity::getLockStatus, true)
-                        .and(w -> w.ne(PlnSchedulingOperationEntity::getTaskId, originalTaskId)
-                                .or().ne(PlnSchedulingOperationEntity::getIssueId, issueId))
+                        .and(w -> {
+                            w.ne(PlnSchedulingOperationEntity::getTaskId, originalTaskId)
+                                    .or().ne(PlnSchedulingOperationEntity::getIssueId, issueId);
+                            if (batchId != null) {
+                                w.or().isNull(PlnSchedulingOperationEntity::getSchedulingBatchId)
+                                        .or().ne(PlnSchedulingOperationEntity::getSchedulingBatchId, batchId);
+                            }
+                        })
                         .lt(PlnSchedulingOperationEntity::getScheduledStartTime, maxEnd)
                         .gt(PlnSchedulingOperationEntity::getScheduledEndTime,
                                 minStart.minusDays(CHANGEOVER_LOOKBACK_DAYS)));
@@ -520,8 +569,13 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         ChangeoverCatalog changeover = loadChangeoverCatalog(List.of(issue), minStart, maxEnd);
         DurationCalibrationCatalog durationCalibration = loadDurationCalibrationCatalog(List.of(issue), routes);
         Map<String, BigDecimal> toolingLifeReservations = loadToolingLifeReservations(
-                null, null, originalTaskId, issueId);
+                null, null, originalTaskId, issueId, batchId);
         PlnSchedulingTaskDetailEntity detail = new PlnSchedulingTaskDetailEntity();
+        if (batch != null) {
+            var sources = shortageSourceDetails(batch);
+            detail = batchMaterialDetail(sources.get(0), sources);
+            detail.setNum(batch.getPlannedQuantity());
+        }
         detail.setIssueId(issueId);
         // 临时复核明细沿用已核定计划的真实组织，不能因未落库而缺失工厂。
         detail.setFactoryCode(issue.getFactoryCode());
@@ -531,8 +585,19 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         detail.setScheduledDate(minStart.toLocalDate());
         // 局部重排允许在明确延期上限和人审下产出LATE方案，交期阈值由上层方案政策校验。
         detail.setDemandTime(null);
+        Map<String, WorkingCalendar> calendars = Map.of();
+        if (batch != null) {
+            // 原工序仍参加依赖和资源冲突校验，只有本轮要移动的节点才按最新班次重新计时。
+            var calendar = verifiedBatchCalendar(List.of(issue), minStart.toLocalDate(), maxEnd.toLocalDate());
+            calendars = movedNodes.stream().collect(Collectors.toMap(Function.identity(), key -> calendar));
+            LocalDateTime ready = materialReadyAt(detail.getMaterialAvailableDate(), detail.getMaterialAvailableTime());
+            if (ready != null && copies.stream().filter(op -> movedNodes.contains(PlnFrozenRouteNodeIdentity.key(op)))
+                    .anyMatch(op -> op.getScheduledStartTime().isBefore(ready))) {
+                throw new CheckedException("执行批待调整工序早于来源计划最新齐料时刻 " + ready);
+            }
+        }
         ValidationResult validation = validateOperations(detail, copies, copies, others, routes, procedures,
-                devices, workforce, tooling, changeover, durationCalibration, toolingLifeReservations);
+                devices, workforce, tooling, changeover, durationCalibration, toolingLifeReservations, calendars);
         if (validation.hardBlocked) {
             throw new CheckedException("局部重排实时复核失败：" + validation.summary);
         }
@@ -615,7 +680,7 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
             // 插单的延期上限由上层策略逐订单校验，这里只校验资源和主数据硬约束。
             detail.setDemandTime(null);
             ValidationResult validation = validateOperations(detail, rows, copies, lockedOthers,
-                    routes, procedures, devices, workforce, tooling, changeover, durationCalibration, lifeReservations);
+                    routes, procedures, devices, workforce, tooling, changeover, durationCalibration, lifeReservations, Map.of());
             if (validation.hardBlocked) {
                 throw new CheckedException("插单联合实时复核失败，计划[" + entry.getValue().getIssueNo()
                         + "]：" + validation.summary);
@@ -710,8 +775,11 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
             issue.setEngineeringRouteCode(detail.getProcessRouteCode());
             issue.setEngineeringBomId(detail.getEngineeringBomId());
             issue.setEngineeringBomVersion(detail.getEngineeringBomVersion());
-            issue.setFactoryCode(taskOperations.stream().map(PlnSchedulingOperationEntity::getFactoryCode)
-                    .filter(StrUtil::isNotBlank).findFirst().orElse(null));
+            issue.setTenantId(detail.getTenantId());
+            issue.setFactoryCode(StrUtil.isNotBlank(detail.getFactoryCode()) ? detail.getFactoryCode()
+                    : taskOperations.stream().filter(item -> Objects.equals(item.getIssueId(), detail.getIssueId()))
+                            .map(PlnSchedulingOperationEntity::getFactoryCode).filter(StrUtil::isNotBlank)
+                            .findFirst().orElse(null));
             return issue;
         }).toList();
         RouteCatalog routes = loadRoutes(issueRefs);
@@ -733,6 +801,8 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         if (batchMode) {
             Map<Long, List<PlnSchedulingBatchAllocationEntity>> allocationsByBatch = taskAllocations.stream()
                     .collect(Collectors.groupingBy(PlnSchedulingBatchAllocationEntity::getBatchId));
+            WorkingCalendar calendar = taskBatches.stream().anyMatch(this::isSplitOrMerged)
+                    ? verifiedBatchCalendar(issueRefs, minStart.toLocalDate(), maxEnd.toLocalDate()) : null;
             for (PlnSchedulingBatchEntity batch : taskBatches) {
                 List<PlnSchedulingTaskDetailEntity> sourceDetails = allocationsByBatch
                         .getOrDefault(batch.getId(), List.of()).stream()
@@ -740,11 +810,15 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
                         .filter(Objects::nonNull).toList();
                 PlnSchedulingTaskDetailEntity primary = sourceDetails.stream().findFirst()
                         .orElseThrow(() -> new CheckedException("排产批次缺少有效来源计划"));
+                var rows = groupedByBatch.getOrDefault(batch.getId(), List.of());
+                Map<String, WorkingCalendar> calendars = isSplitOrMerged(batch)
+                        ? rows.stream().map(PlnFrozenRouteNodeIdentity::key).distinct()
+                                .collect(Collectors.toMap(Function.identity(), key -> calendar))
+                        : Map.of();
                 validationByBatch.put(batch.getId(), validateOperations(
                         batchMaterialDetail(primary, sourceDetails),
-                        groupedByBatch.getOrDefault(batch.getId(), List.of()), taskOperations,
-                        lockedOthers, routes, procedures, devices, workforce, tooling, changeover,
-                        durationCalibration, toolingLifeReservations));
+                        rows, taskOperations, lockedOthers, routes, procedures, devices, workforce,
+                        tooling, changeover, durationCalibration, toolingLifeReservations, calendars));
             }
         }
 
@@ -771,7 +845,7 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
                 operations = grouped.getOrDefault(detail.getIssueId(), List.of());
                 validation = validateOperations(detail, operations, taskOperations, lockedOthers,
                         routes, procedures, devices, workforce, tooling, changeover, durationCalibration,
-                        toolingLifeReservations);
+                        toolingLifeReservations, Map.of());
             }
             detail.setOperationScheduleStatus(validation.status);
             detail.setOperationHardBlocked(validation.hardBlocked);
@@ -912,10 +986,7 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
                             "逐层物料约束存在硬阻断，不能生成工序排程"));
         }
         LocalDateTime startTime = requestedStart == null ? LocalDate.now().atStartOfDay() : requestedStart;
-        LocalDateTime issueMaterialTime = issue.getMaterialAvailableTime() != null
-                ? issue.getMaterialAvailableTime()
-                : issue.getMaterialAvailableDate() == null ? null
-                : issue.getMaterialAvailableDate().atTime(23, 59);
+        LocalDateTime issueMaterialTime = materialReadyAt(issue.getMaterialAvailableDate(), issue.getMaterialAvailableTime());
         if (!materialConstraints.versioned && issueMaterialTime != null
                 && issueMaterialTime.isAfter(startTime)) {
             startTime = issueMaterialTime;
@@ -1330,7 +1401,8 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
                                                 ToolingAvailabilityCatalog tooling,
                                                 ChangeoverCatalog changeover,
                                                 DurationCalibrationCatalog durationCalibration,
-                                                Map<String, BigDecimal> toolingLifeReservations) {
+                                                Map<String, BigDecimal> toolingLifeReservations,
+                                                Map<String, WorkingCalendar> calendarByNode) {
         if (operations.isEmpty()) {
             return ValidationResult.blocked(SchedulingOperationStatusEnum.OPERATION_SNAPSHOT_MISSING.getCode(),
                     "计划没有工序级排程快照，必须重新执行排产");
@@ -1573,6 +1645,12 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
                     return ValidationResult.blocked(SchedulingOperationStatusEnum.DEVICE_UNAVAILABLE.getCode(), summary);
                 }
             }
+            WorkingCalendar factoryCalendar = calendarByNode.get(PlnFrozenRouteNodeIdentity.key(operation));
+            if (factoryCalendar != null && StrUtil.isBlank(operation.getEmployeeCode()) && !factoryCalendar.fits(operation)) {
+                String summary = "工序[" + nodeCode + "]的起止时刻或有效工时不再符合当前工厂班次和工作日历";
+                markValidationError(operation, SchedulingOperationStatusEnum.OPERATION_TIME_INVALID, summary);
+                return ValidationResult.blocked(SchedulingOperationStatusEnum.OPERATION_TIME_INVALID.getCode(), summary);
+            }
             if (StrUtil.isNotBlank(operation.getEmployeeCode())) {
                 if (!workforce.verified) {
                     String summary = "确认锁定时无法实时复核人员[" + operation.getEmployeeCode() + "]的能力与排班";
@@ -1592,12 +1670,11 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
                     markValidationError(operation, SchedulingOperationStatusEnum.WORKFORCE_UNQUALIFIED, summary);
                     return ValidationResult.blocked(SchedulingOperationStatusEnum.WORKFORCE_UNQUALIFIED.getCode(), summary);
                 }
-                WorkingCalendar personCalendar = workforceCalendar(new WorkingCalendar(
-                                workforceWindowUnion(selectedWorkers), 480), selectedWorkers,
+                WorkingCalendar base = factoryCalendar != null ? factoryCalendar
+                        : new WorkingCalendar(workforceWindowUnion(selectedWorkers), 480);
+                WorkingCalendar personCalendar = workforceCalendar(base, selectedWorkers,
                         workforce.requirements(operation.getProcessCode()));
-                LocalDateTime verifiedEnd = personCalendar.addWorkingMinutes(operation.getScheduledStartTime(),
-                        operation.getActiveMinutes());
-                if (!Objects.equals(verifiedEnd, operation.getScheduledEndTime())) {
+                if (!personCalendar.fits(operation)) {
                     String summary = "人员组合[" + operation.getEmployeeCode() + "]的最新共同班次/请假/培训/加班日历"
                             + "已不能覆盖工序计划工时";
                     markValidationError(operation, SchedulingOperationStatusEnum.WORKFORCE_UNAVAILABLE, summary);
@@ -1642,7 +1719,10 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
                     return ValidationResult.blocked(block.status(), summary);
                 }
                 Map<String, BigDecimal> savedUsage = parseLifeUsage(operation.getToolingLifeUsageSnapshot());
-                if (!matched.lifeUsage().equals(savedUsage)) {
+                // JSON 的 3、3.0 和 3.000000 均为同一用量；原编码和数值必须逐件相符。
+                if (!savedUsage.keySet().equals(matched.lifeUsage().keySet())
+                        || savedUsage.entrySet().stream().anyMatch(entry ->
+                                entry.getValue().compareTo(matched.lifeUsage().get(entry.getKey())) != 0)) {
                     String summary = "工装寿命预占快照与最新工艺用量规则不一致，必须重新排产";
                     markValidationError(operation, SchedulingOperationStatusEnum.TOOLING_BINDING_INVALID, summary);
                     return ValidationResult.blocked(SchedulingOperationStatusEnum.TOOLING_BINDING_INVALID.getCode(), summary);
@@ -2369,6 +2449,26 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         return operationMaterialCatalog(issue == null ? null : issue.getOperationMaterialConstraintSnapshot());
     }
 
+    /** 合批按所有来源合并逐工序物料约束；任一正式明细缺失时不能退化为仅看主计划。 */
+    private List<PlnSchedulingTaskDetailEntity> shortageSourceDetails(PlnSchedulingBatchEntity batch) {
+        var shares = batchAllocationMapper.selectList(new LambdaQueryWrapper<PlnSchedulingBatchAllocationEntity>()
+                .eq(PlnSchedulingBatchAllocationEntity::getBatchId, batch.getId())
+                .eq(PlnSchedulingBatchAllocationEntity::getTaskId, batch.getTaskId())
+                .orderByAsc(PlnSchedulingBatchAllocationEntity::getAllocationSeq));
+        var ids = shares.stream().map(PlnSchedulingBatchAllocationEntity::getIssueId).toList();
+        if (ids.isEmpty() || !Objects.equals(ids.size(), batch.getAllocationCount())) {
+            throw new CheckedException("正式批次来源分配不完整");
+        }
+        var details = taskDetailMapper.selectList(new LambdaQueryWrapper<PlnSchedulingTaskDetailEntity>()
+                .eq(PlnSchedulingTaskDetailEntity::getTaskId, batch.getTaskId())
+                .in(PlnSchedulingTaskDetailEntity::getIssueId, ids));
+        var byIssue = details.stream().collect(Collectors.toMap(PlnSchedulingTaskDetailEntity::getIssueId, Function.identity()));
+        if (!byIssue.keySet().equals(new HashSet<>(ids))) {
+            throw new CheckedException("缺少原批次来源的正式物料排程依据");
+        }
+        return ids.stream().map(byIssue::get).toList();
+    }
+
     private void applyBatchMaterialContext(PlnIssueEntity target,
                                            List<PlnSchedulingTaskDetailEntity> sourceDetails) {
         if (sourceDetails.isEmpty()) {
@@ -2450,12 +2550,11 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
                 .map(item -> item.getIssueId() + ":" + item.getMaterialLineageFingerprint()).sorted().toList();
         target.setOperationMaterialConstraintSnapshot(toJson(merged));
         target.setMaterialLineageFingerprint(stableHash(String.join("|", lineage)));
-        target.setMaterialAvailableDate(sourceDetails.stream().map(
-                        PlnSchedulingTaskDetailEntity::getMaterialAvailableDate).filter(Objects::nonNull)
-                .max(LocalDate::compareTo).orElse(null));
-        target.setMaterialAvailableTime(sourceDetails.stream().map(
-                        PlnSchedulingTaskDetailEntity::getMaterialAvailableTime).filter(Objects::nonNull)
-                .max(LocalDateTime::compareTo).orElse(null));
+        LocalDateTime latest = sourceDetails.stream()
+                .map(item -> materialReadyAt(item.getMaterialAvailableDate(), item.getMaterialAvailableTime()))
+                .filter(Objects::nonNull).max(LocalDateTime::compareTo).orElse(null);
+        target.setMaterialAvailableDate(latest == null ? null : latest.toLocalDate());
+        target.setMaterialAvailableTime(latest);
         target.setMaterialHardBlocked(sourceDetails.stream().anyMatch(item -> Boolean.TRUE.equals(
                 item.getMaterialHardBlocked())) || merged.stream().anyMatch(item -> Boolean.TRUE.equals(
                 item.getHardBlocked())));
@@ -2526,10 +2625,16 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
     }
 
     private LocalDateTime constraintTime(PlnOperationMaterialConstraintDTO constraint) {
-        if (constraint == null) return null;
-        if (constraint.getMaterialAvailableTime() != null) return constraint.getMaterialAvailableTime();
-        return constraint.getMaterialAvailableDate() == null ? null
-                : constraint.getMaterialAvailableDate().atTime(23, 59);
+        return constraint == null ? null
+                : materialReadyAt(constraint.getMaterialAvailableDate(), constraint.getMaterialAvailableTime());
+    }
+
+    /** 供应只承诺日期时按当天 23:59 齐料。精确时刻不能覆盖同一来源更晚的日期承诺。 */
+    private LocalDateTime materialReadyAt(LocalDate date, LocalDateTime time) {
+        if (date != null && (time == null || date.isAfter(time.toLocalDate()))) {
+            return date.atTime(23, 59);
+        }
+        return time;
     }
 
     private String mergedTimePrecision(Collection<PlnOperationMaterialConstraintDTO> constraints) {
@@ -2699,21 +2804,35 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         return left == null ? right == null : right != null && left.compareTo(right) == 0;
     }
 
+    /** 从排程首日零点覆盖 730 个自然日，截止时刻作为资源占用与班次查询的开区间上界。 */
+    private LocalDateTime schedulingEnd(LocalDate firstDay) {
+        return firstDay.plusDays(MAX_CALENDAR_DAYS).atStartOfDay();
+    }
+
     private SchedulingInputs loadInputs(List<PlnIssueEntity> issues, LocalDate rangeStart) {
+        return loadInputs(issues, rangeStart, false);
+    }
+
+    private SchedulingInputs loadInputs(List<PlnIssueEntity> issues, LocalDate rangeStart, boolean physicalBatch) {
         RouteCatalog routes = loadRoutes(issues);
         ProcedureCatalog procedures = loadProcedures();
-        List<MdmClassesEntity> shifts = loadShifts();
-        Map<LocalDate, Boolean> workDays = loadWorkDays(rangeStart.minusDays(1), rangeStart.plusDays(MAX_CALENDAR_DAYS));
-        LocalDateTime deviceRangeStart = rangeStart.minusDays(1).atStartOfDay();
-        LocalDateTime deviceRangeEnd = rangeStart.plusDays(MAX_CALENDAR_DAYS).atTime(LocalTime.MAX);
-        DeviceAvailabilityCatalog devices = loadDeviceAvailability(deviceCodes(routes), deviceRangeStart, deviceRangeEnd);
+        // MDM 人员与工装查询最多覆盖 730 天，所有求解资源共同使用这个半开区间。
+        LocalDateTime resourceStart = rangeStart.atStartOfDay();
+        LocalDateTime resourceEnd = schedulingEnd(rangeStart);
+        LocalDate last = resourceEnd.toLocalDate().minusDays(1);
+        WorkingCalendar calendar = physicalBatch ? verifiedBatchCalendar(issues, rangeStart, last)
+                : new WorkingCalendar(rangeStart.minusDays(1), last,
+                        loadShifts(), loadWorkDays(rangeStart.minusDays(1), last));
+        // 前一天的班表用于接续跨午夜夜班，最后一班也只能排到资源查询的截止时刻。
+        calendar = calendar.within(resourceStart, resourceEnd);
+        DeviceAvailabilityCatalog devices = loadDeviceAvailability(deviceCodes(routes), resourceStart, resourceEnd);
         WorkforceAvailabilityCatalog workforce = loadWorkforceAvailability(employeeCodes(routes), processCodes(routes),
-                deviceRangeStart, deviceRangeEnd);
-        ToolingAvailabilityCatalog tooling = loadToolingAvailability(routes, deviceRangeStart, deviceRangeEnd);
-        ChangeoverCatalog changeover = loadChangeoverCatalog(issues, deviceRangeStart, deviceRangeEnd);
+                resourceStart, resourceEnd);
+        ToolingAvailabilityCatalog tooling = loadToolingAvailability(routes, resourceStart, resourceEnd);
+        ChangeoverCatalog changeover = loadChangeoverCatalog(issues, resourceStart, resourceEnd);
         DurationCalibrationCatalog durationCalibration = loadDurationCalibrationCatalog(issues, routes);
-        return new SchedulingInputs(routes, procedures, devices, workforce, tooling, changeover, durationCalibration,
-                new WorkingCalendar(rangeStart.minusDays(1), rangeStart.plusDays(MAX_CALENDAR_DAYS), shifts, workDays));
+        return new SchedulingInputs(routes, procedures, devices, workforce, tooling, changeover,
+                durationCalibration, calendar);
     }
 
     private DurationCalibrationCatalog loadDurationCalibrationCatalog(List<PlnIssueEntity> issues,
@@ -3001,7 +3120,9 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
                     || !Objects.equals(String.valueOf(source.getGraphRevision()), graph.path("graphRevision").asText())) {
                 throw new CheckedException("工程版本内部路线图身份、组织或节点范围不完整");
             }
-            MdmProcessRouteDTO route = OBJECT_MAPPER.treeToValue(routeNode, MdmProcessRouteDTO.class);
+            // 工程发布保存整条路线实体，排程仅读取路线投影；审计列、图版本等由原包指纹覆盖。
+            MdmProcessRouteDTO route = OBJECT_MAPPER.readerFor(MdmProcessRouteDTO.class)
+                    .without(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).readValue(routeNode);
             route.setProcedureSnapshot(graph.path("procedureSnapshot").isMissingNode()
                     ? null : graph.path("procedureSnapshot"));
             List<MdmProcessRouteWorkingVO> workings = OBJECT_MAPPER.convertValue(procedures,
@@ -3023,9 +3144,7 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
                         || !Objects.equals(working.getProcessCode(), frozen.path("processCode").asText())) {
                     throw new CheckedException("工程版本路线节点与执行资源快照不一致");
                 }
-                working.setMdmProcessProcedureWorkList(OBJECT_MAPPER.convertValue(frozen.path("works"),
-                        new TypeReference<List<MdmProcessProcedureWorkVO>>() {
-                        }));
+                working.setMdmProcessProcedureWorkList(frozenWorksites(source, working, frozen.path("works")));
             }
             if (!seen.equals(byNode.keySet())) {
                 throw new CheckedException("工程版本节点执行资源范围不完整");
@@ -3037,6 +3156,49 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         } catch (Exception ex) {
             throw new CheckedException("工程版本冻结路线无法解析，必须重新完成工程发布");
         }
+    }
+
+    /**
+     * 将原工程包工位投影为排程资源。当前包从实际工厂层级读工位，从同版工序绑定读产能、
+     * 设备与人员；历史平面快照继续使用发布时的工位和能力。
+     */
+    private List<MdmProcessProcedureWorkVO> frozenWorksites(MdmRouteEngineeringDTO.ProductionPackage source,
+            MdmProcessRouteWorkingVO node, JsonNode works) throws JsonProcessingException {
+        List<MdmProcessProcedureWorkVO> result = new ArrayList<>();
+        for (JsonNode work : works) {
+            if (!work.has("binding") && !work.has("actual")) {
+                result.add(OBJECT_MAPPER.treeToValue(work, MdmProcessProcedureWorkVO.class));
+                continue;
+            }
+            if (!work.path("binding").isObject() || !work.path("actual").isObject()) {
+                throw new CheckedException("工程节点[" + node.getRouteNodeCode() + "]缺少工位绑定或实际工厂层级");
+            }
+            MdmStationSettingEntity binding = OBJECT_MAPPER.treeToValue(
+                    work.get("binding"), MdmStationSettingEntity.class);
+            var actual = OBJECT_MAPPER.treeToValue(work.get("actual"), MdmFactoryModelAncestorVO.class);
+            if (!Objects.equals(source.getTenantId(), Objects.toString(binding.getTenantId(), null))
+                    || !Objects.equals(source.getFactoryCode(), binding.getFactoryCode())
+                    || !Objects.equals(source.getFactoryCode(), actual.getFactoryCode())
+                    || !Objects.equals(node.getProcessCode(), binding.getProcedureCode())
+                    || !Boolean.TRUE.equals(binding.getStatus()) || !"0".equals(binding.getDelFlag())
+                    || actual.getStationId() == null || !Objects.equals(binding.getStationId(), actual.getStationId())
+                    || StrUtil.isBlank(actual.getStationCode()) || StrUtil.isBlank(actual.getStationName())
+                    || !Objects.equals(binding.getStationCode(), actual.getStationCode())
+                    || !Objects.equals(binding.getLineId(), actual.getLineId())
+                    || !Objects.equals(binding.getWorkshopId(), actual.getWorkshopId())
+                    || !Objects.equals(binding.getFactoryId(), actual.getFactoryId())) {
+                throw new CheckedException("工程节点[" + node.getRouteNodeCode() + "]的工位归属或启用状态不一致");
+            }
+            MdmProcessProcedureWorkVO resource = new MdmProcessProcedureWorkVO();
+            BeanUtils.copyProperties(binding, resource);
+            resource.setWorkCode(actual.getStationCode());
+            resource.setWorkName(actual.getStationName());
+            resource.setLineCode(actual.getLineCode());
+            resource.setLineName(actual.getLineName());
+            resource.setPrimary(binding.getIsPrimary());
+            result.add(resource);
+        }
+        return result;
     }
 
     private boolean completeEngineeringBinding(PlnIssueEntity issue) {
@@ -3056,6 +3218,7 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
                 && Objects.equals(issue.getEngineeringRouteCode(), resolved.getRouteCode())
                 && Objects.equals(issue.getEngineeringBomId(), resolved.getBomId())
                 && Objects.equals(issue.getEngineeringBomVersion(), resolved.getBomVersion())
+                && (issue.getTenantId() == null || issue.getTenantId().toString().equals(resolved.getTenantId()))
                 && Objects.equals(issue.getFactoryCode(), resolved.getFactoryCode())
                 && Objects.equals(issue.getProductCode(), resolved.getProductCode());
     }
@@ -3090,6 +3253,59 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
             log.warn("[工序排程] 读取工序标准时间失败，原因:{}", e.getMessage());
             return new ProcedureCatalog(Map.of(), false);
         }
+    }
+
+    private boolean isSplitOrMerged(PlnSchedulingBatchEntity batch) {
+        return batch != null && ("SPLIT".equals(batch.getBatchType()) || "MERGED".equals(batch.getBatchType()));
+    }
+
+    /**
+     * 正式执行批按所属工厂的启用班次和租户工作日历排程。多读前一天以覆盖跨午夜班次；
+     * 日历成功返回空集代表没有例外日期，读取失败则无法证明候选时段可用。
+     */
+    private WorkingCalendar verifiedBatchCalendar(List<PlnIssueEntity> issues, LocalDate first, LocalDate last) {
+        PlnIssueEntity issue = issues.get(0);
+        if (issue.getTenantId() == null || StrUtil.isBlank(issue.getFactoryCode())
+                || issues.stream().anyMatch(other -> !Objects.equals(issue.getTenantId(), other.getTenantId())
+                        || !Objects.equals(issue.getFactoryCode(), other.getFactoryCode()))) {
+            throw new CheckedException("执行批的排程日历须属于同一租户和工厂");
+        }
+        LocalDate from = first.minusDays(1);
+        List<MdmClassesEntity> shifts;
+        List<MdmCalendarEntity> days;
+        try {
+            var classes = remoteClassesService.listActive();
+            var calendar = remoteCalendarService.listByRange(from, last);
+            if (classes == null || !classes.isOk() || classes.getData() == null
+                    || calendar == null || !calendar.isOk() || calendar.getData() == null) {
+                throw new CheckedException("无法取得执行批的启用班次或工作日历，请恢复 MDM 后重试");
+            }
+            shifts = classes.getData().stream().filter(item -> Objects.equals(issue.getTenantId(), item.getTenantId())
+                    && Objects.equals(issue.getFactoryCode(), item.getFactoryCode())
+                    && Boolean.TRUE.equals(item.getStatus())).toList();
+            days = calendar.getData();
+        } catch (CheckedException ex) {
+            throw ex;
+        } catch (RuntimeException ex) {
+            log.warn("[工序排程] 无法读取执行批日历，工厂={}", issue.getFactoryCode(), ex);
+            throw new CheckedException("无法读取执行批班次或工作日历，请恢复 MDM 后重试");
+        }
+        if (shifts.isEmpty() || shifts.stream().anyMatch(item -> item.getStartTime() == null || item.getEndTime() == null)) {
+            throw new CheckedException("工厂[" + issue.getFactoryCode() + "]缺少有效班次，请检查启用班次和起止时间");
+        }
+        Map<LocalDate, Boolean> exceptions = new HashMap<>();
+        for (MdmCalendarEntity day : days) {
+            if (!Objects.equals(issue.getTenantId(), day.getTenantId()) || day.getTime() == null
+                    || (!"0".equals(day.getStatus()) && !"1".equals(day.getStatus()))) {
+                throw new CheckedException("工作日历返回的租户、日期或工作状态与执行批不符");
+            }
+            boolean working = "0".equals(day.getStatus());
+            Boolean previous = exceptions.putIfAbsent(day.getTime(), working);
+            if (previous != null && previous != working) {
+                throw new CheckedException("工作日历[" + day.getTime() + "]同时被配置为工作日和休息日");
+            }
+        }
+        return new WorkingCalendar(from, last, shifts, exceptions);
     }
 
     private List<MdmClassesEntity> loadShifts() {
@@ -3127,12 +3343,12 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
 
     private Map<String, List<BookedInterval>> loadBookings(Long taskId, Long excludedIssueId,
                                                            LocalDateTime start, LocalDateTime end) {
-        return loadBookings(taskId, excludedIssueId, start, end, null, null);
+        return loadBookings(taskId, excludedIssueId, start, end, null, null, null);
     }
 
     private Map<String, List<BookedInterval>> loadBookings(Long taskId, Long excludedIssueId,
                                                            LocalDateTime start, LocalDateTime end,
-                                                           Long excludedLockedTaskId, Long excludedLockedIssueId) {
+                                                           Long excludedLockedTaskId, Long excludedLockedIssueId, Long excludedBatchId) {
         List<PlnSchedulingOperationEntity> rows = operationMapper.selectList(
                 new LambdaQueryWrapper<PlnSchedulingOperationEntity>()
                         .isNotNull(PlnSchedulingOperationEntity::getScheduledStartTime)
@@ -3142,7 +3358,8 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         Map<String, List<BookedInterval>> bookings = new LinkedHashMap<>();
         rows.stream().filter(item -> (Boolean.TRUE.equals(item.getLockStatus())
                         && !(Objects.equals(excludedLockedTaskId, item.getTaskId())
-                        && Objects.equals(excludedLockedIssueId, item.getIssueId())))
+                        && Objects.equals(excludedLockedIssueId, item.getIssueId())
+                        && (excludedBatchId == null || Objects.equals(excludedBatchId, item.getSchedulingBatchId()))))
                         || (Objects.equals(taskId, item.getTaskId()) && !Objects.equals(excludedIssueId, item.getIssueId())))
                 .forEach(item -> operationKeys(item).forEach(key -> bookings.computeIfAbsent(key, ignored -> new ArrayList<>())
                         .add(new BookedInterval(item.getScheduledStartTime(), item.getScheduledEndTime(),
@@ -3231,18 +3448,19 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
     }
 
     private Map<String, BigDecimal> loadToolingLifeReservations(Long taskId, Long excludedIssueId) {
-        return loadToolingLifeReservations(taskId, excludedIssueId, null, null);
+        return loadToolingLifeReservations(taskId, excludedIssueId, null, null, null);
     }
 
     private Map<String, BigDecimal> loadToolingLifeReservations(Long taskId, Long excludedIssueId,
                                                                 Long excludedLockedTaskId,
-                                                                Long excludedLockedIssueId) {
+                                                                Long excludedLockedIssueId, Long excludedBatchId) {
         Map<String, BigDecimal> result = new LinkedHashMap<>();
         operationMapper.selectList(new LambdaQueryWrapper<PlnSchedulingOperationEntity>()
                         .isNotNull(PlnSchedulingOperationEntity::getToolingLifeUsageSnapshot)).stream()
                 .filter(item -> (Boolean.TRUE.equals(item.getLockStatus())
                         && !(Objects.equals(excludedLockedTaskId, item.getTaskId())
-                        && Objects.equals(excludedLockedIssueId, item.getIssueId())))
+                        && Objects.equals(excludedLockedIssueId, item.getIssueId())
+                        && (excludedBatchId == null || Objects.equals(excludedBatchId, item.getSchedulingBatchId()))))
                         || Objects.equals(taskId, item.getTaskId()) && !Objects.equals(excludedIssueId, item.getIssueId()))
                 .forEach(item -> parseLifeUsage(item.getToolingLifeUsageSnapshot()).forEach(
                         (code, usage) -> result.merge(code, usage, BigDecimal::add)));
@@ -3262,20 +3480,19 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         return result;
     }
 
-    @SuppressWarnings("unchecked")
+    /** 按精确十进制读取锁定时的逐件寿命预占，避免经 Double 丢失小数。 */
     private Map<String, BigDecimal> parseLifeUsage(String snapshot) {
         if (StrUtil.isBlank(snapshot)) {
             return Map.of();
         }
         try {
-            Map<String, Object> raw = OBJECT_MAPPER.readValue(snapshot, Map.class);
-            Map<String, BigDecimal> result = new LinkedHashMap<>();
-            raw.forEach((code, value) -> {
-                if (StrUtil.isNotBlank(code) && value != null) {
-                    result.put(code, new BigDecimal(String.valueOf(value)));
-                }
-            });
-            return result;
+            Map<String, BigDecimal> usage = OBJECT_MAPPER.readValue(snapshot,
+                    new TypeReference<Map<String, BigDecimal>>() {});
+            if (usage == null || usage.entrySet().stream().anyMatch(entry ->
+                    StrUtil.isBlank(entry.getKey()) || entry.getValue() == null || entry.getValue().signum() <= 0)) {
+                throw new IllegalArgumentException("工装编码或预占用量无效");
+            }
+            return usage;
         } catch (Exception ex) {
             throw new CheckedException("历史工装寿命预占快照损坏，禁止继续排产");
         }
@@ -3357,7 +3574,9 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         BigDecimal value = Optional.ofNullable(requirement.getUsageValue()).orElse(BigDecimal.ONE);
         String mode = StrUtil.blankToDefault(requirement.getUsageMode(), "FIXED").toUpperCase(Locale.ROOT);
         if ("PER_QUANTITY".equals(mode)) {
-            return value.multiply(Optional.ofNullable(plannedQuantity).orElse(BigDecimal.ONE));
+            // 工装账本以六位小数结算，与按小时计量一样向上预占最小计量单位。
+            return value.multiply(Optional.ofNullable(plannedQuantity).orElse(BigDecimal.ONE))
+                    .setScale(6, RoundingMode.CEILING);
         }
         if ("PER_HOUR".equals(mode)) {
             return value.multiply(BigDecimal.valueOf(duration.runMinutes))
@@ -3712,7 +3931,8 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         }
 
         private String familyName(String familyCode) {
-            return familyNames.get(familyCode);
+            // 未启用换型治理时允许物料不分族，空族也没有可显示的名称。
+            return familyCode == null ? null : familyNames.get(familyCode);
         }
     }
 
@@ -4030,6 +4250,16 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
             return merged;
         }
 
+        /** 保留与资源目录重叠的有效工时，含首日凌晨由上一班次延续的时间。 */
+        private WorkingCalendar within(LocalDateTime start, LocalDateTime end) {
+            List<TimeWindow> available = windows.stream()
+                    .filter(window -> window.end.isAfter(start) && window.start.isBefore(end))
+                    .map(window -> new TimeWindow(window.start.isBefore(start) ? start : window.start,
+                            window.end.isAfter(end) ? end : window.end))
+                    .toList();
+            return new WorkingCalendar(available, dailyMinutes);
+        }
+
         private WorkingCalendar intersect(List<MdmWorkforceWindowDTO> workforceWindows) {
             List<TimeWindow> intersections = new ArrayList<>();
             for (TimeWindow base : windows) {
@@ -4062,6 +4292,13 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
                 }
             }
             return null;
+        }
+
+        /** 开工须落在有效窗口内；午休、休息日和跨班空档均不占有效工时。 */
+        private boolean fits(PlnSchedulingOperationEntity operation) {
+            LocalDateTime start = operation.getScheduledStartTime();
+            return Objects.equals(start, nextWorkingInstant(start))
+                    && Objects.equals(operation.getScheduledEndTime(), addWorkingMinutes(start, operation.getActiveMinutes()));
         }
 
         private LocalDateTime addWorkingMinutes(LocalDateTime start, long minutes) {

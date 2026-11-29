@@ -4,6 +4,7 @@ import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.kitex.common.core.exception.CheckedException;
+import com.kitex.mom.mes.dto.MesTaskReceiveDTO;
 import com.kitex.mom.plan.dto.PlnSchedulingBatchConfigureDTO;
 import com.kitex.mom.plan.dto.PlnSchedulingBatchLedgerDTO;
 import com.kitex.mom.plan.entity.*;
@@ -21,6 +22,7 @@ import java.util.*;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+/** 管理正式排产的批次、来源分配和调整记录，锁定前核对工程版本、物料计量及数量守恒。 */
 @Service
 @RequiredArgsConstructor
 public class PlnSchedulingBatchServiceImpl implements PlnSchedulingBatchService {
@@ -31,6 +33,7 @@ public class PlnSchedulingBatchServiceImpl implements PlnSchedulingBatchService 
     private final PlnSchedulingTaskDetailMapper detailMapper;
     private final PlnSchedulingOperationMapper operationMapper;
     private final PlnIssueMapper issueMapper;
+    private final PlnBatchMaterialQuantities materialQuantities;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -151,14 +154,20 @@ public class PlnSchedulingBatchServiceImpl implements PlnSchedulingBatchService 
             require(current != null && "0".equals(current.getStatus())
                             && !Boolean.TRUE.equals(current.getLockStatus()),
                     "计划[" + detail.getIssueNo() + "]已下达或已被锁定");
+            require(Objects.equals(task.getFactoryCode(), current.getFactoryCode())
+                            && Objects.equals(current.getFactoryCode(), detail.getFactoryCode())
+                            && Objects.equals(current.getProductCode(), detail.getProductCode()),
+                    "计划[" + detail.getIssueNo() + "]的工厂或产品与原排产明细不一致");
             require(same(detail.getNum(), current.getNum()),
                     "计划[" + detail.getIssueNo() + "]数量已变化");
             require(sameEngineeringBinding(detail, current),
                     "计划[" + detail.getIssueNo() + "]工程版本已变化，必须重新排产");
         }
 
+        var modes = materialQuantities.load(task.getFactoryCode(),
+                details.stream().map(PlnSchedulingTaskDetailEntity::getProductCode).toList());
         int allocationCount = dto.getBatches().stream()
-                .map(PlnSchedulingBatchConfigureDTO.Batch::getAllocations)
+                .filter(Objects::nonNull).map(PlnSchedulingBatchConfigureDTO.Batch::getAllocations)
                 .filter(Objects::nonNull).mapToInt(List::size).sum();
         require(allocationCount <= 1000, "单次批次调整的来源分配不能超过1000行");
         Map<Long, BigDecimal> allocatedByIssue = new LinkedHashMap<>();
@@ -172,16 +181,23 @@ public class PlnSchedulingBatchServiceImpl implements PlnSchedulingBatchService 
                 require(allocation != null && allocation.getIssueId() != null
                                 && detailByIssue.containsKey(allocation.getIssueId()),
                         "第" + (batchIndex + 1) + "个批次包含非本任务计划");
-                require(positive(allocation.getQuantity()), "批次来源分配数量必须大于0");
+                var source = detailByIssue.get(allocation.getIssueId());
+                modes.get(source.getProductCode()).checkPlanSource(String.valueOf(batchIndex + 1), source.getProductCode(),
+                        source.getIssueNo(), source.getNum(), allocation.getQuantity());
                 require(issueIds.add(allocation.getIssueId()), "同一批次内不能重复引用同一计划");
                 allocatedByIssue.merge(allocation.getIssueId(), allocation.getQuantity(), BigDecimal::add);
                 batchOccurrencesByIssue.merge(allocation.getIssueId(), 1, Integer::sum);
             }
+            BigDecimal batchQuantity = sum(requestedBatch.getAllocations().stream()
+                    .map(PlnSchedulingBatchConfigureDTO.Allocation::getQuantity).toList());
+            require(batchQuantity.precision() - batchQuantity.scale() <= 12,
+                    "第" + (batchIndex + 1) + "批合计数量超出 12 位整数上限，请拆分批次");
             validateMergeCompatibility(issueIds.stream().map(detailByIssue::get).toList(), batchIndex + 1);
         }
         for (PlnSchedulingTaskDetailEntity detail : details) {
             require(same(detail.getNum(), allocatedByIssue.get(detail.getIssueId())),
-                    "计划[" + detail.getIssueNo() + "]分配量必须与计划量完全一致");
+                    "来源计划[" + detail.getIssueNo() + "]原计划量 " + detail.getNum().toPlainString()
+                            + "，已分配 " + allocatedByIssue.getOrDefault(detail.getIssueId(), BigDecimal.ZERO).toPlainString());
         }
         require(allocatedByIssue.size() == details.size(), "每张计划都必须完整分配到批次");
 
@@ -274,6 +290,42 @@ public class PlnSchedulingBatchServiceImpl implements PlnSchedulingBatchService 
                         .setAllocations(byBatch.getOrDefault(batch.getId(), List.of()))).toList());
     }
 
+    /** 发送第一批前校验全部待接单来源。MES 接单时再读取实际物料并冻结，覆盖两次操作间的配置变更。 */
+    @Override
+    public void validatePendingBatchQuantities(List<MesTaskReceiveDTO> pending) {
+        if (pending.isEmpty()) {
+            return;
+        }
+        String factory = pending.get(0).getFactoryCode();
+        if (pending.stream().anyMatch(batch -> !Objects.equals(factory, batch.getFactoryCode()))) {
+            throw new CheckedException("本次 APS 下达包含其他工厂的批次，禁止发送");
+        }
+        var modes = materialQuantities.load(factory, pending.stream().map(MesTaskReceiveDTO::getMatCode).toList());
+        for (var batch : pending) {
+            for (var source : batch.getApsBatchAllocations()) {
+                modes.get(batch.getMatCode()).checkPlanSource(batch.getApsBatchNo(), batch.getMatCode(), source.getIssueNo(),
+                        source.getIssueQuantitySnapshot(), source.getAllocatedQuantity());
+            }
+        }
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(readOnly = true)
+    public PlnSchedulingBatchLedgerDTO editableLedger(Long taskId) {
+        var task = taskMapper.selectById(taskId);
+        require(task != null && "official".equalsIgnoreCase(task.getMode())
+                && "WAIT_CONFIRM".equalsIgnoreCase(task.getTaskStatus()) && !Boolean.TRUE.equals(task.getResultArchived()),
+                "仅待确认的正式排产任务可编辑拆合批");
+        var ledger = ledger(taskId);
+        var products = ledger.getBatches().stream().flatMap(batch -> batch.getAllocations().stream())
+                .map(PlnSchedulingBatchAllocationEntity::getProductCode).toList();
+        var modes = materialQuantities.load(task.getFactoryCode(), products);
+        var codes = modes.entrySet().stream().collect(Collectors.toMap(Map.Entry::getKey, entry -> entry.getValue().name()));
+        ledger.getBatches().forEach(batch -> batch.setMaterialModes(codes));
+        return ledger;
+    }
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void validateBeforeLock(Long taskId) {
@@ -309,8 +361,26 @@ public class PlnSchedulingBatchServiceImpl implements PlnSchedulingBatchService 
             require(same(issue.getNum(), allocatedByIssue.get(detail.getIssueId())),
                     "计划[" + detail.getIssueNo() + "]批次分配数量不守恒");
         }
+        var task = taskMapper.selectById(taskId);
+        require(task != null, "排产任务不存在，请刷新后核对");
+        var modes = materialQuantities.load(task.getFactoryCode(),
+                details.stream().map(PlnSchedulingTaskDetailEntity::getProductCode).toList());
         for (PlnSchedulingBatchLedgerDTO.Batch item : ledger.getBatches()) {
             PlnSchedulingBatchEntity batch = item.getHeader();
+            for (var row : item.getAllocations()) {
+                var issue = current.get(row.getIssueId());
+                require(issue != null && Objects.equals(issue.getProductCode(), row.getProductCode())
+                                && modes.containsKey(row.getProductCode()) && Objects.equals(task.getFactoryCode(), batch.getFactoryCode())
+                                && Objects.equals(issue.getFactoryCode(), batch.getFactoryCode())
+                                && Objects.equals(row.getFactoryCode(), batch.getFactoryCode())
+                                && same(issue.getNum(), row.getIssueQuantitySnapshot()),
+                        "批次[" + batch.getBatchNo() + "]来源计划[" + row.getIssueNo() + "]的产品、工厂或原计划量不符");
+                modes.get(issue.getProductCode()).checkPlanSource(batch.getBatchNo(), issue.getProductCode(),
+                        issue.getIssueNo(), issue.getNum(), row.getAllocatedQuantity());
+            }
+        }
+        for (var item : ledger.getBatches()) {
+            var batch = item.getHeader();
             BigDecimal allocationTotal = sum(item.getAllocations().stream()
                     .map(PlnSchedulingBatchAllocationEntity::getAllocatedQuantity).toList());
             require(positive(batch.getPlannedQuantity()) && same(batch.getPlannedQuantity(), allocationTotal),

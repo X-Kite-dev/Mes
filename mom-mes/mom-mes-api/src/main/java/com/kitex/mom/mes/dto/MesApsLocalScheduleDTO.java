@@ -59,6 +59,11 @@ public final class MesApsLocalScheduleDTO {
         private String requestId;
         private String planNo;
         private String factoryCode;
+        /** 选定的 APS 执行批及其完整来源；旧普通工单命令省略该字段。 */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        @io.swagger.v3.oas.annotations.media.Schema(description = "执行批次与完整来源份额")
+        private MesShortageBatchDTO batch;
+
         private String expectedExecutionFingerprint;
         private Long replanCaseId;
         private List<OperationUpdate> operations;

@@ -99,6 +99,15 @@ public class MesWarehouseStockFeedJudgeController {
         return R.ok(service.detail(id));
     }
 
+    /** 供工单详情与退料审核台按同一原申请核对线边实扣。 */
+    @Operation(summary = "分页核对原退料申请的实际线边转出")
+    @GetMapping("/{id}/outbounds")
+    @PreAuthorize("@pms.hasPermission('stockFeedJudge:show')")
+    public R<IPage<MesWarehouseFeedDTO.OutboundLine>> outboundLines(@PathVariable Long id,
+            @RequestParam(defaultValue = "1") long current, @RequestParam(defaultValue = "10") long size) {
+        return R.ok(service.outboundLines(id, current, size));
+    }
+
     @Operation(summary = "提交线边余料退库申请")
     @SysLog("提交线边余料退库申请")
     @PostMapping("/submit")

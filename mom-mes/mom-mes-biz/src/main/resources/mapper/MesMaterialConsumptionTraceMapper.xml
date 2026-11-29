@@ -286,8 +286,7 @@
 				AND r.feed_id=#{feedId} ORDER BY r.id
 			</when>
 			<when test="kind == 'GOOD_BACKFLUSH'">
-				<!-- 恢复入库会产生新库存行。先在整份原报工内核对同次纠正的出入流水，再选本行；
-				     同批次、同量的多笔出入无法区分时，不把同一张入库凭证分给多条原耗料。 -->
+				<!-- 新纠正按原分配指向的入库流水读取。历史分配只在未被认领的流水中双向唯一时关联。 -->
 				SELECT receipt.*
 				FROM (
 					SELECT outgoing.id AS original_id, incoming.id AS receipt_id,
@@ -302,7 +301,8 @@
 					JOIN mom_mes.mes_warehouse_inout incoming
 						ON incoming.tenant_id = outgoing.tenant_id AND incoming.factory_code = outgoing.factory_code
 						AND incoming.bill_id = outgoing.bill_id AND incoming.bill_no = outgoing.bill_no
-						AND incoming.mat_code = outgoing.mat_code AND incoming.mat_unit = outgoing.mat_unit
+							AND incoming.mat_code = outgoing.mat_code
+							AND incoming.mat_unit IS NOT DISTINCT FROM outgoing.mat_unit
 						AND incoming.mat_batch IS NOT DISTINCT FROM outgoing.mat_batch
 						AND incoming.mat_barcode IS NOT DISTINCT FROM outgoing.mat_barcode
 						AND incoming.requirement_mat_code IS NOT DISTINCT FROM outgoing.requirement_mat_code
@@ -321,6 +321,13 @@
 						AND report.id = #{rootId} AND report.task_code = #{task}
 						AND report.arrange_code = #{arrange} AND report.produce_task_code = #{produce}
 						AND report.request_id = #{request} AND outgoing.mat_code = #{material}
+						AND (
+							line.restore_inflow_id = incoming.id
+							OR (line.restore_inflow_id IS NULL AND outgoing.mat_unit IS NOT NULL AND NOT EXISTS (
+								SELECT 1 FROM mom_mes.mes_report_quantity_correction_line claimed
+								WHERE claimed.restore_inflow_id = incoming.id
+							))
+						)
 						AND (
 							line.correction_quantity = incoming.operate_num
 							OR (line.id IS NULL AND incoming.biz_type = 'report_reverse_material_in'

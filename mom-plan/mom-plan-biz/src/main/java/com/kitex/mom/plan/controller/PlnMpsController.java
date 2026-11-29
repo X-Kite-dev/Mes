@@ -17,6 +17,9 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
+import java.math.BigDecimal;
+import java.util.List;
+
 @RestController
 @RequiredArgsConstructor
 @RequestMapping("/plnMps")
@@ -54,6 +57,15 @@ public class PlnMpsController {
                                                    @RequestParam(required = false) String productCode,
                                                    @RequestParam(required = false) String warehouseCode) {
         return R.ok(service.eligibleDemands(page, factoryCode, productCode, warehouseCode));
+    }
+
+    /** 计划员手工拆桶前读取物料当前的两个合法分量，不更改原计划。 */
+    @GetMapping("/split-bucket")
+    @Operation(summary = "预览原需求的两桶拆分数量")
+    @PreAuthorize("@pms.hasPermission('plan_mps_view')")
+    public R<List<String>> splitBucket(@RequestParam String factoryCode, @RequestParam Long demandId,
+                                                @RequestParam BigDecimal quantity) {
+        return R.ok(service.splitBucket(factoryCode, demandId, quantity));
     }
 
     @GetMapping("/{id}")

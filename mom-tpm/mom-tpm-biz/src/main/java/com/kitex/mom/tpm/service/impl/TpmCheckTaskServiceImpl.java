@@ -1,9 +1,9 @@
 package com.kitex.mom.tpm.service.impl;
 
 import cn.hutool.core.collection.CollUtil;
-import cn.hutool.core.util.ObjectUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.kitex.common.core.constant.CommonConstants;
 import com.kitex.common.core.constant.enums.YesNoEnum;
@@ -12,17 +12,22 @@ import com.kitex.common.core.util.R;
 import com.kitex.common.security.service.MomUser;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.common.seq.api.feign.RemoteSeqConfigService;
+import com.kitex.mom.mdm.dto.MdmStationPowerProof;
+import com.kitex.mom.mdm.dto.MdmInspectionPowerCommand;
 import com.kitex.mom.mdm.entity.MdmDeviceEntity;
 import com.kitex.mom.mdm.enums.DeviceStateEnum;
 import com.kitex.mom.mdm.enums.YesOrNoStateEnum;
 import com.kitex.mom.mdm.feign.RemoteDeviceService;
 import com.kitex.mom.tpm.dto.DeviceChangeMoldDto;
 import com.kitex.mom.tpm.dto.DeviceCheckTaskStartDto;
+import com.kitex.mom.tpm.dto.TpmStationPowerObservation;
+import com.kitex.mom.tpm.dto.TpmStationPowerOriginal;
 import com.kitex.mom.tpm.dto.TpmCheckTaskDTO;
 import com.kitex.mom.tpm.entity.*;
 import com.kitex.mom.tpm.enums.*;
 import com.kitex.mom.tpm.event.EventPublisherUtil;
 import com.kitex.mom.tpm.mapper.TpmCheckTaskMapper;
+import com.kitex.mom.tpm.mapper.TpmDeviceItemMapper;
 import com.kitex.mom.tpm.mapper.TpmMaintenanceTaskMapper;
 import com.kitex.mom.tpm.mapper.TpmRepairTaskMapper;
 import com.kitex.mom.tpm.service.*;
@@ -50,8 +55,8 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
     private final TpmCheckTaskDetailsService tpmCheckTaskDetailsService;
     private final TpmCheckRecordService tpmCheckRecordService;
     private final RemoteDeviceService remoteDeviceService;
-    private final TpmDeviceItemService tpmDeviceItemService;
-    private final TpmCheckItemService tpmCheckItemService;
+    private final TpmDeviceItemMapper deviceItems;
+    private final TpmInspectionAccess inspectionAccess;
     private final RemoteSeqConfigService remoteSeqConfigService;
     private final EventPublisherUtil eventPublisherUtil;
     private final TpmDeviceMoldRelaService moldRelaService;
@@ -72,12 +77,13 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
     @Override
     public TpmCheckTaskEntity getTaskById(Long id) {
         //查询主表
-        TpmCheckTaskEntity byId = this.getById(id);
+        var scope = inspectionAccess.current(false);
+        TpmCheckTaskEntity byId = getOne(new LambdaQueryWrapper<TpmCheckTaskEntity>()
+                .eq(TpmCheckTaskEntity::getTenantId, scope.tenant())
+                .eq(TpmCheckTaskEntity::getFactoryCode, scope.factory())
+                .eq(TpmCheckTaskEntity::getId, id));
         require(byId != null, "点检任务不存在");
-        //查询子表
-        List<TpmCheckTaskDetailsEntity> detailsList = tpmCheckTaskDetailsService.list(new LambdaQueryWrapper<TpmCheckTaskDetailsEntity>()
-                .eq(TpmCheckTaskDetailsEntity::getTaskCode, byId.getTaskCode()));
-        byId.setDetailsList(detailsList);
+		byId.setDetailsList(tpmCheckTaskDetailsService.forTask(byId.getId()));
         return byId;
     }
 
@@ -90,8 +96,18 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Boolean handle(TpmCheckTaskEntity tpmCheckTask) {
+        return completeInspection(tpmCheckTask, true);
+    }
+
+    /**
+     * 办结原检项。独立开机任务通过后办理设备运行；工站即时点检由外层在设备、模具均通过后统一办理。
+     */
+    private boolean completeInspection(TpmCheckTaskEntity tpmCheckTask, boolean startOnCompletion) {
         require(tpmCheckTask != null && tpmCheckTask.getId() != null, "点检任务ID不能为空");
+        var scope = inspectionAccess.current(true);
         TpmCheckTaskEntity task = this.getOne(new LambdaQueryWrapper<TpmCheckTaskEntity>()
+                .eq(TpmCheckTaskEntity::getTenantId, scope.tenant())
+                .eq(TpmCheckTaskEntity::getFactoryCode, scope.factory())
                 .eq(TpmCheckTaskEntity::getId, tpmCheckTask.getId()).last("FOR UPDATE"));
         require(task != null, "点检任务不存在");
         require(!CheckTaskStateEnum.HANDLE.getCode().equals(task.getState()), "点检任务已完成，禁止重复处理");
@@ -101,10 +117,7 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
             require(Objects.equals(task.getHandlePersonCode(), user.getUsername()), "仅任务被指派人可以提交点检结果");
         }
 
-        List<TpmCheckTaskDetailsEntity> storedDetails = tpmCheckTaskDetailsService.list(
-                new LambdaQueryWrapper<TpmCheckTaskDetailsEntity>()
-                        .eq(TpmCheckTaskDetailsEntity::getTaskCode, task.getTaskCode())
-                        .orderByAsc(TpmCheckTaskDetailsEntity::getId));
+		List<TpmCheckTaskDetailsEntity> storedDetails = tpmCheckTaskDetailsService.forTask(task.getId());
         List<TpmCheckTaskDetailsEntity> submitted = tpmCheckTask.getDetailsList();
         require(CollUtil.isNotEmpty(storedDetails) && CollUtil.isNotEmpty(submitted), "点检任务明细不能为空");
         require(storedDetails.size() == submitted.size(), "点检任务明细数量与服务端记录不一致");
@@ -141,6 +154,7 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
         task.setFailureAction(failed.isEmpty() ? null : highestAction);
         task.setState(CheckTaskStateEnum.HANDLE.getCode());
         task.setHandleTime(now);
+        deviceItems.lockDevice(scope.tenant(), scope.factory(), task.getDeviceCode());
         MdmDeviceEntity device = getDevice(task.getDeviceCode());
         boolean productionBlocking = !failed.isEmpty() && !CheckFailureActionEnum.WARN.getCode().equals(highestAction);
         if (productionBlocking) {
@@ -177,21 +191,76 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
             }
         } else {
             task.setBlockStatus("NONE");
-            // 开机点检只有“通过”或规则明确为“仅告警”的不合格才允许打开生产可用闸门。
-            if (CheckTaskSourceEnum.POWER.getCode().equals(task.getSource())) {
-                device.setDeviceState(DeviceStateEnum.RUNNING.getCode());
-                device.setDeviceUsable(YesNoEnum.YES.getCode());
-            }
         }
         require(tpmCheckTaskDetailsService.updateBatchById(storedDetails), "点检任务明细保存失败");
         require(this.updateById(task), "点检任务处理结果保存失败");
         TpmCheckRecordEntity checkRecord = new TpmCheckRecordEntity();
         BeanUtils.copyProperties(task, checkRecord, "id");
+		checkRecord.setTaskId(task.getId());
         require(tpmCheckRecordService.save(checkRecord), "点检记录保存失败");
-        updateDevice(device, "点检任务处理后设备状态同步失败");
-        if (productionBlocking) tpmPlanEventOutboxService.enqueueCheckUnavailable(task);
+        if (productionBlocking) {
+            updateDevice(device, "点检封锁状态同步失败");
+            tpmPlanEventOutboxService.enqueueCheckUnavailable(task);
+        } else if (startOnCompletion && CheckTaskSourceEnum.POWER.getCode().equals(task.getSource())) {
+            requirePowerEligibility(device);
+            if (!DeviceStateEnum.RUNNING.getCode().equals(device.getDeviceState())) {
+                applyPower(device, null, null);
+                recordPowerOn(device, task, user);
+            }
+        }
         return Boolean.TRUE;
     }
+
+	/** {@inheritDoc} */
+	@Override
+	public TpmCheckTaskDTO.ReleaseState releaseState(Long taskId) {
+		var task = releaseTask(taskId);
+		return new TpmCheckTaskDTO.ReleaseState(task.getId().toString(), task.getTenantId().toString(),
+				task.getFactoryCode(), task.getDeviceCode(), task.getBlockStatus(), task.getReleaseRequestId(),
+				task.getRelatedRepairTaskCode());
+	}
+
+	/** 供解除岗位选单及回读。实际解除时由写入口另外锁定同一任务。 */
+	private TpmCheckTaskEntity releaseTask(Long taskId) {
+		var scope = inspectionAccess.current(true);
+		var task = getOne(new LambdaQueryWrapper<TpmCheckTaskEntity>()
+				.eq(TpmCheckTaskEntity::getTenantId, scope.tenant())
+				.eq(TpmCheckTaskEntity::getFactoryCode, scope.factory())
+				.eq(TpmCheckTaskEntity::getId, taskId));
+		require(task != null, "当前工厂未找到原点检任务");
+		return task;
+	}
+
+	/** {@inheritDoc} */
+	@Override
+	@Transactional(readOnly = true)
+	public TpmCheckTaskDTO.ReleaseRepairs releaseRepairs(Long taskId, String keyword, int page) {
+		String filter = StrUtil.trimToEmpty(keyword);
+		require(taskId != null && taskId > 0 && page > 0 && filter.length() <= 100, "维修单查询条件无效");
+		var task = releaseTask(taskId);
+		require("BLOCKED".equals(task.getBlockStatus())
+				&& CheckFailureActionEnum.REPAIR.getCode().equals(task.getFailureAction()), "请选择当前工厂转维修且尚未解除的点检封锁");
+		var repairs = tpmRepairTaskMapper.selectPage(new Page<>(page, 20), completedRepairs(task)
+				.select(TpmRepairTaskEntity::getTaskCode, TpmRepairTaskEntity::getRepairTime)
+				.like(!filter.isEmpty(), TpmRepairTaskEntity::getTaskCode, filter)
+				.orderByDesc(TpmRepairTaskEntity::getId));
+		var items = repairs.getRecords().stream()
+				.map(repair -> new TpmCheckTaskDTO.RepairOption(repair.getTaskCode(), repair.getRepairTime()))
+				.toList();
+		return new TpmCheckTaskDTO.ReleaseRepairs(taskId.toString(), task.getTenantId().toString(), task.getFactoryCode(),
+				task.getDeviceCode(), page, repairs.getTotal(), items);
+	}
+
+	/** 选单和正式解除采用同一范围；不同工厂的同码设备不能提供本次维修证据。 */
+	private LambdaQueryWrapper<TpmRepairTaskEntity> completedRepairs(TpmCheckTaskEntity task) {
+		return new LambdaQueryWrapper<TpmRepairTaskEntity>()
+				.eq(TpmRepairTaskEntity::getTenantId, task.getTenantId())
+				.eq(TpmRepairTaskEntity::getFactoryCode, task.getFactoryCode())
+				.eq(TpmRepairTaskEntity::getDeviceCode, task.getDeviceCode())
+				.eq(TpmRepairTaskEntity::getState, RepairStateEnum.COMPLETE.getCode())
+				.isNotNull(TpmRepairTaskEntity::getTaskCode)
+				.ne(TpmRepairTaskEntity::getTaskCode, "");
+	}
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -204,28 +273,34 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
         require(command.getReleaseEvidence().trim().length() <= 800, "解除证据不能超过800字");
         require(StrUtil.isBlank(command.getRelatedRepairTaskCode()) || command.getRelatedRepairTaskCode().trim().length() <= 100,
                 "关联维修任务编码不能超过100字");
+        var scope = inspectionAccess.current(true);
         TpmCheckTaskEntity task = this.getOne(new LambdaQueryWrapper<TpmCheckTaskEntity>()
+                .eq(TpmCheckTaskEntity::getTenantId, scope.tenant())
+                .eq(TpmCheckTaskEntity::getFactoryCode, scope.factory())
                 .eq(TpmCheckTaskEntity::getId, command.getTaskId()).last("FOR UPDATE"));
         require(task != null, "点检任务不存在");
+        MomUser user = SecurityUtils.getUser();
+        String repairTaskCode = StrUtil.trimToNull(command.getRelatedRepairTaskCode());
         if ("RELEASED".equals(task.getBlockStatus())) {
+            require(Objects.equals(task.getReleaseOperatorCode(), user.getUsername()), "该点检封锁已由其他人员解除，请核对原任务");
             require(Objects.equals(task.getReleaseRequestId(), command.getRequestId().trim())
                             && Objects.equals(task.getReleaseReason(), command.getReleaseReason().trim())
                             && Objects.equals(task.getReleaseEvidence(), command.getReleaseEvidence().trim())
-                            && Objects.equals(task.getRelatedRepairTaskCode(), StrUtil.trim(command.getRelatedRepairTaskCode())),
+                            && Objects.equals(StrUtil.trimToNull(task.getRelatedRepairTaskCode()), repairTaskCode),
                     "生产封锁已由其他请求解除，禁止使用不同内容重放");
             return Boolean.TRUE;
         }
         require("BLOCKED".equals(task.getBlockStatus()), "当前点检任务不存在待解除的生产封锁");
-        MomUser user = SecurityUtils.getUser();
         require(!Objects.equals(task.getBlockOperatorCode(), user.getUsername()), "封锁发起人与解除人必须分离");
-        String repairTaskCode = StrUtil.trim(command.getRelatedRepairTaskCode());
         if (CheckFailureActionEnum.REPAIR.getCode().equals(task.getFailureAction())) {
-            require(StrUtil.isNotBlank(repairTaskCode), "转维修封锁必须关联已完成的维修任务");
-            TpmRepairTaskEntity repair = tpmRepairTaskMapper.selectOne(new LambdaQueryWrapper<TpmRepairTaskEntity>()
-                    .eq(TpmRepairTaskEntity::getTaskCode, repairTaskCode));
-            require(repair != null && Objects.equals(repair.getDeviceCode(), task.getDeviceCode())
-                    && Objects.equals(repair.getFactoryCode(), task.getFactoryCode()), "关联维修任务不存在、设备不一致或不属于当前工厂");
-            require(RepairStateEnum.COMPLETE.getCode().equals(repair.getState()), "关联维修任务尚未完成，不能解除生产封锁");
+            require(repairTaskCode != null, "转维修封锁必须关联已完成的维修任务");
+        }
+        if (repairTaskCode != null) {
+            var repairs = tpmRepairTaskMapper.selectList(completedRepairs(task)
+                    .select(TpmRepairTaskEntity::getId)
+                    .eq(TpmRepairTaskEntity::getTaskCode, repairTaskCode)
+                    .last("LIMIT 2 FOR SHARE"));
+            require(repairs.size() == 1, "关联维修任务须为当前工厂、本设备唯一的已完成维修单，请重新选择");
         }
         LocalDateTime now = LocalDateTime.now();
         task.setBlockStatus("RELEASED");
@@ -239,7 +314,7 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
         require(this.updateById(task), "点检生产封锁解除结果保存失败");
         tpmPlanEventOutboxService.markCheckRecovered(task, command.getReleaseEvidence().trim());
 
-        if (!hasOtherActiveBlock(task) && !hasOpenRepairOrMaintenance(task.getDeviceCode())) {
+        if (!hasOtherActiveBlock(task) && !hasOpenRepairOrMaintenance(task.getTenantId(), task.getFactoryCode(), task.getDeviceCode())) {
             MdmDeviceEntity device = getDevice(task.getDeviceCode());
             if (DeviceStateEnum.PAUSE.getCode().equals(device.getDeviceState())) {
                 String restoredState = task.getDeviceStateBeforeBlock();
@@ -262,68 +337,36 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Boolean addTask(String deviceCode) {
+        require(StrUtil.isNotBlank(deviceCode), "请选择开机点检设备");
+        lockPowerResources(deviceCode, null);
         MdmDeviceEntity data = getDevice(deviceCode);
-        if (hasActiveCheckBlock(deviceCode)) {
-            throw new CheckedException("设备存在未解除的点检生产封锁，不能创建新的开机点检绕过封锁");
-        }
-        List<TpmDeviceItemEntity> itemList = tpmDeviceItemService.list(new LambdaQueryWrapper<TpmDeviceItemEntity>()
-                .eq(TpmDeviceItemEntity::getDeviceCode, deviceCode)
-                .eq(TpmDeviceItemEntity::getType, CheckTypeEnum.SPOT.getCode()));
-        List<Long> itemIds = itemList.stream().filter(item -> ObjectUtil.isNotEmpty(item.getItemId())).map(TpmDeviceItemEntity::getItemId).distinct().toList();
-        List<TpmCheckItemEntity> tpmCheckItemEntities = new ArrayList<>();
-        if (CollUtil.isNotEmpty(itemIds)) {
-            tpmCheckItemEntities = tpmCheckItemService.listByIds(itemIds);
-        }
-        if (CollUtil.isEmpty(tpmCheckItemEntities)) {
-            throw new RuntimeException("创建点检任务失败，请前往设备台账-编辑中维护点检项目！");
-        }
-        //查询设备点检任务，如果存在提示已创建点检任务
-        List<TpmCheckTaskEntity> checkList = this.list(new LambdaQueryWrapper<TpmCheckTaskEntity>()
-                .eq(TpmCheckTaskEntity::getDeviceCode, deviceCode)
-                .eq(TpmCheckTaskEntity::getSource, CheckTaskSourceEnum.POWER.getCode()));
+        requirePowerEligibility(data);
+        require(!hasPendingPowerTask(data), "已创建开机点检任务，请先办理原任务");
+        List<TpmDeviceItemEntity> items = spotItems(data);
 
-        if (DeviceStateEnum.PAUSE.getCode().equals(data.getDeviceState()) && hasActiveCheckBlock(deviceCode)) {
-            throw new CheckedException("设备存在未解除的点检生产封锁，不能通过历史点检记录重新开机");
-        }
-
-
-        long count = checkList.stream().filter(item -> !CheckTaskStateEnum.HANDLE.getCode().equals(item.getState())).count();
-        if (count > 0L) {
-            throw new RuntimeException("已创建点检任务，请等待点检完成！");
-        }
-
-        MomUser user = SecurityUtils.getUser();
-        //创建开机记录
-        eventPublisherUtil.publishDeviceLifeCycleEvent(entity -> {
-            entity.setDeviceCode(data.getDeviceCode());
-            entity.setDeviceName(data.getDeviceName());
-            entity.setEventCode(null);
-            entity.setOperator(user.getName() + "(" + user.getUsername() + ")");
-            entity.setEventSource(DeviceLifeCycleEventEnum.POWER_ON.getCode());
-            entity.setDescription("设备: " + data.getDeviceName() + "【" + data.getDeviceCode() + "】已开机");
-        });
-
-        //构建主表数据
-        String taskCode = remoteSeqConfigService.create("device_check_task").getData();
+        // 这里只产生待指派任务。设备状态与开机履历由实际通过点检并取得 MDM 回执的入口登记。
+        String taskCode = nextTaskCode();
         TpmCheckTaskEntity task = new TpmCheckTaskEntity();
         task.setTaskCode(taskCode);
         task.setType(CheckTypeEnum.SPOT.getCode());
         task.setSource(CheckTaskSourceEnum.POWER.getCode());
+        task.setTenantId(data.getTenantId());
+        task.setFactoryCode(data.getFactoryCode());
         task.setDeviceCode(data.getDeviceCode());
         task.setDeviceName(data.getDeviceName());
         task.setState(CheckTaskStateEnum.WAIT.getCode());
         //构建子表数据
         List<TpmCheckTaskDetailsEntity> detailsList = new ArrayList<>();
-        for (TpmCheckItemEntity tpmCheckItemEntity : tpmCheckItemEntities) {
+        for (TpmDeviceItemEntity tpmCheckItemEntity : items) {
             TpmCheckTaskDetailsEntity checkTaskDetail = new TpmCheckTaskDetailsEntity();
             BeanUtils.copyProperties(tpmCheckItemEntity, checkTaskDetail, "id");
-            checkTaskDetail.setTaskCode(taskCode);
             checkTaskDetail.setItemCode(tpmCheckItemEntity.getCode());
             checkTaskDetail.setItemName(tpmCheckItemEntity.getName());
             detailsList.add(checkTaskDetail);
         }
-        tpmCheckTaskDetailsService.saveBatch(detailsList);
-        return this.save(task);
+        require(this.save(task), "开机点检任务保存失败");
+		tpmCheckTaskDetailsService.saveForTask(task, detailsList);
+        return true;
     }
 
     /**
@@ -336,7 +379,10 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
                         && StrUtil.isNotBlank(handlePersonCode) && StrUtil.isNotBlank(handlePersonName),
                 "指派任务、处理人编码和名称不能为空");
         List<Long> distinctIds = ids.stream().distinct().toList();
+        var scope = inspectionAccess.current(true);
         List<TpmCheckTaskEntity> checkTaskEntities = this.list(new LambdaQueryWrapper<TpmCheckTaskEntity>()
+                .eq(TpmCheckTaskEntity::getTenantId, scope.tenant())
+                .eq(TpmCheckTaskEntity::getFactoryCode, scope.factory())
                 .in(TpmCheckTaskEntity::getId, distinctIds).orderByAsc(TpmCheckTaskEntity::getId).last("FOR UPDATE"));
         require(checkTaskEntities.size() == distinctIds.size(), "部分点检任务不存在或超出当前数据范围");
         require(checkTaskEntities.stream().allMatch(item -> CheckTaskStateEnum.WAIT.getCode().equals(item.getState())),
@@ -349,17 +395,57 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
         return this.updateBatchById(checkTaskEntities);
     }
 
+    /** {@inheritDoc} */
+    @Override
+    public TpmStationPowerObservation observeStationPower(String requestId) {
+        var proof = stationSource(requestId);
+        return proof == null ? null : observation(proof);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(readOnly = true, isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+    public TpmStationPowerOriginal stationPowerOriginal(String requestId) {
+        var proof = stationSource(requestId);
+        require(proof != null && proof.appliedAt() != null, "当前工厂没有完整的原设备状态凭证");
+        var result = observation(proof);
+        require(result.inspectionCommitted(), "原设备或模具点检尚未办结，不能补登");
+        return new TpmStationPowerOriginal(result, proof.appliedAt(), originalInspection(proof.deviceTaskId()),
+                proof.moldTaskId() == null ? null : originalInspection(proof.moldTaskId()));
+    }
+
+    private TpmStationPowerOriginal.Inspection originalInspection(String taskId) {
+        var task = getTaskById(Long.valueOf(taskId));
+        return new TpmStationPowerOriginal.Inspection(task.getDeviceName(), task.getDetailsList());
+    }
+
+    private MdmStationPowerProof stationSource(String requestId) {
+        inspectionAccess.current(false);
+        var response = remoteDeviceService.stationPowerProof(requestId);
+        require(response != null && response.isOk(), "设备主档回执暂不可读");
+        var proof = response.getData();
+        if (proof == null) {
+            return null;
+        }
+        require(requestId.equals(proof.requestId()), "设备状态回执与原请求不符");
+        return proof;
+    }
+
+    private TpmStationPowerObservation observation(MdmStationPowerProof proof) {
+        var scope = inspectionAccess.current(false);
+        boolean complete = baseMapper.hasCompletedPower(Long.parseLong(proof.deviceTaskId()), scope.tenant(),
+                scope.factory(), proof.deviceCode());
+        if (proof.moldTaskId() != null) {
+            complete &= baseMapper.hasCompletedPower(Long.parseLong(proof.moldTaskId()), scope.tenant(),
+                    scope.factory(), proof.moldCode());
+        }
+        return new TpmStationPowerObservation(proof.requestId(), proof.arrangeId(), proof.worksiteCode(), proof.deviceCode(),
+                proof.moldCode(), proof.deviceTaskId(), proof.moldTaskId(), complete);
+    }
+
     private MdmDeviceEntity getDevice(String deviceCode) {
-        MdmDeviceEntity mdmDevice = new MdmDeviceEntity();
-        mdmDevice.setDeviceCode(deviceCode);
-        R<MdmDeviceEntity> data = remoteDeviceService.getDetails(mdmDevice);
-        if (data == null || !Objects.equals(CommonConstants.SUCCESS, data.getCode())) {
-            throw new RuntimeException("访问设备数据失败，请授权或者检查主数据服务是否运行！");
-        }
-        if (ObjectUtil.isEmpty(data.getData())) {
-            throw new RuntimeException("查询设备为空！");
-        }
-        return data.getData();
+        var scope = inspectionAccess.current(true);
+        return inspectionAccess.requireDevices(scope, Collections.singletonList(deviceCode)).get(deviceCode);
     }
 
     @Override
@@ -369,67 +455,58 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
         resultMap.put("data", Boolean.FALSE);
         require(startDto != null && StrUtil.isNotBlank(startDto.getDeviceCode()), "设备开机参数不完整");
         MomUser user = SecurityUtils.getUser();
+        String moldCode = StrUtil.trimToNull(startDto.getMoldCode());
+        require(!startDto.getDeviceCode().equals(moldCode), "设备与模具须为不同实物");
+        lockPowerResources(startDto.getDeviceCode(), moldCode);
         MdmDeviceEntity device = getDevice(startDto.getDeviceCode());
-        if (hasActiveCheckBlock(device.getDeviceCode())) {
-            resultMap.put("msg", "设备存在未解除的点检生产封锁，不能开机！");
-            return resultMap;
-        }
+        requirePowerEligibility(device);
+        require(!hasPendingPowerTask(device), "设备已有待办开机点检，请办理原任务");
 
-        //处于保养中和维修中的设备不可开机
-        if (DeviceStateEnum.MAINTENANCE.getCode().equals(device.getDeviceState())) {
-//			throw new RuntimeException("设备处于保养状态不可开机！");
-            resultMap.put("msg", "设备处于保养状态不可开机！");
-            return resultMap;
-        }
-        if (DeviceStateEnum.REPAIR.getCode().equals(device.getDeviceState())) {
-//			throw new RuntimeException("设备处于维修状态不可开机！");
-            resultMap.put("msg", "设备处于维修状态不可开机！");
-            return resultMap;
-        }
-        //如果处于开机状态，不走下面逻辑
-        if (device.getDeviceState().equals(DeviceStateEnum.RUNNING.getCode())) {
-//			return Boolean.TRUE;
-            resultMap.put("data", Boolean.TRUE);
-            return resultMap;
-        }
-
-
-        MdmDeviceEntity checkedMold = null;
-        // 模具先点检，避免设备已经放行后才发现本次生产依赖的模具需要封锁。
-        if (ObjectUtil.isNotEmpty(startDto.getMoldCode())) {
+        MdmDeviceEntity mold = null;
+        if (moldCode != null) {
             List<TpmDeviceMoldRelaEntity> relations = moldRelaService.getListByDeviceCodes(List.of(device.getDeviceCode()));
-            if (!relations.stream().map(TpmDeviceMoldRelaEntity::getMoldCode).toList().contains(startDto.getMoldCode())) {
-                resultMap.put("msg", "设备与模具未设置绑定关系，开机失败！");
-                return resultMap;
+            require(relations.stream().anyMatch(row -> moldCode.equals(row.getMoldCode())), "设备与模具未设置绑定关系");
+            mold = getDevice(moldCode);
+            require(!hasPendingPowerTask(mold), "模具已有待办开机点检，请办理原任务");
+        }
+        if (DeviceStateEnum.RUNNING.getCode().equals(device.getDeviceState())) {
+            if (mold != null) {
+                requirePowerState(mold);
+                require(DeviceStateEnum.RUNNING.getCode().equals(mold.getDeviceState())
+                        && YesNoEnum.NO.getCode().equals(mold.getDeviceUsable()), "设备已开机，所选模具未在机，请核对原绑定");
             }
-            MdmDeviceEntity mold = getDevice(startDto.getMoldCode());
-            if (hasActiveCheckBlock(mold.getDeviceCode())) {
-                resultMap.put("msg", "模具存在未解除的点检生产封锁，不能开机！");
-                return resultMap;
-            }
-            TpmCheckTaskEntity moldCheck = executeImmediateCheck(mold, startDto.getMoldDetailsList(), user);
+            resultMap.put("data", Boolean.TRUE);
+            resultMap.put("alreadyRunning", Boolean.TRUE);
+            return resultMap;
+        }
+
+        TpmCheckTaskEntity moldCheck = null;
+        if (mold != null) {
+            requirePowerState(mold);
+            require(YesNoEnum.YES.getCode().equals(mold.getDeviceUsable())
+                    || (YesNoEnum.NO.getCode().equals(mold.getDeviceUsable()) && moldCode.equals(startDto.getBoundMoldCode())),
+                    "所选模具不可用，且未核实为当前工位原占用");
+            require(!DeviceStateEnum.RUNNING.getCode().equals(mold.getDeviceState()), "所选模具已开机，请核对占用");
+            moldCheck = executeImmediateCheck(mold, startDto.getMoldDetailsList(), user);
             if ("BLOCKED".equals(moldCheck.getBlockStatus())) {
-                resultMap.put("msg", "模具点检不合格，已按项目规则封锁并通知排产；请完成处置后由另一人员解除封锁");
+                resultMap.put("msg", "模具点检不合格，已封锁");
                 return resultMap;
             }
-            // 保留原有“模具在机占用=不可再分配”语义；点检通过与资源占用是两个不同事实。
-            mold.setDeviceState(DeviceStateEnum.RUNNING.getCode());
-            mold.setDeviceUsable(YesNoEnum.NO.getCode());
-            updateDevice(mold, "模具在机占用状态更新失败");
-            checkedMold = mold;
         }
         TpmCheckTaskEntity deviceCheck = executeImmediateCheck(device, startDto.getDeviceDetailsList(), user);
         if ("BLOCKED".equals(deviceCheck.getBlockStatus())) {
-            if (checkedMold != null) {
-                checkedMold.setDeviceState(DeviceStateEnum.IDLE.getCode());
-                checkedMold.setDeviceUsable(YesNoEnum.YES.getCode());
-                updateDevice(checkedMold, "设备点检失败后模具占用释放失败");
-            }
-            resultMap.put("msg", "设备点检不合格，已按项目规则封锁并通知排产；请完成处置后由另一人员解除封锁");
+            resultMap.put("msg", "设备点检不合格，已封锁");
             return resultMap;
         }
-        if (checkedMold != null) publish(checkedMold, user);
-        publish(device, user);
+        if (startDto.getPowerRequestId() == null) {
+            applyPower(device, mold, null);
+        } else {
+            applyStationPower(startDto, device, mold, deviceCheck, moldCheck);
+        }
+        if (mold != null) {
+            recordPowerOn(mold, moldCheck, user);
+        }
+        recordPowerOn(device, deviceCheck, user);
         resultMap.put("data", Boolean.TRUE);
         return resultMap;
     }
@@ -440,19 +517,22 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
         require(moldDto != null && StrUtil.isNotBlank(moldDto.getOldMoldCode())
                 && StrUtil.isNotBlank(moldDto.getNewMoldCode()), "换模参数不完整");
         MomUser user = SecurityUtils.getUser();
-        MdmDeviceEntity newMold = getDevice(moldDto.getNewMoldCode());
-        require(!hasActiveCheckBlock(newMold.getDeviceCode()), "新模具存在未解除的点检生产封锁");
-        TpmCheckTaskEntity check = executeImmediateCheck(newMold, moldDto.getNewMoldDetailsList(), user);
-        if ("BLOCKED".equals(check.getBlockStatus())) return Boolean.FALSE;
-        newMold.setDeviceState(DeviceStateEnum.RUNNING.getCode());
-        newMold.setDeviceUsable(YesNoEnum.NO.getCode());
-        updateDevice(newMold, "新模具在机占用状态更新失败");
-
+        require(!moldDto.getNewMoldCode().equals(moldDto.getOldMoldCode()), "新旧模具须为不同实物");
+        lockPowerResources(moldDto.getOldMoldCode(), moldDto.getNewMoldCode());
         MdmDeviceEntity oldMold = getDevice(moldDto.getOldMoldCode());
-        oldMold.setDeviceState(DeviceStateEnum.IDLE.getCode());
-        oldMold.setDeviceUsable(YesNoEnum.YES.getCode());
-        updateDevice(oldMold, "旧模具状态更新失败");
-
+        requirePowerState(oldMold);
+        require(DeviceStateEnum.RUNNING.getCode().equals(oldMold.getDeviceState())
+                && YesNoEnum.NO.getCode().equals(oldMold.getDeviceUsable()), "旧模具未在机，请核实原占用");
+        MdmDeviceEntity newMold = getDevice(moldDto.getNewMoldCode());
+        requirePowerEligibility(newMold);
+        require(!hasPendingPowerTask(newMold), "新模具已有待办开机点检，请办理原任务");
+        require(!DeviceStateEnum.RUNNING.getCode().equals(newMold.getDeviceState()), "新模具已开机，请核对占用");
+        TpmCheckTaskEntity check = executeImmediateCheck(newMold, moldDto.getNewMoldDetailsList(), user);
+        if ("BLOCKED".equals(check.getBlockStatus())) {
+            return Boolean.FALSE;
+        }
+        applyPower(null, newMold, oldMold);
+        recordPowerOn(newMold, check, user);
         eventPublisherUtil.publishDeviceLifeCycleEvent(entity -> {
             entity.setDeviceCode(oldMold.getDeviceCode());
             entity.setDeviceName(oldMold.getDeviceName());
@@ -462,19 +542,107 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
             entity.setDescription("设备: " + oldMold.getDeviceName() + "【" + oldMold.getDeviceCode() + "】已关机");
         });
 
-        publish(newMold, user);
         return Boolean.TRUE;
     }
 
-    private void publish(MdmDeviceEntity device, MomUser user) {
+    /** 多实物操作按同一顺序锁定当前组织设备，等待后重新读取状态及冻结检项。 */
+    private void lockPowerResources(String deviceCode, String moldCode) {
+        var scope = TpmInspectionAccess.currentOrganization();
+        Set<String> codes = new TreeSet<>();
+        codes.add(deviceCode);
+        if (moldCode != null) {
+            codes.add(moldCode);
+        }
+        for (String code : codes) {
+            deviceItems.lockDevice(scope.tenant(), scope.factory(), code);
+        }
+    }
+
+    private boolean hasPendingPowerTask(MdmDeviceEntity device) {
+        return count(new LambdaQueryWrapper<TpmCheckTaskEntity>()
+                .eq(TpmCheckTaskEntity::getTenantId, device.getTenantId())
+                .eq(TpmCheckTaskEntity::getFactoryCode, device.getFactoryCode())
+                .eq(TpmCheckTaskEntity::getDeviceCode, device.getDeviceCode())
+                .eq(TpmCheckTaskEntity::getSource, CheckTaskSourceEnum.POWER.getCode())
+                .ne(TpmCheckTaskEntity::getState, CheckTaskStateEnum.HANDLE.getCode())) > 0;
+    }
+
+    /** 已指派开机任务办结时重新检查本厂的实物、维修、保养和独立点检封锁。 */
+    private void requirePowerState(MdmDeviceEntity device) {
+        require(Boolean.TRUE.equals(device.getStatus()), "设备已停用或启用状态未知");
+        require(Set.of(DeviceStateEnum.IDLE.getCode(), DeviceStateEnum.PAUSE.getCode(), DeviceStateEnum.RUNNING.getCode())
+                .contains(Objects.toString(device.getDeviceState(), "")), "设备正在维修、保养、已报废或运行状态未知");
+        require(!hasActiveCheckBlock(device), "设备存在未解除的点检生产封锁");
+        require(!hasOpenRepairOrMaintenance(device.getTenantId(), device.getFactoryCode(), device.getDeviceCode()),
+                "设备存在未完成维修或执行中保养");
+    }
+
+    private void requirePowerEligibility(MdmDeviceEntity device) {
+        requirePowerState(device);
+        require(YesNoEnum.YES.getCode().equals(device.getDeviceUsable()), "设备或模具当前不可用，请核实实物资格");
+    }
+
+    /**
+     * 实物写入和回包之间可能断线。仅按相同操作者、原请求、实物与本事务点检主键回读一次，
+     * 查实后继续提交原检项和履历。查询本身不驱动第二次开机。
+     */
+    private void applyStationPower(DeviceCheckTaskStartDto dto, MdmDeviceEntity device, MdmDeviceEntity mold,
+                                   TpmCheckTaskEntity deviceCheck, TpmCheckTaskEntity moldCheck) {
+        var station = new MdmInspectionPowerCommand.Station(dto.getPowerRequestId(), dto.getSourceArrangeId(),
+                dto.getWorksiteCode(), deviceCheck.getId(), moldCheck == null ? null : moldCheck.getId());
+        var command = new MdmInspectionPowerCommand(resource(device), resource(mold), null, station);
+        R<MdmStationPowerProof> reply;
+        try {
+            reply = remoteDeviceService.applyStationPower(command);
+        } catch (RuntimeException unknown) {
+            reply = null;
+        }
+        if (reply == null || !reply.isOk() || reply.getData() == null) {
+            reply = remoteDeviceService.stationPowerProof(station.requestId());
+        }
+        var actual = reply == null || !reply.isOk() ? null : reply.getData();
+        require(actual != null && station.requestId().equals(actual.requestId())
+                        && String.valueOf(station.arrangeId()).equals(actual.arrangeId())
+                        && station.worksiteCode().equals(actual.worksiteCode()) && device.getDeviceCode().equals(actual.deviceCode())
+                        && Objects.equals(mold == null ? null : mold.getDeviceCode(), actual.moldCode())
+                        && String.valueOf(station.deviceTaskId()).equals(actual.deviceTaskId())
+                        && Objects.equals(Objects.toString(station.moldTaskId(), null), actual.moldTaskId()),
+                "设备状态回执待核，请按工站原请求查询");
+    }
+
+    /** 设备和模具由 MDM 在同一事务核原值、整组写入。结果未知时不对外确认开机。 */
+    private void applyPower(MdmDeviceEntity device, MdmDeviceEntity mount, MdmDeviceEntity unmount) {
+        var command = new MdmInspectionPowerCommand(resource(device), resource(mount), resource(unmount));
+        R<Boolean> reply = remoteDeviceService.applyInspectionPower(command);
+        require(reply != null && reply.isOk() && Boolean.TRUE.equals(reply.getData()),
+                "开机或换模未取得实物状态回执，请核对原点检与设备状态");
+    }
+
+    private MdmInspectionPowerCommand.Resource resource(MdmDeviceEntity device) {
+        if (device == null) {
+            return null;
+        }
+        return new MdmInspectionPowerCommand.Resource(device.getId(), device.getDeviceCode(),
+                device.getDeviceState(), device.getDeviceUsable());
+    }
+
+    /** 只有 MDM 确认本次开机或上模后才登记履历，事件来源主键可定位同号的原点检任务。 */
+    private void recordPowerOn(MdmDeviceEntity device, TpmCheckTaskEntity task, MomUser user) {
         eventPublisherUtil.publishDeviceLifeCycleEvent(entity -> {
+            entity.setFactoryCode(task.getFactoryCode());
             entity.setDeviceCode(device.getDeviceCode());
             entity.setDeviceName(device.getDeviceName());
-            entity.setEventCode(null);
+            entity.setEventCode("TPI-" + task.getId());
             entity.setOperator(user.getName() + "(" + user.getUsername() + ")");
             entity.setEventSource(DeviceLifeCycleEventEnum.POWER_ON.getCode());
-            entity.setDescription("设备: " + device.getDeviceName() + "【" + device.getDeviceCode() + "】已开机");
+            entity.setDescription("点检单 " + task.getTaskCode() + " 办结，设备已开机");
         });
+    }
+
+    private String nextTaskCode() {
+        R<String> reply = remoteSeqConfigService.create("device_check_task");
+        require(reply != null && reply.isOk() && StrUtil.isNotBlank(reply.getData()), "点检任务编码生成失败");
+        return reply.getData();
     }
 
     /**
@@ -484,27 +652,23 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
                                                      List<TpmCheckTaskDetailsEntity> submitted,
                                                      MomUser user) {
         require(CollUtil.isNotEmpty(submitted), "设备[" + device.getDeviceCode() + "]点检结果不能为空");
-        List<TpmDeviceItemEntity> relations = tpmDeviceItemService.list(new LambdaQueryWrapper<TpmDeviceItemEntity>()
-                .eq(TpmDeviceItemEntity::getDeviceCode, device.getDeviceCode())
-                .eq(TpmDeviceItemEntity::getType, CheckTypeEnum.SPOT.getCode()));
-        List<Long> itemIds = relations.stream().map(TpmDeviceItemEntity::getItemId)
-                .filter(Objects::nonNull).distinct().toList();
-        require(CollUtil.isNotEmpty(itemIds), "设备[" + device.getDeviceCode() + "]未维护点检项目");
-        List<TpmCheckItemEntity> items = tpmCheckItemService.listByIds(itemIds);
+        List<TpmDeviceItemEntity> items = spotItems(device);
+        require(submitted.stream().allMatch(item -> item != null && StrUtil.isNotBlank(item.getItemCode())),
+                "现场点检结果缺少项目编码，请重新读取");
         Map<String, TpmCheckTaskDetailsEntity> inputByCode = submitted.stream()
-                .filter(item -> StrUtil.isNotBlank(item.getItemCode()))
                 .collect(Collectors.toMap(item -> item.getItemCode().trim(), Function.identity(),
                         (left, right) -> {
                             throw new CheckedException("现场点检结果存在重复项目编码");
                         }));
-        require(items.size() == itemIds.size() && inputByCode.size() == items.size(),
+        require(inputByCode.size() == items.size() && items.stream().allMatch(item -> inputByCode.containsKey(item.getCode())),
                 "现场点检结果与设备当前绑定项目不一致，请刷新后重新点检");
-        String taskCode = remoteSeqConfigService.create("device_check_task").getData();
-        require(StrUtil.isNotBlank(taskCode), "点检任务编码生成失败");
+        String taskCode = nextTaskCode();
         TpmCheckTaskEntity task = new TpmCheckTaskEntity();
         task.setTaskCode(taskCode);
         task.setType(CheckTypeEnum.SPOT.getCode());
         task.setSource(CheckTaskSourceEnum.POWER.getCode());
+        task.setTenantId(device.getTenantId());
+        task.setFactoryCode(device.getFactoryCode());
         task.setDeviceCode(device.getDeviceCode());
         task.setDeviceName(device.getDeviceName());
         task.setState(CheckTaskStateEnum.ASSIGNED.getCode());
@@ -512,24 +676,35 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
         task.setHandlePersonName(user.getName());
         require(this.save(task), "现场点检任务保存失败");
         List<TpmCheckTaskDetailsEntity> details = new ArrayList<>();
-        for (TpmCheckItemEntity item : items) {
+        for (TpmDeviceItemEntity item : items) {
             TpmCheckTaskDetailsEntity input = inputByCode.get(item.getCode());
             require(input != null && StrUtil.isNotBlank(input.getResult()),
                     "点检项目[" + item.getName() + "]尚未填写结果");
             TpmCheckTaskDetailsEntity detail = new TpmCheckTaskDetailsEntity();
             BeanUtils.copyProperties(item, detail, "id");
-            detail.setTaskCode(taskCode);
             detail.setItemCode(item.getCode());
             detail.setItemName(item.getName());
             detail.setResult(input.getResult());
             detail.setRemark(input.getRemark());
             details.add(detail);
         }
-        require(tpmCheckTaskDetailsService.saveBatch(details), "现场点检任务明细保存失败");
+		tpmCheckTaskDetailsService.saveForTask(task, details);
         task.setDetailsList(details);
         task.setBlockReason("开机/换模点检不合格，系统按点检项目冻结规则实施生产封锁");
-        handle(task);
+        completeInspection(task, false);
         return this.getById(task.getId());
+    }
+
+    /** 取设备实物所属组织的生效点检标准，同一编码有多条时无法逐项判定。 */
+    private List<TpmDeviceItemEntity> spotItems(MdmDeviceEntity device) {
+        var items = deviceItems.forDevice(device.getTenantId(), device.getFactoryCode(),
+                device.getDeviceCode(), CheckTypeEnum.SPOT.getCode());
+        require(!items.isEmpty(), "当前工厂的设备未绑定点检项目");
+        Set<String> codes = new HashSet<>();
+        for (var item : items) {
+            require(StrUtil.isNotBlank(item.getCode()) && codes.add(item.getCode()), "设备点检项目编码重复或缺失，请核对绑定");
+        }
+        return items;
     }
 
     private void evaluate(TpmCheckTaskDetailsEntity detail) {
@@ -567,25 +742,33 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
                 ? detail.getFailureAction() : CheckFailureActionEnum.WARN.getCode();
     }
 
-    private boolean hasActiveCheckBlock(String deviceCode) {
+    private boolean hasActiveCheckBlock(MdmDeviceEntity device) {
         return this.count(new LambdaQueryWrapper<TpmCheckTaskEntity>()
-                .eq(TpmCheckTaskEntity::getDeviceCode, deviceCode)
+                .eq(TpmCheckTaskEntity::getTenantId, device.getTenantId())
+                .eq(TpmCheckTaskEntity::getFactoryCode, device.getFactoryCode())
+                .eq(TpmCheckTaskEntity::getDeviceCode, device.getDeviceCode())
                 .eq(TpmCheckTaskEntity::getBlockStatus, "BLOCKED")) > 0;
     }
 
     private boolean hasOtherActiveBlock(TpmCheckTaskEntity task) {
         return this.count(new LambdaQueryWrapper<TpmCheckTaskEntity>()
+                .eq(TpmCheckTaskEntity::getTenantId, task.getTenantId())
+                .eq(TpmCheckTaskEntity::getFactoryCode, task.getFactoryCode())
                 .eq(TpmCheckTaskEntity::getDeviceCode, task.getDeviceCode())
                 .eq(TpmCheckTaskEntity::getBlockStatus, "BLOCKED")
                 .ne(TpmCheckTaskEntity::getId, task.getId())) > 0;
     }
 
-    private boolean hasOpenRepairOrMaintenance(String deviceCode) {
+    private boolean hasOpenRepairOrMaintenance(Long tenant, String factory, String code) {
         long repairCount = tpmRepairTaskMapper.selectCount(new LambdaQueryWrapper<TpmRepairTaskEntity>()
-                .eq(TpmRepairTaskEntity::getDeviceCode, deviceCode)
+                .eq(TpmRepairTaskEntity::getTenantId, tenant)
+                .eq(TpmRepairTaskEntity::getFactoryCode, factory)
+                .eq(TpmRepairTaskEntity::getDeviceCode, code)
                 .eq(TpmRepairTaskEntity::getState, RepairStateEnum.CREATE.getCode()));
         long maintenanceCount = tpmMaintenanceTaskMapper.selectCount(new LambdaQueryWrapper<TpmMaintenanceTaskEntity>()
-                .eq(TpmMaintenanceTaskEntity::getDeviceCode, deviceCode)
+                .eq(TpmMaintenanceTaskEntity::getTenantId, tenant)
+                .eq(TpmMaintenanceTaskEntity::getFactoryCode, factory)
+                .eq(TpmMaintenanceTaskEntity::getDeviceCode, code)
                 .eq(TpmMaintenanceTaskEntity::getState, MaintenanceTaskStateEnum.ING.getCode()));
         return repairCount > 0 || maintenanceCount > 0;
     }
@@ -593,7 +776,7 @@ public class TpmCheckTaskServiceImpl extends ServiceImpl<TpmCheckTaskMapper, Tpm
     private void updateDevice(MdmDeviceEntity device, String message) {
         R<Boolean> response = remoteDeviceService.updateById(device);
         require(response != null && Objects.equals(CommonConstants.SUCCESS, response.getCode())
-                && !Boolean.FALSE.equals(response.getData()), message);
+                && Boolean.TRUE.equals(response.getData()), message);
     }
 
 

@@ -51,10 +51,32 @@ public final class WmsInboundNoticeOriginal {
 			line.put("substituteFlag", Boolean.TRUE.equals(detail.getSubstituteFlag()));
 			line.put("stockOwnerCode", trim(detail.getStockOwnerCode()));
 			line.put("sourceBusinessNo", trim(detail.getSourceBusinessNo()));
+			// 历史普通通知保持原摘要，新合同将实际应收序列号纳入同号核对。
+			if (detail.getReturnPieceBarcode() != null) {
+				line.put("returnPieceBarcode", detail.getReturnPieceBarcode());
+			}
 			lines.add(JSONUtil.toJsonStr(line));
 		}
 		Collections.sort(lines);
 		return JSONUtil.toJsonStr(List.of("WMS_INBOUND_ORIGINAL_V2", header, lines));
+	}
+
+	/** 仅从生产工单成品通知的既有协议取 MES 原申请指纹。WMS 仍独立核通知正文及全部明细。 */
+	public static String mesRequestFingerprint(WmsInNoticeEntity notice) {
+		if (!"product".equals(notice.getBillType()) || !"mes_task".equals(notice.getDocumentTable())) {
+			return null;
+		}
+		String request = Objects.toString(notice.getSourceRequestId(), "").trim();
+		String prefix = request.startsWith("MES_TASK_IN_WMS_V2:") ? "MES_TASK_IN_WMS_V2:" : "MES_TASK_IN_WMS:";
+		if (!request.startsWith(prefix)) {
+			return null;
+		}
+		String fingerprint = notice.getSourceRequestFingerprint();
+		if (request.substring(prefix.length()).isBlank() || notice.getDocumentId() == null || notice.getDocumentId() <= 0
+				|| fingerprint == null || !fingerprint.matches("[a-f0-9]{64}")) {
+			throw new CheckedException("MES 成品入库申请缺少工单、原请求号或原指纹");
+		}
+		return fingerprint;
 	}
 
 	public static String fingerprint(WmsInNoticeEntity notice) {

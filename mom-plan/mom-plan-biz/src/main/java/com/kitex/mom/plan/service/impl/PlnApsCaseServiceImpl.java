@@ -21,6 +21,7 @@ import com.kitex.mom.mdm.feign.RemoteMdmFactoryPlanningPolicyService;
 import com.kitex.mom.oms.entity.OmsOrderBaseEntity;
 import com.kitex.mom.plan.constant.PlnApsCaseTypeEnum;
 import com.kitex.mom.plan.dto.PlnApsCaseCommand;
+import com.kitex.mom.plan.dto.PlnApsMesDispatchDTO;
 import com.kitex.mom.plan.dto.PlnApsCaseDTO;
 import com.kitex.mom.plan.dto.PlnFormalPlanContractDTO;
 import com.kitex.mom.plan.entity.*;
@@ -214,6 +215,32 @@ public class PlnApsCaseServiceImpl extends ServiceImpl<PlnApsCaseMapper, PlnApsC
     public PlnApsCaseDTO detail(Long caseId) {
         Scope scope = requireScope("read");
         return assemble(requireCase(caseId, scope), true);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public PlnApsMesDispatchDTO.Origin findDispatchOrigin(String publishRequestId, Long outboxId) {
+        Scope scope = requireScope("read");
+        String request = StrUtil.trimToNull(publishRequestId);
+        require((request == null) != (outboxId == null), "请选择一种原单编号查询");
+        require(request == null || request.length() <= 64, "A3发布请求号不能超过64个字符");
+        require(outboxId == null || outboxId > 0, "MES下达单号须为正整数");
+
+        var rows = baseMapper.findDispatchOrigins(scope.tenantId(), scope.factoryCode(), request, outboxId, null);
+        require(!rows.isEmpty(), "当前工厂未找到与该编号对应的正式下达单");
+        require(rows.size() == 1, "该发布请求对应多张下达单，请按具体MES下达单号核对");
+        return rows.get(0);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public PlnApsMesDispatchDTO.Origin findCurrentDispatchOrigin(Long caseId) {
+        Scope scope = requireScope("read");
+        require(caseId != null && caseId > 0, "请指定有效的排产案件");
+        var rows = baseMapper.findDispatchOrigins(scope.tenantId(), scope.factoryCode(), null, null, caseId);
+        require(!rows.isEmpty(), "当前工厂未找到与该案件正式选案及发布记录一致的MES下达单，请按原号核对");
+        require(rows.size() == 1, "该案件的发布记录无法唯一确定MES下达单，请按原下达单号核对历史记录");
+        return rows.get(0);
     }
 
     @Override

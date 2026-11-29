@@ -274,6 +274,8 @@ public class MdmWorkforceServiceImpl implements MdmWorkforceService {
     @Override
     public List<MdmWorkforceCandidateDTO> availability(MdmWorkforceAvailabilityQueryDTO query) {
         validateAvailabilityQuery(query);
+        LocalDate firstDay = query.getStartTime().toLocalDate();
+        LocalDate lastDay = query.getEndTime().minusNanos(1).toLocalDate();
         List<String> employeeCodes = query.getEmployeeCodes().stream().filter(StrUtil::isNotBlank).distinct().toList();
         List<String> processCodes = query.getProcessCodes().stream().filter(StrUtil::isNotBlank).distinct().toList();
         Map<String, List<MdmProcedureSkillRequirementEntity>> requirements = requirementMapper.selectList(
@@ -318,7 +320,7 @@ public class MdmWorkforceServiceImpl implements MdmWorkforceService {
                         new LambdaQueryWrapper<MdmEmployeeCalendarExceptionEntity>()
                                 .in(MdmEmployeeCalendarExceptionEntity::getEmployeeCode, employeeCodes)
                                 .between(MdmEmployeeCalendarExceptionEntity::getCalendarDate,
-                                        query.getStartTime().toLocalDate(), query.getEndTime().toLocalDate())
+                                        firstDay.minusDays(1), lastDay)
                                 .eq(MdmEmployeeCalendarExceptionEntity::getStatus, true)).stream()
                 .collect(Collectors.groupingBy(MdmEmployeeCalendarExceptionEntity::getEmployeeCode));
         Map<String, MdmClassesEntity> shifts = classesMapper.selectList(new LambdaQueryWrapper<MdmClassesEntity>()
@@ -342,7 +344,7 @@ public class MdmWorkforceServiceImpl implements MdmWorkforceService {
                 candidate.setSkillSnapshot(new ArrayList<>(employeeSkills));
                 candidate.setMatchedSkillCodes(required.stream().filter(requirement -> employeeSkills.stream()
                                 .anyMatch(skill -> matches(requirement, skill) && overlaps(skill.getValidFrom(), skill.getValidTo(),
-                                        query.getStartTime().toLocalDate(), query.getEndTime().toLocalDate())))
+                                        firstDay, lastDay)))
                         .map(MdmProcedureSkillRequirementEntity::getSkillCode).distinct().toList());
                 List<MdmEmployeeTeamEntity> employeeTeams = teams.getOrDefault(employeeCode, List.of());
                 candidate.setTeamCodes(employeeTeams.stream().map(MdmEmployeeTeamEntity::getTeamCode)
@@ -354,7 +356,7 @@ public class MdmWorkforceServiceImpl implements MdmWorkforceService {
                     candidate.setQualificationReason("员工不存在或已离职");
                 } else {
                     String gap = qualificationGap(required, employeeSkills,
-                            query.getStartTime().toLocalDate(), query.getEndTime().toLocalDate());
+                            firstDay, lastDay);
                     candidate.setQualified(gap == null);
                     candidate.setQualificationReason(gap == null
                             ? (required.isEmpty() ? "工序未设置专项技能要求" : "技能等级、证书与有效期满足要求") : gap);
@@ -476,7 +478,10 @@ public class MdmWorkforceServiceImpl implements MdmWorkforceService {
                                                     List<MdmEmployeeCalendarExceptionEntity> exceptions, Map<String, MdmClassesEntity> shifts,
                                                     LocalDateTime rangeStart, LocalDateTime rangeEnd) {
         List<MdmWorkforceWindowDTO> windows = new ArrayList<>();
-        for (LocalDate date = rangeStart.toLocalDate(); !date.isAfter(rangeEnd.toLocalDate()); date = date.plusDays(1)) {
+        // 夜班和请假按开始日登记，前一天延续到查询窗口的部分同样计入，返回前统一裁剪。
+        LocalDate lastShiftDate = rangeEnd.minusNanos(1).toLocalDate();
+        LocalDate firstShiftDate = rangeStart.toLocalDate().minusDays(1);
+        for (LocalDate date = firstShiftDate; !date.isAfter(lastShiftDate); date = date.plusDays(1)) {
             for (MdmEmployeeShiftPatternEntity pattern : patterns) {
                 if (pattern.getDayOfWeek() != date.getDayOfWeek().getValue()
                         || !within(date, pattern.getEffectiveFrom(), pattern.getEffectiveTo())) {

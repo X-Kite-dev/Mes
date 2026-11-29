@@ -14,10 +14,22 @@ import java.util.Arrays;
 import java.util.Objects;
 
 /**
- * 报工共同父状态规则；实际行及工单锁由原报工事务持有，不另行授权退回。
+ * 工站核量、移动扫码和正式报工共用的派工与父任务状态规则。写入时在原工单锁内重新校验。
  */
 final class MesReportParentStateGuard {
     private MesReportParentStateGuard() {
+    }
+
+    /** 普通报工要求派工正在生产。已批准退回可沿用已完工派工，暂停后两种轮次均须先复工。 */
+    static void validateDispatch(MesTaskArrangeEntity arrange, boolean approvedReturn) {
+        String status = arrange.getStatus();
+        if (MesProduceTaskStatusEnum.PAUSE.name().equals(status)) {
+            throw new CheckedException("当前派工已暂停，请先复工");
+        }
+        require(MesProduceTaskStatusEnum.PRODUCT.name().equals(status)
+                        || approvedReturn && MesProduceTaskStatusEnum.FINISH.name().equals(status),
+                approvedReturn ? "退回路线仅允许使用生产中或已完成的原派工任务"
+                        : "生产任务未在进行中，请先核对派工状态");
     }
 
     /**
@@ -67,6 +79,8 @@ final class MesReportParentStateGuard {
     }
 
     private static void require(boolean allowed, String message) {
-        if (!allowed) throw new CheckedException(message);
+        if (!allowed) {
+            throw new CheckedException(message);
+        }
     }
 }

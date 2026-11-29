@@ -6,6 +6,8 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.kitex.common.core.exception.CheckedException;
+import com.kitex.common.data.orgFilter.FactoryContextHolder;
+import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.mom.common.seq.api.feign.RemoteSeqConfigService;
 import com.kitex.mom.mdm.entity.MdmMaterialEntity;
 import com.kitex.mom.mdm.feign.RemoteMaterialService;
@@ -265,19 +267,38 @@ public class PlnIssueMonthServiceImpl extends ServiceImpl<PlnIssueMonthMapper, P
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Boolean edit(List<PlnIssueMonthEntity> plnIssueMonthEntityList) {
-        Map<String, PlnIssueMonthEntity> plnIssueMonthEntityMap = this.list(new LambdaQueryWrapper<PlnIssueMonthEntity>().in(PlnIssueMonthEntity::getIssueMonthNo,
-                        plnIssueMonthEntityList.stream().map(PlnIssueMonthEntity::getIssueMonthNo).collect(Collectors.toList())))
-                .stream().collect(Collectors.toMap(entity -> entity.getIssueMonthNo() + "_" + entity.getProductCode(), Function.identity(), (v1, v2) -> v1));
+        if (plnIssueMonthEntityList.isEmpty()) {
+            return true;
+        }
+        Long tenant = TenantContextHolder.getTenantId();
+        String factory = FactoryContextHolder.getFactoryCode();
+        if (tenant == null || tenant <= 0 || Boolean.TRUE.equals(TenantContextHolder.getTenantSkip())
+                || Boolean.TRUE.equals(FactoryContextHolder.getFactorySkip()) || factory == null || factory.isBlank()) {
+            throw new CheckedException("月计划完成回传需要当前实际租户及工厂");
+        }
+        // 与 MRP 和需求使用同一组织、同一事务。并发回传先按主键有序锁定实际月计划。
+        var rows = this.list(new LambdaQueryWrapper<PlnIssueMonthEntity>()
+                .eq(PlnIssueMonthEntity::getTenantId, tenant).eq(PlnIssueMonthEntity::getFactoryCode, factory)
+                .in(PlnIssueMonthEntity::getIssueMonthNo, plnIssueMonthEntityList.stream().map(PlnIssueMonthEntity::getIssueMonthNo).distinct().toList())
+                .orderByAsc(PlnIssueMonthEntity::getId).last("FOR UPDATE"));
+        var bySource = rows.stream().collect(Collectors.groupingBy(row -> new MonthProduct(row.getIssueMonthNo(), row.getProductCode())));
         // 采购排产结果
         List<PlnIssueMonthEntity> updateList = new ArrayList<>();
 
         // mrp 完成数量修改
         List<OmsOrderLifeCycleDTO> matMrpList = new ArrayList<>();
         for (PlnIssueMonthEntity plnIssueMonthEntity : plnIssueMonthEntityList) {
-            PlnIssueMonthEntity issueMonth = plnIssueMonthEntityMap.get(plnIssueMonthEntity.getIssueMonthNo() + "_" + plnIssueMonthEntity.getProductCode());
+            var matches = bySource.get(new MonthProduct(plnIssueMonthEntity.getIssueMonthNo(), plnIssueMonthEntity.getProductCode()));
+            if (matches == null || matches.size() != 1) {
+                throw new CheckedException("当前工厂未唯一定位回传的月计划及产品：" + plnIssueMonthEntity.getIssueMonthNo());
+            }
+            PlnIssueMonthEntity issueMonth = matches.get(0);
             if (plnIssueMonthEntity.getFinishNum() != null) {
                 issueMonth.setFinishNum(Optional.ofNullable(issueMonth.getFinishNum()).orElse(BigDecimal.ZERO)
                         .add(plnIssueMonthEntity.getFinishNum()));
+                if (issueMonth.getFinishNum().signum() < 0) {
+                    throw new CheckedException("月计划累计完成量不能为负：" + issueMonth.getIssueMonthNo());
+                }
             }
             if ("mrp".equals(issueMonth.getType()) && plnIssueMonthEntity.getFinishNum() != null) {
                 OmsOrderLifeCycleDTO omsOrderLifeCycleDTO = new OmsOrderLifeCycleDTO();
@@ -291,10 +312,17 @@ public class PlnIssueMonthServiceImpl extends ServiceImpl<PlnIssueMonthMapper, P
             updateList.add(issueMonth);
         }
 
-        if (matMrpList.size() > 0) {
-            planMatMrpService.completeNumHandle(matMrpList);
+        if (!matMrpList.isEmpty() && !Boolean.TRUE.equals(planMatMrpService.completeMonthQuantities(matMrpList))) {
+            throw new CheckedException("月计划来源的MRP完成量未登记");
         }
-        return this.updateBatchById(updateList);
+        if (!this.updateBatchById(updateList)) {
+            throw new CheckedException("月计划数量未登记，本次完成回传已回滚");
+        }
+        return true;
+    }
+
+    /** 回传的月计划和产品须共同匹配原单，编码可含分隔符。 */
+    private record MonthProduct(String number, String product) {
     }
 
     /**

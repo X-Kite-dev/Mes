@@ -1,5 +1,7 @@
 package com.kitex.mom.mes.dto;
 
+import com.fasterxml.jackson.databind.annotation.JsonSerialize;
+import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 import lombok.experimental.Accessors;
@@ -46,6 +48,9 @@ public final class MesOfflineReportReplayDTO {
         private Long localSequence;
         private String status;
         private String message;
+        /** 已受理的原报工主键，以十进制文本返回 PDA，供核对正式回执。 */
+        @Schema(description = "原报工主键，未受理时为空", type = "string")
+        @JsonSerialize(using = ToStringSerializer.class)
         private Long reportId;
         private LocalDateTime acceptedAt;
     }

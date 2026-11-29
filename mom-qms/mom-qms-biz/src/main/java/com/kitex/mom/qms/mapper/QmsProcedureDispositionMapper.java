@@ -45,6 +45,20 @@ public interface QmsProcedureDispositionMapper
     int activeRevision(
             @Param("id") Long id, @Param("tenant") Long tenant, @Param("factory") String factory);
 
+    /** 执行中和投递结果未知时保护原任务；实物已入账的历史行在质量申请办结后释放。 */
+    @Select("""
+            SELECT count(*) FROM mom_qms.qms_disposition_return_preparation p
+            WHERE p.tenant_id=#{tenant} AND p.factory_code=#{factory} AND p.task_id=#{id} AND p.phase<>'CANCELED'
+              AND NOT EXISTS (
+                  SELECT 1 FROM mom_qms.qms_disposition_return r
+                  WHERE r.id=p.id AND r.tenant_id=p.tenant_id AND r.factory_code=p.factory_code
+                    AND r.task_id=p.task_id AND r.status='COMPLETED'
+              )
+            """)
+    int activeDispositionPreparation(@Param("id") Long id, @Param("tenant") Long tenant,
+            @Param("factory") String factory);
+
+
     @Select(
             "SELECT * FROM mom_qms.qms_inspection_procedure_handle_record WHERE id=#{id} AND"
                     + " tenant_id=#{tenant} AND factory_code=#{factory}")

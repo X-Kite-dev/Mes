@@ -240,8 +240,9 @@ public class PlnSchedulingRuleController {
 
     @Operation(summary = "查询APS排产批次数量账", description = "返回批次头、来源计划分配、三段数量合计和守恒指纹")
     @GetMapping("/tasks/{taskId}/batchLedger")
-    public R<PlnSchedulingBatchLedgerDTO> batchLedger(@PathVariable Long taskId) {
-        return R.ok(schedulingBatchService.ledger(taskId));
+    public R<PlnSchedulingBatchLedgerDTO> batchLedger(@PathVariable Long taskId,
+            @RequestParam(defaultValue = "false") boolean forEditing) {
+        return R.ok(forEditing ? schedulingBatchService.editableLedger(taskId) : schedulingBatchService.ledger(taskId));
     }
 
     @Operation(summary = "配置APS拆批合批", description = "仅允许待确认正式任务；按数量指纹防并发覆盖，调整后立即重新执行有限产能排程")

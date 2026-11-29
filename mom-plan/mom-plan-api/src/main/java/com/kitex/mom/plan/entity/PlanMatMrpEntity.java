@@ -27,9 +27,9 @@ import java.util.List;
 public class PlanMatMrpEntity extends BaseEntity<PlanMatMrpEntity> {
 
     /**
-     * 客户订单号
+     * 本次 MRP 运算的来源计划需求号，对应产品需求单的 demandNo。
      */
-    @Schema(description = "客户订单号")
+    @Schema(description = "来源计划需求号")
     private String planDemandNo;
 
     @Schema(description = "MRP运算采用的已发布MPS版本ID；旧直达需求为空")

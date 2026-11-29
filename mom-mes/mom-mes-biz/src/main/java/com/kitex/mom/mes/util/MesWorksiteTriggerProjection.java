@@ -6,6 +6,7 @@ import com.kitex.mom.mes.entity.MesProduceTaskEntity;
 import com.kitex.mom.mes.entity.MesTaskArrangeEntity;
 import com.kitex.mom.mes.enums.WorksiteTypeEnum;
 
+import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -85,6 +86,20 @@ public final class MesWorksiteTriggerProjection {
 			return false;
 		}
 		return forExecution(null, arrange) == WorksiteTypeEnum.AUTO;
+	}
+
+	/**
+	 * 检查设备采集时该派工是否已经实际开工。换单后的迟到事件沿原采集时间核对。
+	 * @param arrange 事件选中的派工，正式报工时须用行锁内重读的原单
+	 * @param sampledAt 来源事件的采集时间，等于开工时刻可办理
+	 */
+	public static void requireDeviceEventStart(MesTaskArrangeEntity arrange, LocalDateTime sampledAt) {
+		if (arrange.getStartTime() == null || sampledAt == null) {
+			throw new CheckedException("缺少设备采集时间或派工实际开工时间，无法核定产量归属");
+		}
+		if (sampledAt.isBefore(arrange.getStartTime())) {
+			throw new CheckedException("设备采集早于派工 " + arrange.getCode() + " 的实际开工时间，不能记入该派工");
+		}
 	}
 
 	private static boolean matchesLimit(String limit, String actual) {

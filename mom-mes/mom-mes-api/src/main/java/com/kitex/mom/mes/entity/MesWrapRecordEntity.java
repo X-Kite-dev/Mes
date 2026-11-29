@@ -3,8 +3,11 @@ package com.kitex.mom.mes.entity;
 import com.baomidou.mybatisplus.annotation.FieldFill;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.kitex.common.core.entity.BaseEntity;
 import com.kitex.common.core.util.TenantTable;
+import com.kitex.mom.mes.dto.MesPackagingDTO;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
@@ -58,10 +61,24 @@ public class MesWrapRecordEntity extends BaseEntity<MesWrapRecordEntity> {
     @Schema(description = "报工条码")
     private String transferCode;
 
-    /** 原报工的包装模式，按组织和生产来源回读。历史未能核实时为空，仅用于重组界面。 */
+    /** 原报工的包装模式，供重组候选及提交时核对是否允许拆量。 */
     @TableField(exist = false)
     @Schema(description = "原报工模式，PACKAGE_QUANTITY 可拆量，逐件只能整件移动")
     private String sourceReportMode;
+
+    /** 原报工的实物或质量数量不允许装入目标箱时的原因，按当前状态读取。 */
+    @TableField(exist = false)
+    @Schema(description = "本行的重组质量限制，空值表示未发现该限制", accessMode = Schema.AccessMode.READ_ONLY)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonProperty(access = JsonProperty.Access.READ_ONLY)
+    private String repackHoldReason;
+
+    /** 查询箱单时按当前组织和实物来源回读的整笔报工余额。 */
+    @TableField(exist = false)
+    @Schema(description = "原报工及其质量余额，仅供箱单核对", accessMode = Schema.AccessMode.READ_ONLY)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonProperty(access = JsonProperty.Access.READ_ONLY)
+    private MesPackagingDTO.BoxReport source;
 
     @Schema(description = "本包装内容数量")
     private BigDecimal quantity;

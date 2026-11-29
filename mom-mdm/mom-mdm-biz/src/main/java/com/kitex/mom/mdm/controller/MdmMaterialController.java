@@ -32,7 +32,11 @@ import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
 import org.springdoc.core.annotations.ParameterObject;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.validation.BindingResult;
 import org.springframework.web.bind.annotation.*;
@@ -361,6 +365,20 @@ public class MdmMaterialController {
     @PreAuthorize("@pms.hasPermission('mdm_mdmMaterial_del')")
     public R<Boolean> removeById(@RequestBody Long[] ids) {
         return R.ok(mdmMaterialService.deleteMaintained(CollUtil.toList(ids)));
+    }
+
+    /**
+     * 下载与当前物料导入接口配套的两行表头模板，可与企业配置的导入模板并用。
+     *
+     * @return 含可选成品入库分摊列的标准工作簿
+     */
+    @GetMapping("/import-template")
+    @PreAuthorize("@pms.hasPermission('mdm_mdmMaterial_export')")
+    public ResponseEntity<Resource> importTemplate() {
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=material.xlsx")
+                .body(new ClassPathResource("file/material.xlsx"));
     }
 
     /**

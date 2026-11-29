@@ -26,6 +26,15 @@ public class PlnApsDispatchController {
     private final PlnApsDispatchService dispatchService;
     private final PlnApsMesDispatchWorker worker;
 
+    /** 查询当前实名工厂内指定下达原单及接单回执，两个编号只选其一。 */
+    @GetMapping("/original")
+    @Operation(summary = "按A3发布请求号或MES下达单号核对原单")
+    @PreAuthorize("@pms.hasPermission('plan_plnSchedulingRule_view')")
+    public R<PlnApsMesDispatchDTO.OriginalDispatch> original(@RequestParam(required = false) String publishRequestId,
+            @RequestParam(required = false) Long outboxId) {
+        return R.ok(dispatchService.readOriginal(publishRequestId, outboxId));
+    }
+
     @GetMapping("/case/{caseId}")
     @Operation(summary = "查询APS案件MES下达与逐项回执")
     @PreAuthorize("@pms.hasPermission('plan_plnSchedulingRule_view')")

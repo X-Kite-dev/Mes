@@ -45,6 +45,9 @@ public interface MesWarehouseStockFeedJudgeService extends IService<MesWarehouse
      */
     MesWarehouseFeedDTO.Detail detail(Long id);
 
+    /** 按已授权的原退料申请分页核对实际转出的库存行、条码及原始计量。 */
+    IPage<MesWarehouseFeedDTO.OutboundLine> outboundLines(Long requestId, long current, long size);
+
     /**
      * 提交退料审批
      *

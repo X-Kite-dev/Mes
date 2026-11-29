@@ -24,6 +24,7 @@ import com.kitex.mom.mes.dto.MesTaskIssueReceiptDTO;
 import com.kitex.mom.mes.dto.MesTaskReceiveDTO;
 import com.kitex.mom.mes.dto.MesTaskReceiveRequestSigner;
 import com.kitex.mom.mes.entity.MesTaskEntity;
+import com.kitex.mom.oms.enums.OrderLongStateEnum;
 import com.kitex.mom.plan.constant.IssueStatusEnum;
 import com.kitex.mom.plan.constant.ModuleEnum;
 import com.kitex.mom.plan.constant.UpdateTypeEnum;
@@ -891,6 +892,18 @@ public class PlnSchedulingEngineServiceImpl implements PlnSchedulingEngineServic
     @Override
     @Transactional(rollbackFor = Exception.class, propagation = Propagation.REQUIRED)
     public List<MesOrderReceipt> issueToMesWithReceipts(PlnIssueModuleDTO plnIssueModuleDTO) {
+        return dispatchMesOrders(plnIssueModuleDTO, false);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(rollbackFor = Exception.class, propagation = Propagation.REQUIRED)
+    public List<MesOrderReceipt> resumeMesDispatch(PlnIssueModuleDTO command) {
+        return dispatchMesOrders(command, true);
+    }
+
+    /** 在同一来源计划行锁内区分首次下达与已核原发布单的接续。 */
+    private List<MesOrderReceipt> dispatchMesOrders(PlnIssueModuleDTO plnIssueModuleDTO, boolean resuming) {
         if (plnIssueModuleDTO == null || plnIssueModuleDTO.getIds() == null
                 || plnIssueModuleDTO.getIds().length == 0) {
             throw new CheckedException("请选择需要下达MES的生产计划");
@@ -922,12 +935,11 @@ public class PlnSchedulingEngineServiceImpl implements PlnSchedulingEngineServic
             if (linkedIssueCount != selectedIssueIds.size()) {
                 throw new CheckedException("所选计划同时包含批次化与历史非批次任务，请分开下达MES");
             }
-            return issueApsBatches(plnIssueModuleDTO, plnIssueEntities, selectedBatchLinks, formalResolution);
+            return issueApsBatches(plnIssueModuleDTO, plnIssueEntities, selectedBatchLinks, formalResolution, resuming);
         }
 
         for (var issue : plnIssueEntities) {
-            if (!IssueStatusEnum.ISSUED.getCode().equals(issue.getStatus())
-                    && !IssueStatusEnum.UNISSUED.getCode().equals(issue.getStatus())) {
+            if (!canDispatchMes(issue, resuming)) {
                 throw new CheckedException("计划[" + issue.getIssueNo() + "]当前状态不能下达MES");
             }
         }
@@ -935,7 +947,7 @@ public class PlnSchedulingEngineServiceImpl implements PlnSchedulingEngineServic
         List<PlnUpdateLogEntity> logs = new ArrayList<>();
         List<MesOrderReceipt> receipts = new ArrayList<>();
         for (var issue : plnIssueEntities) {
-            boolean recoverOnly = IssueStatusEnum.ISSUED.getCode().equals(issue.getStatus());
+            boolean recoverOnly = !IssueStatusEnum.UNISSUED.getCode().equals(issue.getStatus());
             if (!recoverOnly) {
                 logs.add(createUpdateLog(issue, UpdateTypeEnum.STATUS_UPDATE.getCode(),
                         issue.getStatus(), IssueStatusEnum.ISSUED.getCode()));
@@ -1322,10 +1334,17 @@ public class PlnSchedulingEngineServiceImpl implements PlnSchedulingEngineServic
         return updateLog;
     }
 
+    /** 生产中的来源只允许原下达单接续，终态来源在两种入口均禁止发送。 */
+    private boolean canDispatchMes(PlnIssueEntity issue, boolean resuming) {
+        String status = issue.getStatus();
+        return IssueStatusEnum.UNISSUED.getCode().equals(status) || IssueStatusEnum.ISSUED.getCode().equals(status)
+                || (resuming && IssueStatusEnum.PRODUCT.getCode().equals(status));
+    }
+
     /** 按锁定的实际执行批次发送，每张批次工单只产生一行接单明细。 */
     private List<MesOrderReceipt> issueApsBatches(PlnIssueModuleDTO request, List<PlnIssueEntity> selectedIssues,
                                                   List<PlnSchedulingBatchAllocationEntity> selectedLinks,
-                                                  PlnApsFormalContractResolver.Resolution formalResolution) {
+                                                  PlnApsFormalContractResolver.Resolution formalResolution, boolean resuming) {
         Set<Long> selectedIssueIds = selectedIssues.stream().map(PlnIssueEntity::getId).collect(Collectors.toSet());
         Set<Long> batchIds = selectedLinks.stream().map(PlnSchedulingBatchAllocationEntity::getBatchId)
                 .filter(Objects::nonNull).collect(Collectors.toCollection(LinkedHashSet::new));
@@ -1355,11 +1374,15 @@ public class PlnSchedulingEngineServiceImpl implements PlnSchedulingEngineServic
         for (PlnSchedulingBatchAllocationEntity allocation : allocations) {
             PlnIssueEntity issue = issueById.get(allocation.getIssueId());
             PlnSchedulingBatchEntity batch = batchById.get(allocation.getBatchId());
-            if (issue == null || batch == null || !Boolean.TRUE.equals(issue.getLockStatus())
+            if (issue == null || batch == null || !Objects.equals(issue.getProductCode(), batch.getProductCode())
+                    || !Objects.equals(allocation.getProductCode(), batch.getProductCode())
+                    || !Objects.equals(issue.getFactoryCode(), batch.getFactoryCode())
+                    || !Objects.equals(allocation.getFactoryCode(), batch.getFactoryCode())
+                    || !Boolean.TRUE.equals(issue.getLockStatus())
                     || !Objects.equals(issue.getLockTaskId(), batch.getTaskId())
-                    || !Set.of("0", "1").contains(issue.getStatus())) {
+                    || !canDispatchMes(issue, resuming)) {
                 throw new CheckedException("来源计划[" + allocation.getIssueNo()
-                        + "]未锁定、已进入生产或不属于当前APS批次");
+                        + "]未锁定、状态不可下达或与本批次的产品、工厂不一致");
             }
         }
 
@@ -1368,20 +1391,35 @@ public class PlnSchedulingEngineServiceImpl implements PlnSchedulingEngineServic
                 allocateReservationLinksByBatch(selectedIssues, allocations, mrpsByIssueNo, batchById);
         Map<Long, List<PlnSchedulingBatchAllocationEntity>> allocationsByBatch = allocations.stream()
                 .collect(Collectors.groupingBy(PlnSchedulingBatchAllocationEntity::getBatchId));
-        List<MesOrderReceipt> receipts = new ArrayList<>();
-        for (PlnSchedulingBatchEntity batch : batches) {
-            receipts.add(saveMesBatch(batch, allocationsByBatch.getOrDefault(batch.getId(), List.of()), issueById,
-                    reservationLinksByBatch.getOrDefault(batch.getId(), List.of()), mrpsByIssueNo,
-                    request.getWorkshopName(), request.getWorkshopCode(), formalResolution));
+        Set<Long> recoverOnly = recoveryOnlyBatches(selectedIssues, allocations, batchIds);
+        Map<Long, MesOrderReceipt> receipts = new HashMap<>();
+        List<MesTaskReceiveDTO> pending = new ArrayList<>();
+        // PLAN 可能在原 MES 接单后未收到回执。先查齐原单，只有确认为缺单的批次才核当前物料。
+        for (var batch : batches) {
+            var candidates = prepareMesBatch(batch, allocationsByBatch.getOrDefault(batch.getId(), List.of()),
+                    issueById, reservationLinksByBatch.getOrDefault(batch.getId(), List.of()), mrpsByIssueNo,
+                    request.getWorkshopName(), request.getWorkshopCode(), formalResolution);
+            var recovered = recoverMesIssueRequest(candidates, recoverOnly.contains(batch.getId()));
+            var receive = candidates.get(0);
+            if (recovered == null) {
+                pending.add(receive);
+            } else {
+                receipts.put(batch.getId(), batchReceipt(receive, recovered));
+            }
+        }
+        schedulingBatchService.validatePendingBatchQuantities(pending);
+        for (var receive : pending) {
+            var response = remoteTaskService.add(receive);
+            receipts.put(receive.getApsBatchId(), batchReceipt(receive, response));
         }
 
         List<PlnUpdateLogEntity> logs = new ArrayList<>();
         for (PlnIssueEntity issue : selectedIssues) {
-            if ("1".equals(issue.getStatus())) {
+            if (!IssueStatusEnum.UNISSUED.getCode().equals(issue.getStatus())) {
                 continue;
             }
-            logs.add(createUpdateLog(issue, UpdateTypeEnum.STATUS_UPDATE.getCode(), issue.getStatus(), "1"));
-            issue.setStatus("1");
+            logs.add(createUpdateLog(issue, UpdateTypeEnum.STATUS_UPDATE.getCode(), issue.getStatus(), IssueStatusEnum.ISSUED.getCode()));
+            issue.setStatus(IssueStatusEnum.ISSUED.getCode());
             if (plnIssueMapper.updateById(issue) != 1) {
                 throw new CheckedException("计划[" + issue.getIssueNo() + "]下达状态更新失败");
             }
@@ -1389,7 +1427,42 @@ public class PlnSchedulingEngineServiceImpl implements PlnSchedulingEngineServic
         if (!logs.isEmpty()) {
             plnUpdateLogService.saveUpdateLog(logs);
         }
-        return receipts;
+        return batches.stream().map(batch -> receipts.get(batch.getId())).toList();
+    }
+
+    /**
+     * 已下达来源的每个批次只读恢复。生产中来源有本组真实排产回传时，先核该批，再补其余批次。
+     * 历史回传缺少原号时，只允许找回该来源全部已存在的工单；合批遵循每个来源的限制。
+     */
+    private Set<Long> recoveryOnlyBatches(List<PlnIssueEntity> issues,
+            List<PlnSchedulingBatchAllocationEntity> allocations, Set<Long> batchIds) {
+        Set<Long> readOnlySources = new HashSet<>();
+        Set<Long> producing = new HashSet<>();
+        for (PlnIssueEntity issue : issues) {
+            if (IssueStatusEnum.ISSUED.getCode().equals(issue.getStatus())) {
+                readOnlySources.add(issue.getId());
+            } else if (IssueStatusEnum.PRODUCT.getCode().equals(issue.getStatus())) {
+                producing.add(issue.getId());
+            }
+        }
+
+        Set<Long> readOnlyBatches = new HashSet<>();
+        if (!producing.isEmpty()) {
+            var scope = issues.get(0);
+            var scheduled = plnSchedulingBatchAllocationMapper.findScheduledAllocations(scope.getTenantId(),
+                    scope.getFactoryCode(), batchIds, IssueStatusEnum.PRODUCT.getCode(), OrderLongStateEnum.SCHEDULE.getCode());
+            for (var allocation : scheduled) {
+                readOnlyBatches.add(allocation.getBatchId());
+                producing.remove(allocation.getIssueId());
+            }
+            readOnlySources.addAll(producing);
+        }
+        for (var allocation : allocations) {
+            if (readOnlySources.contains(allocation.getIssueId())) {
+                readOnlyBatches.add(allocation.getBatchId());
+            }
+        }
+        return readOnlyBatches;
     }
 
     /**
@@ -1466,8 +1539,14 @@ public class PlnSchedulingEngineServiceImpl implements PlnSchedulingEngineServic
         return result;
     }
 
-    /** 校验批次的冻结快照并向 MES 下达，按真实回执返回对应工单。 */
-    private MesOrderReceipt saveMesBatch(PlnSchedulingBatchEntity batch,
+    /** 核对原请求号及载荷指纹后，返回计划端可登记的真实接单结果。 */
+    private MesOrderReceipt batchReceipt(MesTaskReceiveDTO receive, R<MesTaskIssueReceiptDTO> response) {
+        var receipt = requireMesReceipt(receive, response);
+        return mesOrderReceipt(receive, receipt.getTaskId(), receipt.getTaskCode(), receipt.getAcceptedTime());
+    }
+
+    /** 校验锁定的批次与工序，构造首次接单及历史请求候选。此步骤只读。 */
+    private List<MesTaskReceiveDTO> prepareMesBatch(PlnSchedulingBatchEntity batch,
                                          List<PlnSchedulingBatchAllocationEntity> allocations,
                                          Map<Long, PlnIssueEntity> issueById,
                                          List<WmsMaterialReservationLinkDTO> reservationLinks,
@@ -1524,10 +1603,7 @@ public class PlnSchedulingEngineServiceImpl implements PlnSchedulingEngineServic
         List<PlanMatMrpEntity> primaryMrps = mrpsByIssueNo.getOrDefault(primary.getIssueNo(), List.of());
         receive.setType(primaryMrps.stream().anyMatch(item -> Objects.equals(item.getMatCode(), primary.getProductCode())
                 && !ObjUtil.equal(item.getSubitemBomId(), 0L)) ? "PART" : "PRODUCT");
-        var candidates = sealMesCandidates(receive, "PLAN_APS_BATCH:" + batch.getId(), legacyOrderQuantity);
-        R<MesTaskIssueReceiptDTO> response = sendMesIssueRequest(candidates, false);
-        var receipt = requireMesReceipt(receive, response);
-        return mesOrderReceipt(receive, receipt.getTaskId(), receipt.getTaskCode(), receipt.getAcceptedTime());
+        return sealMesCandidates(receive, "PLAN_APS_BATCH:" + batch.getId(), legacyOrderQuantity);
     }
 
     private List<WmsMaterialReservationLinkDTO> reservationLinksForIssue(List<PlanMatMrpEntity> demandMrpList) {
@@ -1645,8 +1721,10 @@ public class PlnSchedulingEngineServiceImpl implements PlnSchedulingEngineServic
         receive.setProcessRouteCode(plnIssueEntity.getEngineeringRouteCode());
 
         var candidates = sealMesCandidates(receive, "PLAN_ISSUE:" + plnIssueEntity.getId(), legacyOrderQuantity);
-        if (recoverOnly && plnIssueEntity.getMesTaskId() != null && plnIssueEntity.getMesTaskId() > 0
+        if (recoverOnly && IssueStatusEnum.ISSUED.getCode().equals(plnIssueEntity.getStatus())
+                && plnIssueEntity.getMesTaskId() != null && plnIssueEntity.getMesTaskId() > 0
                 && StrUtil.isNotBlank(plnIssueEntity.getMesTaskCode()) && plnIssueEntity.getMesIssueTime() != null) {
+            // 已下达计划可用本地完整回执。来源已进入生产时须向 MES 核对现场原工单。
             // 历史合同可能采用旧数量口径，必须使用与原回执指纹匹配的那份载荷。
             for (var candidate : candidates) {
                 if (Objects.equals(candidate.getSourceRequestId(), plnIssueEntity.getMesIssueRequestId())
@@ -1784,34 +1862,46 @@ public class PlnSchedulingEngineServiceImpl implements PlnSchedulingEngineServic
 
     /** 已标记下达的旧计划仅可查回执。新计划在原请求未被接收时才允许创建工单。 */
     private R<MesTaskIssueReceiptDTO> sendMesIssueRequest(List<MesTaskReceiveDTO> candidates, boolean recoverOnly) {
-        MesTaskReceiveDTO receive = candidates.get(0);
         if (recoverOnly || candidates.size() > 1) {
-            R<MesTaskIssueReceiptDTO> recovered = remoteTaskService.recoverReceiveReceipt(candidates);
-            if (recovered == null || !recovered.isOk()) {
-                throw new CheckedException("MES原接单回执无法核验，已停止新下达；请保留原请求重试");
-            }
-            var receipt = recovered.getData();
-            if (receipt != null) {
-                boolean oldPayload = candidates.size() == 2 && Objects.equals(
-                        receipt.getRequestFingerprint(), candidates.get(1).getSourceRequestFingerprint());
-                if (!Objects.equals(receipt.getRequestId(), receive.getSourceRequestId())
-                        || !oldPayload && !Objects.equals(receipt.getRequestFingerprint(), receive.getSourceRequestFingerprint())
-                        || !Objects.equals(receipt.getPlanNo(), receive.getPlanNo()) || !Boolean.TRUE.equals(receipt.getReplayed())
-                        || receipt.getTaskId() == null || receipt.getTaskId() <= 0 || StrUtil.isBlank(receipt.getTaskCode())
-                        || receipt.getAcceptedTime() == null) {
-                    throw new CheckedException("MES原接单回执与旧载荷不一致，禁止猜测续接");
-                }
-                if (oldPayload) {
-                    receive.setProductionOrderQuantity(candidates.get(1).getProductionOrderQuantity());
-                    receive.setSourceRequestFingerprint(receipt.getRequestFingerprint());
-                }
+            var recovered = recoverMesIssueRequest(candidates, recoverOnly);
+            if (recovered != null) {
                 return recovered;
             }
-            if (recoverOnly) {
-                throw new CheckedException("已下达计划[" + receive.getPlanNo() + "]缺少MES原接单回执，请核对历史工单");
-            }
         }
-        return remoteTaskService.add(receive);
+        return remoteTaskService.add(candidates.get(0));
+    }
+
+    /** 按当前及历史指纹只读核对原回执。明确未接单返回空，未知结果或必须存在的原单缺失则阻断本轮。 */
+    private R<MesTaskIssueReceiptDTO> recoverMesIssueRequest(List<MesTaskReceiveDTO> candidates, boolean recoverOnly) {
+        MesTaskReceiveDTO receive = candidates.get(0);
+        R<MesTaskIssueReceiptDTO> recovered = remoteTaskService.recoverReceiveReceipt(candidates);
+        if (recovered == null || !recovered.isOk()) {
+            throw new CheckedException("MES原接单回执无法核验，已停止新下达；请保留原请求重试");
+        }
+        var receipt = recovered.getData();
+        if (receipt != null) {
+            boolean oldPayload = candidates.size() == 2 && Objects.equals(
+                    receipt.getRequestFingerprint(), candidates.get(1).getSourceRequestFingerprint());
+            if (!Objects.equals(receipt.getRequestId(), receive.getSourceRequestId())
+                    || !oldPayload && !Objects.equals(receipt.getRequestFingerprint(), receive.getSourceRequestFingerprint())
+                    || !Objects.equals(receipt.getPlanNo(), receive.getPlanNo()) || !Boolean.TRUE.equals(receipt.getReplayed())
+                    || receipt.getTaskId() == null || receipt.getTaskId() <= 0 || StrUtil.isBlank(receipt.getTaskCode())
+                    || receipt.getAcceptedTime() == null) {
+                throw new CheckedException("MES原接单回执与旧载荷不一致，禁止猜测续接");
+            }
+            if (oldPayload) {
+                receive.setProductionOrderQuantity(candidates.get(1).getProductionOrderQuantity());
+                receive.setSourceRequestFingerprint(receipt.getRequestFingerprint());
+            }
+            return recovered;
+        }
+        if (recoverOnly) {
+            if (StrUtil.isNotBlank(receive.getApsBatchNo())) {
+                throw new CheckedException("已下达APS批次[" + receive.getApsBatchNo() + "]缺少MES原接单回执，请按批号核对历史工单");
+            }
+            throw new CheckedException("已下达计划[" + receive.getPlanNo() + "]缺少MES原接单回执，请核对历史工单");
+        }
+        return null;
     }
 
     /**

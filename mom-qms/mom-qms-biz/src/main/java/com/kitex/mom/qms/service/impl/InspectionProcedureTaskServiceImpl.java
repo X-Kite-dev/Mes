@@ -430,6 +430,7 @@ public class InspectionProcedureTaskServiceImpl extends ServiceImpl<QmsInspectio
                 || StrUtil.isNotBlank(task.getResult())) {
             throw new RuntimeException("只有未开始质检的任务才可以作废");
         }
+        requireNoHandover(task);
         task.setStatus(InspectionTaskStatusEnum.FINISHED.name());
         task.setResult(InspectionTaskResultEnum.CANCELED.name());
         require(updateById(task), "检验任务作废保存失败");
@@ -534,6 +535,7 @@ public class InspectionProcedureTaskServiceImpl extends ServiceImpl<QmsInspectio
                             && Optional.ofNullable(task.getUsableNum()).orElse(0) == 0
                             && Optional.ofNullable(task.getHandleNum()).orElse(0) == 0,
                     "QMS工序质检任务[" + task.getId() + "]已开始、追加、判定或处置，不能随MES计划直接作废");
+            requireNoHandover(task);
             List<QmsInspectionProcedureHistoryEntity> histories = historyService.list(
                     new LambdaQueryWrapper<QmsInspectionProcedureHistoryEntity>()
                             .eq(QmsInspectionProcedureHistoryEntity::getTaskId, task.getId())
@@ -639,6 +641,14 @@ public class InspectionProcedureTaskServiceImpl extends ServiceImpl<QmsInspectio
                     .digest(value.getBytes(StandardCharsets.UTF_8)));
         } catch (Exception exception) {
             throw new CheckedException("QMS来源质检撤回指纹生成失败");
+        }
+    }
+
+    /** 来源撤回的预览与执行都在任务行锁内核实实际收样，交接净量清零才能作废。 */
+    private void requireNoHandover(QmsInspectionProcedureTaskEntity task) {
+        if (baseMapper.hasHandoverLedger()) {
+            requireWithdrawal(baseMapper.held(task.getTenantId(), task.getFactoryCode(), task.getId()) == 0,
+                    "该质检任务仍有已交接实物，请从原报工的送检交接办理撤回后再作废");
         }
     }
 

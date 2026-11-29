@@ -1,7 +1,9 @@
 package com.kitex.mom.mdm.mapper;
 
+import com.kitex.mom.mdm.dto.MdmReportRuleOption;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.kitex.mom.mdm.entity.MdmFactoryModelEntity;
+import com.kitex.mom.mdm.vo.MdmFactoryModelAncestorVO;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 
@@ -42,6 +44,16 @@ public interface MdmFactoryModelMapper extends BaseMapper<MdmFactoryModelEntity>
     List<MdmFactoryModelEntity> selectEnabledFactoryDescendantsByType(@Param("tenantId") Long tenantId,
                                                                       @Param("factoryId") Long factoryId,
                                                                       @Param("type") String type);
+
+    /** 按已授权工厂根查询同租户启用的生产位置，工位编码保留全部匹配以识别重号。 */
+    List<MdmFactoryModelAncestorVO> selectDispatchStations(@Param("tenantId") Long tenantId,
+                                                           @Param("factoryId") Long factoryId,
+                                                           @Param("stationCode") String stationCode);
+
+    /** 按编码或名称检索已授权工厂主档；精确查询保留重码以供 MES 拒绝歧义。 */
+    List<MdmReportRuleOption> reportRuleOptions(@Param("tenantId") Long tenantId,
+            @Param("factoryId") Long factoryId, @Param("factoryCode") String factoryCode,
+            @Param("kind") String kind, @Param("keyword") String keyword, @Param("exact") boolean exact);
 
     /**
      * 根据节点ID查询所有子孙节点

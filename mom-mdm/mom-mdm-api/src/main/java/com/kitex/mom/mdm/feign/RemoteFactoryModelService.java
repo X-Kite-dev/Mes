@@ -1,7 +1,9 @@
 package com.kitex.mom.mdm.feign;
 
+import com.kitex.mom.mdm.dto.MdmReportRuleOption;
 import com.kitex.common.core.util.R;
 import com.kitex.mom.mdm.Constants;
+import com.kitex.mom.mdm.vo.MdmFactoryModelAncestorVO;
 import com.kitex.mom.mdm.vo.MdmFactoryModelTreeVO;
 import org.springframework.cloud.openfeign.FeignClient;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -18,6 +20,11 @@ import java.util.List;
  */
 @FeignClient(value = Constants.Name, contextId = "remoteFactoryModelService")
 public interface RemoteFactoryModelService {
+
+    /** 规则保存、启用前使用操作者的组织和编辑权限精确验证主档。 */
+    @GetMapping("/factory-model/report-rule-options")
+    R<List<MdmReportRuleOption>> reportRuleOptions(@RequestParam("factoryCode") String factoryCode,
+            @RequestParam("kind") String kind, @RequestParam("keyword") String keyword, @RequestParam("exact") boolean exact);
 
     /**
      * 获取工厂建模树形结构
@@ -50,6 +57,20 @@ public interface RemoteFactoryModelService {
     @GetMapping("/factory-model/by-type/scoped")
     R<List<MdmFactoryModelTreeVO>> getNodesByType(@RequestParam("type") String type,
                                                   @RequestParam("factoryCode") String factoryCode);
+
+    /**
+     * 派工时按实名工厂权限读取当前启用的工位及实际车间、产线。
+     * @param factoryCode 与登录上下文一致的工厂编码
+     * @return 可与工程冻结身份对照的完整位置
+     */
+    default R<List<MdmFactoryModelAncestorVO>> dispatchStations(String factoryCode) {
+        return dispatchStations(factoryCode, null);
+    }
+
+    /** 单站核验按精确编码取全部匹配，保留同码歧义。未指定编码时返回当前授权工厂的位置。 */
+    @GetMapping("/factory-model/dispatch-stations")
+    R<List<MdmFactoryModelAncestorVO>> dispatchStations(@RequestParam("factoryCode") String factoryCode,
+                                                        @RequestParam(value = "stationCode", required = false) String stationCode);
 
     /**
      * 获取节点的完整路径

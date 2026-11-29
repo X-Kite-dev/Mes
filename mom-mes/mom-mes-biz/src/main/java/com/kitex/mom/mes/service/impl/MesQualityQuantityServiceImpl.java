@@ -51,22 +51,23 @@ public class MesQualityQuantityServiceImpl implements MesQualityQuantityService 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public MesQualityGateDecision reconcile(String produceTaskCode, MesQualityGateDecision decision) {
-        return reconcileQuantities(produceTaskCode, decision, null);
+        return reconcileQuantities(produceTaskCode, decision, null, null, true);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public MesQualityGateDecision reconcileForExecution(String produceTaskCode, MesQualityGateDecision decision) {
+        return reconcileQuantities(produceTaskCode, decision, null, null, false);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public MesQualityGateDecision reconcileEvent(String code, Long recordId, Long eventId, java.util.Date time) {
-        return reconcileQuantities(code, new MesQualityGateDecision(), null, new EventApplication(recordId, eventId, time));
+        return reconcileQuantities(code, new MesQualityGateDecision(), null, new EventApplication(recordId, eventId, time), true);
     }
 
     private MesQualityGateDecision reconcileQuantities(String produceTaskCode, MesQualityGateDecision decision,
-                                                       ReworkQuantities rework) {
-        return reconcileQuantities(produceTaskCode, decision, rework, null);
-    }
-
-    private MesQualityGateDecision reconcileQuantities(String produceTaskCode, MesQualityGateDecision decision,
-                                                       ReworkQuantities rework, EventApplication event) {
+                                                       ReworkQuantities rework, EventApplication event, boolean includeTotals) {
         String factory = FactoryContextHolder.getFactoryCode();
         if (TenantContextHolder.getTenantId() == null || TenantContextHolder.getTenantId() <= 0
                 || TenantContextHolder.getTenantSkip()
@@ -97,6 +98,8 @@ public class MesQualityQuantityServiceImpl implements MesQualityQuantityService 
                 .eq(MesTaskReportEntity::getProduceTaskCode, produceTaskCode)
                 .and(w -> w.isNull(MesTaskReportEntity::getStatus)
                         .or().eq(MesTaskReportEntity::getStatus, ReportStatusEnum.EFFECTIVE.name()))
+                .and(w -> w.isNull(MesTaskReportEntity::getExecutionKind)
+                        .or().ne(MesTaskReportEntity::getExecutionKind, MesIdentifierRouteReturnCoordinator.ROUTE_RETURN))
                 .ne(MesTaskReportEntity::getQualityQuantityStatus, QualityQuantityStatusEnum.NOT_REQUIRED.name())
                 .orderByAsc(MesTaskReportEntity::getId).last("LIMIT 5001 FOR UPDATE"));
         if (reports.size() > 5000) throw new CheckedException("质量同步报工超过5000条，请先治理工序数据，禁止截断放行");
@@ -104,7 +107,14 @@ public class MesQualityQuantityServiceImpl implements MesQualityQuantityService 
                 Comparator.nullsLast(Comparator.naturalOrder())).thenComparing(MesTaskReportEntity::getId));
         Map<String, MesTaskArrangeEntity> arrangements = requireReportSources(reports, source);
         if (rework != null) requireReworkQuantities(rework, source, reports, arrangements);
-        if (reports.isEmpty()) return fillTotals(decision, reports);
+        if (reports.isEmpty()) {
+            return includeTotals ? readOutputTotals(decision, source, rework != null) : decision;
+        }
+        for (MesTaskReportEntity report : reports) {
+            if (MesReportOutputBalance.read(report).released() == null) {
+                throw new CheckedException("报工[" + report.getId() + "]质量数量与有效产出未核平，不能分配质检结果");
+            }
+        }
 
         BigDecimal alreadyReleased = sum(reports, QuantityPart.RELEASED);
         BigDecimal alreadyRejected = sum(reports, QuantityPart.REJECTED);
@@ -133,7 +143,7 @@ public class MesQualityQuantityServiceImpl implements MesQualityQuantityService 
             }
             BigDecimal release = reportPending.min(releaseNeed);
             if (release.signum() > 0) {
-                transitionStock(report, release, QualityQuantityStatusEnum.RELEASED, decision);
+                transitionStock(report, release, QualityQuantityStatusEnum.RELEASED, decision, event);
                 reportPending = reportPending.subtract(release);
                 report.setQualityReleasedNum(nz(report.getQualityReleasedNum()).add(release));
                 releaseNeed = releaseNeed.subtract(release);
@@ -141,7 +151,7 @@ public class MesQualityQuantityServiceImpl implements MesQualityQuantityService 
             }
             BigDecimal reject = reportPending.min(rejectNeed);
             if (reject.signum() > 0) {
-                transitionStock(report, reject, QualityQuantityStatusEnum.REJECTED, decision);
+                transitionStock(report, reject, QualityQuantityStatusEnum.REJECTED, decision, event);
                 reportPending = reportPending.subtract(reject);
                 report.setQualityRejectedNum(nz(report.getQualityRejectedNum()).add(reject));
                 rejectNeed = rejectNeed.subtract(reject);
@@ -204,14 +214,7 @@ public class MesQualityQuantityServiceImpl implements MesQualityQuantityService 
         if (rework != null && (releaseNeed.signum() > 0 || rejectNeed.signum() > 0)) {
             throw new CheckedException("返工复检处置数量未完整落账，已整体回滚");
         }
-        return fillTotals(decision, reportMapper.selectList(new LambdaQueryWrapper<MesTaskReportEntity>()
-                .eq(MesTaskReportEntity::getTenantId, TenantContextHolder.getTenantId())
-                .eq(MesTaskReportEntity::getFactoryCode, factory)
-                .eq(MesTaskReportEntity::getTaskCode, source.task().getCode())
-                .eq(MesTaskReportEntity::getProduceTaskCode, produceTaskCode)
-                .ne(rework != null, MesTaskReportEntity::getQualityQuantityStatus, QualityQuantityStatusEnum.NOT_REQUIRED.name())
-                .and(w -> w.isNull(MesTaskReportEntity::getStatus)
-                        .or().eq(MesTaskReportEntity::getStatus, ReportStatusEnum.EFFECTIVE.name()))));
+        return includeTotals ? readOutputTotals(decision, source, rework != null) : decision;
     }
 
     private QualitySource lockSource(String code) {
@@ -336,7 +339,7 @@ public class MesQualityQuantityServiceImpl implements MesQualityQuantityService 
                 .setGateMode("BLOCK")
                 .setMessage("返工复检已按累计处置数量同步")
                 .setItems(List.of(item));
-        return reconcileQuantities(produceTaskCode, decision, new ReworkQuantities(qmsTaskId, usable, handled));
+        return reconcileQuantities(produceTaskCode, decision, new ReworkQuantities(qmsTaskId, usable, handled), null, true);
     }
 
     private BigDecimal acceptedCapacity(List<MesQualityGateItemDTO> items) {
@@ -358,7 +361,7 @@ public class MesQualityQuantityServiceImpl implements MesQualityQuantityService 
     }
 
     private void transitionStock(MesTaskReportEntity report, BigDecimal quantity,
-                                 QualityQuantityStatusEnum target, MesQualityGateDecision decision) {
+                                 QualityQuantityStatusEnum target, MesQualityGateDecision decision, EventApplication event) {
         BigDecimal remaining = quantity;
         List<MesWarehouseLiveStockEntity> stocks = liveStockMapper.selectList(
                 new LambdaQueryWrapper<MesWarehouseLiveStockEntity>()
@@ -428,6 +431,8 @@ public class MesQualityQuantityServiceImpl implements MesQualityQuantityService 
             MesQualityStockProofEntity proof = new MesQualityStockProofEntity();
             proof.setTenantId(report.getTenantId());
             proof.setFactoryCode(report.getFactoryCode());
+            // 只有正式事件应用事务可以给库存凭证标来源；后续报工沿用同一门禁时不能冒认原事件。
+            proof.setInspectionEventId(event == null ? null : event.eventId());
             proof.setProofVersion("QUALITY_STOCK_V1");
             proof.setProduceTaskCode(report.getProduceTaskCode());
             proof.setSourceReportId(report.getId());
@@ -517,12 +522,41 @@ public class MesQualityQuantityServiceImpl implements MesQualityQuantityService 
         if (reportRecordMapper.insert(record) != 1) throw new CheckedException("质量同步审计保存失败，已回滚");
     }
 
-    private MesQualityGateDecision fillTotals(MesQualityGateDecision decision, List<MesTaskReportEntity> reports) {
-        return decision.setReportedQuantity(reports.stream().map(MesTaskReportEntity::getReportNum)
-                        .filter(Objects::nonNull).reduce(BigDecimal.ZERO, BigDecimal::add))
-                .setReleasedQuantity(sum(reports, QuantityPart.RELEASED))
-                .setPendingQuantity(sum(reports, QuantityPart.PENDING))
-                .setRejectedQuantity(sum(reports, QuantityPart.REJECTED));
+    /**
+     * 原工单锁内回读当前工序的有效产出。普通工序包含免检报工，返工复检仅核其受检产出。
+     * 分页只取数量列，避免把长期累计的质检快照全部装入内存。
+     */
+    private MesQualityGateDecision readOutputTotals(MesQualityGateDecision decision, QualitySource source,
+                                                    boolean reinspection) {
+        MesReportOutputBalance totals = MesReportOutputBalance.EMPTY;
+        Long after = null;
+        int pageSize = 500;
+        while (true) {
+            var rows = reportMapper.selectList(new LambdaQueryWrapper<MesTaskReportEntity>()
+                    .select(MesTaskReportEntity::getId, MesTaskReportEntity::getExecutionKind,
+                            MesTaskReportEntity::getReportNum, MesTaskReportEntity::getEffectiveReportNum,
+                            MesTaskReportEntity::getCorrectedReportNum, MesTaskReportEntity::getQualityQuantityStatus,
+                            MesTaskReportEntity::getQualityReleasedNum, MesTaskReportEntity::getQualityPendingNum,
+                            MesTaskReportEntity::getQualityRejectedNum)
+                    .eq(MesTaskReportEntity::getTenantId, source.task().getTenantId())
+                    .eq(MesTaskReportEntity::getFactoryCode, source.task().getFactoryCode())
+                    .eq(MesTaskReportEntity::getTaskCode, source.task().getCode())
+                    .eq(MesTaskReportEntity::getProduceTaskCode, source.process().getCode())
+                    .ne(reinspection, MesTaskReportEntity::getQualityQuantityStatus, QualityQuantityStatusEnum.NOT_REQUIRED.name())
+                    .and(w -> w.isNull(MesTaskReportEntity::getStatus)
+                            .or().eq(MesTaskReportEntity::getStatus, ReportStatusEnum.EFFECTIVE.name()))
+                    .gt(after != null, MesTaskReportEntity::getId, after)
+                    .orderByAsc(MesTaskReportEntity::getId).last("LIMIT " + pageSize));
+            for (MesTaskReportEntity row : rows) {
+                totals = totals.plus(MesReportOutputBalance.read(row));
+            }
+            if (rows.size() < pageSize) {
+                break;
+            }
+            after = rows.get(rows.size() - 1).getId();
+        }
+        return decision.setReportedQuantity(totals.effective()).setReleasedQuantity(totals.released())
+                .setPendingQuantity(totals.pending()).setRejectedQuantity(totals.rejected());
     }
 
     private BigDecimal sum(List<MesTaskReportEntity> reports, QuantityPart part) {

@@ -23,6 +23,11 @@ public interface RemoteProductionPickingOutBillService {
     @GetMapping("/wmsMaterialReceipt/internal/line-delivery/{detailId}")
     R<WmsLineDeliveryEvidenceDTO> lineDeliveryByDetailId(@PathVariable("detailId") Long detailId);
 
+    /** 按原出库行查各阶段的配送进度，供领料单对账使用。 */
+    @InternalCall
+    @GetMapping("/wmsMaterialReceipt/internal/delivery-progress/{detailId}")
+    R<WmsLineDeliveryEvidenceDTO> deliveryProgress(@PathVariable("detailId") Long detailId);
+
     /**
      * 通过id查询出库单(含明细)
      */

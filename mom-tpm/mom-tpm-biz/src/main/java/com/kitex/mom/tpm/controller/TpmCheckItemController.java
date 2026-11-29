@@ -1,22 +1,13 @@
 package com.kitex.mom.tpm.controller;
 
 import cn.hutool.core.collection.CollUtil;
-import cn.hutool.core.util.ArrayUtil;
-import cn.hutool.core.util.StrUtil;
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
-import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
-import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
-import com.kitex.common.core.entity.BaseCore;
 import com.kitex.common.core.entity.SearchPage;
 import com.kitex.common.core.util.R;
 import com.kitex.common.excel.annotation.ResponseExcel;
 import com.kitex.common.log.annotation.SysLog;
 import com.kitex.mom.tpm.entity.TpmCheckItemEntity;
-import com.kitex.mom.tpm.entity.TpmDeviceItemEntity;
-import com.kitex.mom.tpm.enums.CheckFailureActionEnum;
 import com.kitex.mom.tpm.service.TpmCheckItemService;
-import com.kitex.mom.tpm.service.TpmDeviceItemService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -42,7 +33,6 @@ import java.util.List;
 public class TpmCheckItemController {
 
     private final TpmCheckItemService tpmCheckItemService;
-    private final TpmDeviceItemService tpmDeviceItemService;
 
     /**
      * 分页查询
@@ -55,12 +45,7 @@ public class TpmCheckItemController {
     @GetMapping("/page")
     @PreAuthorize("@pms.hasPermission('tpm_tpmCheckItem_view')")
     public R<Page<TpmCheckItemEntity>> getCheckItemPage(@ParameterObject SearchPage page, @ParameterObject TpmCheckItemEntity tpmCheckItem) {
-        LambdaQueryWrapper<TpmCheckItemEntity> wrapper = Wrappers.lambdaQuery();
-        wrapper.like(StrUtil.isNotBlank(tpmCheckItem.getCode()), TpmCheckItemEntity::getCode, tpmCheckItem.getCode());
-        wrapper.like(StrUtil.isNotBlank(tpmCheckItem.getName()), TpmCheckItemEntity::getName, tpmCheckItem.getName());
-        wrapper.eq(StrUtil.isNotBlank(tpmCheckItem.getType()), TpmCheckItemEntity::getType, tpmCheckItem.getType());
-        wrapper.orderByDesc(BaseCore::getCreateTime);
-        return R.ok(tpmCheckItemService.page(page.toMpPage(), wrapper));
+        return R.ok(tpmCheckItemService.pageItems(page.toMpPage(), tpmCheckItem));
     }
 
 
@@ -74,7 +59,7 @@ public class TpmCheckItemController {
     @GetMapping("/{id}")
     @PreAuthorize("@pms.hasPermission('tpm_tpmCheckItem_view')")
     public R<TpmCheckItemEntity> getById(@PathVariable("id") Long id) {
-        return R.ok(tpmCheckItemService.getById(id));
+        return R.ok(tpmCheckItemService.readItem(id));
     }
 
     /**
@@ -88,13 +73,7 @@ public class TpmCheckItemController {
     @PostMapping
     @PreAuthorize("@pms.hasPermission('tpm_tpmCheckItem_add')")
     public R<Boolean> save(@RequestBody TpmCheckItemEntity tpmCheckItem) {
-        normalizeAndValidate(tpmCheckItem);
-        Long count = tpmCheckItemService.count(new LambdaQueryWrapper<TpmCheckItemEntity>()
-                .eq(TpmCheckItemEntity::getCode, tpmCheckItem.getCode()));
-        if (count.compareTo(0L) > 0) {
-            throw new RuntimeException("存在重复的编码！");
-        }
-        return R.ok(tpmCheckItemService.save(tpmCheckItem));
+        return R.ok(tpmCheckItemService.maintain(tpmCheckItem, true));
     }
 
     /**
@@ -108,12 +87,7 @@ public class TpmCheckItemController {
     @PutMapping
     @PreAuthorize("@pms.hasPermission('tpm_tpmCheckItem_edit')")
     public R<Boolean> updateById(@RequestBody TpmCheckItemEntity tpmCheckItem) {
-        normalizeAndValidate(tpmCheckItem);
-        //更新关联表类型
-        tpmDeviceItemService.update(new UpdateWrapper<TpmDeviceItemEntity>().lambda()
-                .set(TpmDeviceItemEntity::getType, tpmCheckItem.getType())
-                .eq(TpmDeviceItemEntity::getItemId, tpmCheckItem.getId()));
-        return R.ok(tpmCheckItemService.updateById(tpmCheckItem));
+        return R.ok(tpmCheckItemService.maintain(tpmCheckItem, false));
     }
 
     /**
@@ -143,19 +117,6 @@ public class TpmCheckItemController {
     @PreAuthorize("@pms.hasPermission('tpm_tpmCheckItem_export')")
     @Operation(summary = "导出点/巡检项目", description = "导出点/巡检项目数据到Excel")
     public List<TpmCheckItemEntity> export(TpmCheckItemEntity tpmCheckItem, Long[] ids) {
-        return tpmCheckItemService.list(Wrappers.lambdaQuery(tpmCheckItem).in(ArrayUtil.isNotEmpty(ids), TpmCheckItemEntity::getId, ids));
-    }
-
-    private void normalizeAndValidate(TpmCheckItemEntity item) {
-        if (StrUtil.isBlank(item.getFailureAction())) item.setFailureAction(CheckFailureActionEnum.WARN.getCode());
-        if (!CheckFailureActionEnum.supports(item.getFailureAction()))
-            throw new IllegalArgumentException("不合格处置仅支持WARN、BLOCK或REPAIR");
-        if (item.getDefaultRecoveryMinutes() != null && item.getDefaultRecoveryMinutes() <= 0) {
-            throw new IllegalArgumentException("默认预计恢复分钟数必须大于0");
-        }
-        if (CheckFailureActionEnum.WARN.getCode().equals(item.getFailureAction())) item.setDefaultRecoveryMinutes(null);
-        if (!CheckFailureActionEnum.WARN.getCode().equals(item.getFailureAction()) && StrUtil.isBlank(item.getFailureGuidance())) {
-            throw new IllegalArgumentException("封锁生产或转维修的点检项目必须填写不合格处置指引");
-        }
+        return tpmCheckItemService.exportItems(tpmCheckItem, ids);
     }
 }

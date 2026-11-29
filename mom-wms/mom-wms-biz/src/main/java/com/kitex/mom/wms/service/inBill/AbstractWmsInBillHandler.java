@@ -150,12 +150,15 @@ public abstract class AbstractWmsInBillHandler implements WmsInBillHandler<WmsIn
 
 		// 4. 设置初始数据
 		if (StrUtil.isBlank(entity.getBillNo())) {
-			R<String> wms_in_bill_R = remoteSeqConfigService.create("wms_in_bill");
-			if (!wms_in_bill_R.isOk()) {
-				throw new CheckedException("生成入库单号失败！" + wms_in_bill_R.getMsg());
+			R<String> response = remoteSeqConfigService.create("wms_in_bill");
+			if (response == null || !response.isOk()) {
+				throw new CheckedException("生成入库单号失败：" + (response == null ? "编号服务无响应" : response.getMsg()));
 			}
-			String billNo = wms_in_bill_R.getData();
-			entity.setBillNo(billNo);
+			// PDA 续扫及 Web 查单都依赖实际单号；只有成功消息时不能占用通知余额。
+			if (StrUtil.isBlank(response.getData())) {
+				throw new CheckedException("编号服务未返回入库单号");
+			}
+			entity.setBillNo(response.getData());
 		}
 
 		entity.setDetailFinishNum(0d);
@@ -978,6 +981,9 @@ public abstract class AbstractWmsInBillHandler implements WmsInBillHandler<WmsIn
 		WmsInNoticeEntity notice = inBill.getNoticeId() == null
 				? null
 				: wmsInNoticeMapper.selectById(inBill.getNoticeId());
+		if (InBillTypeEnum.PRODUCT.getCode().equals(inBill.getBillType()) && inBill.getNoticeId() != null) {
+			requireInbound(notice != null, "成品入库找不到来源通知，请核对原单后再过账");
+		}
 		String mesInboundRequestId = null;
 		if (notice != null && InBillTypeEnum.PRODUCT.getCode().equals(inBill.getBillType())
 				&& (StrUtil.startWith(notice.getSourceRequestId(), "MES_TASK_IN_WMS:")
@@ -990,11 +996,30 @@ public abstract class AbstractWmsInBillHandler implements WmsInBillHandler<WmsIn
 			if (StrUtil.isBlank(mesInboundRequestId)) {
 				throw new CheckedException("MES成品入库通知缺少有效永久请求号");
 			}
+			applyFinishedGoodsQuality(inBill, notice);
+		}
+		// 退料入账沿用原签收时的单件身份，即使当前物料规则已经放宽也要持锁核重。
+		WmsInNoticeDetailEntity returnedPiece = null;
+		if (notice != null && InBillTypeEnum.RETURN.getCode().equals(inBill.getBillType())
+				&& "mom_mes.mes_warehouse_stock_feed_judge".equals(notice.getDocumentTable())) {
+			returnedPiece = wmsInNoticeDetailMapper.selectOne(Wrappers.<WmsInNoticeDetailEntity>lambdaQuery()
+					.eq(WmsInNoticeDetailEntity::getTenantId, notice.getTenantId())
+					.eq(WmsInNoticeDetailEntity::getFactoryCode, notice.getFactoryCode())
+					.eq(WmsInNoticeDetailEntity::getNoticeId, notice.getId())
+					.isNotNull(WmsInNoticeDetailEntity::getReturnPieceBarcode));
+			if (returnedPiece != null && details.size() != 1) {
+				throw new CheckedException("单件退库只能按原通知行整件入账");
+			}
 		}
 		for (WmsInBillDetailEntity detail : details) {
 			WmsStockOwnership.prepareInbound(inBill.getBillType(), detail);
-			boolean serialManaged = identifierPolicyService.validateInboundForPosting(inBill.getBillType(),
-					detail);
+			if (returnedPiece != null && (!Objects.equals(returnedPiece.getId(), detail.getNoticeDetailId())
+					|| !Objects.equals(returnedPiece.getReturnPieceBarcode(), detail.getMatBarcode()))) {
+				throw new CheckedException("实收原码与退库通知明细不一致");
+			}
+			boolean serialManaged = returnedPiece == null
+					? identifierPolicyService.validateInboundForPosting(inBill.getBillType(), detail)
+					: identifierPolicyService.validateIssuedPieceForPosting(detail);
 			if (detail.getMatNum() == null || !Double.isFinite(detail.getMatNum()) || detail.getMatNum() <= 0) {
 				throw new CheckedException("入库标准数量必须为正有限数值");
 			}
@@ -1068,6 +1093,76 @@ public abstract class AbstractWmsInBillHandler implements WmsInBillHandler<WmsIn
 			}
 		}
 
+	}
+
+	/**
+	 * MES 成品实际过账时，将原通知行冻结的质量依据传给本次入库明细、库存及流水。
+	 * 分次收货沿用同一份申请依据。旧草稿可从所选原行取得缺项，已有冲突必须退回核实。
+	 *
+	 * @param bill 当前事务正在过账的入库单，明细均已保存
+	 * @param notice 本单关联的 MES 成品通知，允许历史通知尚无质量依据
+	 */
+	private void applyFinishedGoodsQuality(WmsInBillEntity bill, WmsInNoticeEntity notice) {
+		Long tenant = TenantContextHolder.getTenantId();
+		String factory = FactoryContextHolder.getFactoryCode();
+		requireInbound(tenant != null && Objects.equals(tenant, notice.getTenantId())
+						&& StrUtil.isNotBlank(factory) && Objects.equals(factory, notice.getFactoryCode())
+						&& Objects.equals(factory, bill.getFactoryCode())
+						&& (bill.getTenantId() == null || Objects.equals(tenant, bill.getTenantId()))
+						&& Objects.equals(notice.getWarehouseCode(), bill.getWarehouseCode())
+						&& InBillTypeEnum.PRODUCT.getCode().equals(notice.getBillType())
+						&& DocumentEnum.MES_TASK.getCode().equals(notice.getDocumentTable())
+						&& notice.getDocumentId() != null,
+				"MES 成品入库与原通知的组织、收货仓或工单来源不一致");
+		Map<Long, WmsInNoticeDetailEntity> sources = wmsInNoticeDetailMapper.selectList(
+						Wrappers.<WmsInNoticeDetailEntity>lambdaQuery()
+								.eq(WmsInNoticeDetailEntity::getNoticeId, notice.getId())
+								.eq(WmsInNoticeDetailEntity::getTenantId, tenant)
+								.eq(WmsInNoticeDetailEntity::getFactoryCode, factory)
+								.eq(WmsInNoticeDetailEntity::getWarehouseCode, bill.getWarehouseCode()))
+				.stream().collect(Collectors.toMap(BaseEntity::getId, Function.identity()));
+		for (WmsInBillDetailEntity detail : bill.getDetails()) {
+			WmsInNoticeDetailEntity source = sources.get(detail.getNoticeDetailId());
+			requireInbound(source != null && matchesNoticeDetail(source, detail)
+							&& Objects.equals(bill.getId(), detail.getBillId())
+							&& Objects.equals(factory, detail.getFactoryCode())
+							&& Objects.equals(bill.getWarehouseCode(), detail.getWarehouseCode())
+							&& (detail.getTenantId() == null || Objects.equals(tenant, detail.getTenantId())),
+					"成品入库明细未匹配本单原通知行，请核对收货仓、物料、批次及单位");
+			String tasks = source.getSourceQualityTaskIds();
+			String fingerprint = source.getSourceQualityEvidenceFingerprint();
+			String snapshot = source.getSourceQualityEvidenceSnapshot();
+			requireInbound(matchesFrozenValue(detail.getSourceQualityTaskIds(), tasks)
+							&& matchesFrozenValue(detail.getSourceQualityEvidenceFingerprint(), fingerprint)
+							&& matchesFrozenValue(detail.getSourceQualityEvidenceSnapshot(), snapshot),
+					"成品入库明细的质量依据与 MES 原通知不一致，请退回核对");
+			if (Objects.equals(tasks, detail.getSourceQualityTaskIds())
+					&& Objects.equals(fingerprint, detail.getSourceQualityEvidenceFingerprint())
+					&& Objects.equals(snapshot, detail.getSourceQualityEvidenceSnapshot())) {
+				continue;
+			}
+			// 原任务集合一经落库，数据库即冻结整份凭据；残缺的旧件须按原单退回核实。
+			requireInbound(detail.getSourceQualityTaskIds() == null,
+					"成品入库明细已冻结的质量依据不完整，请退回核对原单");
+			requireInbound(wmsInBillDetailMapper.update(Wrappers.<WmsInBillDetailEntity>lambdaUpdate()
+					.eq(BaseEntity::getId, detail.getId())
+					.eq(WmsInBillDetailEntity::getBillId, bill.getId())
+					.eq(WmsInBillDetailEntity::getNoticeDetailId, source.getId())
+					.eq(WmsInBillDetailEntity::getTenantId, tenant)
+					.eq(WmsInBillDetailEntity::getFactoryCode, factory)
+					.set(WmsInBillDetailEntity::getSourceQualityTaskIds, tasks)
+					.set(WmsInBillDetailEntity::getSourceQualityEvidenceFingerprint, fingerprint)
+					.set(WmsInBillDetailEntity::getSourceQualityEvidenceSnapshot, snapshot)) == 1,
+					"成品入库明细质量依据保存失败，本次过账回滚");
+			detail.setSourceQualityTaskIds(tasks);
+			detail.setSourceQualityEvidenceFingerprint(fingerprint);
+			detail.setSourceQualityEvidenceSnapshot(snapshot);
+		}
+	}
+
+	/** 未提供的字段可从原通知取得；已提供的质量依据必须与原文完全一致。 */
+	private static boolean matchesFrozenValue(String supplied, String original) {
+		return StrUtil.isBlank(supplied) || Objects.equals(supplied, original);
 	}
 
 	/**
@@ -1328,6 +1423,11 @@ public abstract class AbstractWmsInBillHandler implements WmsInBillHandler<WmsIn
 		requireInbound(params.getNoticeDetailId() == null
 						|| Objects.equals(params.getNoticeDetailId(), noticeDetail.getId()),
 				"来源入库通知明细与所选明细不一致");
+		if (noticeDetail.getReturnPieceBarcode() != null) {
+			requireInbound(noticeDetail.getReturnPieceBarcode().equals(params.getMatBarcode())
+					&& Double.valueOf(1).equals(params.getMatNum()) && Objects.equals(noticeDetail.getMatBatch(), params.getMatBatch()),
+					"请扫描退库通知的原序列号，按原批次整件收货");
+		}
 		WmsStockOwnership.validateInboundNotice(notice.getBillType(), noticeDetail);
 		requireInbound(Objects.equals(notice.getId(), noticeDetail.getNoticeId())
 						&& Objects.equals(tenant, noticeDetail.getTenantId())

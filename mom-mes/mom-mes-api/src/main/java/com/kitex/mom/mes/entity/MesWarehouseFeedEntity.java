@@ -193,6 +193,33 @@ public class MesWarehouseFeedEntity extends BaseEntity<MesWarehouseFeedEntity> {
     @Schema(description = "投料数量")
     private BigDecimal feedNum;
 
+    /** 原单位累计已撤量，来自已入账撤料单，审批中、驳回和取消均不计入。 */
+    @Schema(description = "原单位累计已撤量，只读")
+    @JsonSerialize(using = ToStringSerializer.class)
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    @TableField(value = "mom_mes.mom_feed_withdrawn_426(tenant_id,factory_code,id)",
+            insertStrategy = FieldStrategy.NEVER, updateStrategy = FieldStrategy.NEVER, whereStrategy = FieldStrategy.NEVER)
+    private BigDecimal withdrawnNum = BigDecimal.ZERO;
+
+    /** 冻结原量扣除已入账撤料后的有效投料，仍含该工单真实实耗。 */
+    public BigDecimal effectiveFeedQuantity() {
+        return feedNum == null || withdrawnNum == null ? null : feedNum.subtract(withdrawnNum);
+    }
+
+    /**
+     * 按原投料单位计算工位账面未耗量。历史数量缺失、单位不明或原账矛盾时返回空。
+     * 已锁定、已过期等开工资格由执行入口另行核验。
+     */
+    public BigDecimal remainingQuantity() {
+        BigDecimal effective = effectiveFeedQuantity();
+        if (matUnit == null || matUnit.isBlank() || effective == null || feedNum.signum() <= 0
+                || withdrawnNum.signum() < 0 || usedNum == null || usedNum.signum() < 0
+                || usedNum.compareTo(effective) > 0) {
+            return null;
+        }
+        return effective.subtract(usedNum);
+    }
+
     /**
      * 消耗数量
      */

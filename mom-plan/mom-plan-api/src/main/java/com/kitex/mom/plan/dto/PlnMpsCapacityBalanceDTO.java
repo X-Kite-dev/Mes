@@ -80,6 +80,7 @@ public class PlnMpsCapacityBalanceDTO {
         private Integer bucketNo;
         private String productCode;
         private BigDecimal planQuantity;
+
         private LocalDate sourceDueDate;
         private LocalDate originalDate;
         private LocalDate plannedDate;
@@ -97,5 +98,10 @@ public class PlnMpsCapacityBalanceDTO {
         private BigDecimal maximumBatchQuantity;
         private BigDecimal batchMultiple;
         private String reason;
+
+        /** 计划员应用建议时使用的原单位数量原文，最多六位小数。 */
+        public String getPlanQuantityText() {
+            return planQuantity == null ? null : planQuantity.stripTrailingZeros().toPlainString();
+        }
     }
 }

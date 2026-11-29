@@ -107,6 +107,14 @@ public class MesWarehouseLiveStockServiceImpl extends ServiceImpl<MesWarehouseLi
 	@Override
 	@Transactional(rollbackFor = Exception.class)
 	public Boolean inStock(MesWarehouseLiveStockInoutDTO liveStock) {
+		inStockWithFlowId(liveStock);
+		return Boolean.TRUE;
+	}
+
+	/** {@inheritDoc} */
+	@Override
+	@Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
+	public Long inStockWithFlowId(MesWarehouseLiveStockInoutDTO liveStock) {
 		beforeInCheck(liveStock);
 		String factory = requireStockScope(liveStock);
 		LocalDateTime now = LocalDateTime.now();
@@ -152,10 +160,10 @@ public class MesWarehouseLiveStockServiceImpl extends ServiceImpl<MesWarehouseLi
 		inout.setStockAfterNum(liveStockEntity.getNum());
 		inout.setStockProofVersion("STOCK_LINE_V1");
 		inout.setAllocationPolicy("NEW_STOCK_LINE");
-		if (mesWarehouseInoutMapper.insert(inout) != 1) {
+		if (mesWarehouseInoutMapper.insert(inout) != 1 || inout.getId() == null) {
 			throw new CheckedException("库存入库证据保存失败");
 		}
-		return Boolean.TRUE;
+		return inout.getId();
 	}
 
 	/**
@@ -300,8 +308,19 @@ public class MesWarehouseLiveStockServiceImpl extends ServiceImpl<MesWarehouseLi
 	@Override
 	@Transactional(rollbackFor = Exception.class)
 	public Boolean outStock(MesWarehouseLiveStockInoutDTO liveStock) {
-		applyStockOut(liveStock, null);
+		applyStockOut(liveStock, null, false);
 		return Boolean.TRUE;
+	}
+
+	@Override
+	@Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
+	public void outPendingCorrection(MesWarehouseLiveStockInoutDTO request) {
+		if (request.getSourceReportId() == null || !Objects.equals(request.getBillId(), request.getSourceReportId())
+				|| !WarehouseInBizTypeEnum.REPORT_CORRECTION_PRODUCT_OUT.getCode().equals(request.getBizType())
+				|| StrUtil.isBlank(request.getMatUnit())) {
+			throw new CheckedException("待判核减缺少原报工、产出单位或纠正业务号");
+		}
+		applyStockOut(request, null, true);
 	}
 
 	/**
@@ -314,7 +333,7 @@ public class MesWarehouseLiveStockServiceImpl extends ServiceImpl<MesWarehouseLi
 		if (lineage == null) {
 			throw new CheckedException("内部原单位出库回执必须明确完整的库存预留谱系");
 		}
-		List<MesWarehouseStockOutReceiptDTO.Line> rows = applyStockOut(request, lineage);
+		List<MesWarehouseStockOutReceiptDTO.Line> rows = applyStockOut(request, lineage, false);
 		return new MesWarehouseStockOutReceiptDTO("STOCK_LINE_V1", TenantContextHolder.getTenantId(),
 				requireStockScope(request), request.getBillId(), request.getBillNo(), request.getBizType(),
 				request.getMatCode(), request.getMatUnit(), request.getNum(), rows);
@@ -325,7 +344,7 @@ public class MesWarehouseLiveStockServiceImpl extends ServiceImpl<MesWarehouseLi
 	 * 原谱系仅来自内部调用，不读取客户端skip字段，也不改变资格、锁序或FIFO规则。
 	 */
 	private List<MesWarehouseStockOutReceiptDTO.Line> applyStockOut(
-			MesWarehouseLiveStockInoutDTO liveStock, MesWarehouseStockOutReceiptDTO.Lineage lineage) {
+			MesWarehouseLiveStockInoutDTO liveStock, MesWarehouseStockOutReceiptDTO.Lineage lineage, boolean pendingOnly) {
 		boolean nativeReceipt = lineage != null;
 		beforeInCheck(liveStock);
 		String factory = requireStockScope(liveStock);
@@ -364,6 +383,12 @@ public class MesWarehouseLiveStockServiceImpl extends ServiceImpl<MesWarehouseLi
 		// 查找库存并扣除
 		QueryWrapper<MesWarehouseLiveStockEntity> queryWrapper = stockCandidates(liveStock, factory, stockDate,
 				lineage);
+		if (pendingOnly) {
+			queryWrapper.lambda().in(MesWarehouseLiveStockEntity::getInspectionStatus, "PENDING", "PARTIAL")
+					.eq(MesWarehouseLiveStockEntity::getMatUnit, liveStock.getMatUnit())
+					.isNull(MesWarehouseLiveStockEntity::getQualityCaseId)
+					.isNull(MesWarehouseLiveStockEntity::getDispositionHoldId);
+		}
 		if (nativeReceipt) {
 			if (lineage.stockId() != null && lineage.stockId() <= 0) {
 				throw new CheckedException("精确出库来源主键无效，不能降级为自动选料");
@@ -526,23 +551,11 @@ public class MesWarehouseLiveStockServiceImpl extends ServiceImpl<MesWarehouseLi
 	 */
 	private void verifyIssuedPiece(MesWarehouseLiveStockEntity stock, MesMaterialReceiptEntity receipt,
 	                               MesWarehouseLiveStockInoutDTO request, BigDecimal deduction) {
-		if (receipt == null || !JSONUtil.isTypeJSONObject(receipt.getSourceSnapshot())) {
-			throw new CheckedException("线边库存 " + stock.getId() + " 的原签收快照缺失，请核对收料记录");
-		}
-		var snapshot = JSONUtil.parseObj(receipt.getSourceSnapshot());
-		Object serial = snapshot.get("issuedAsSerial");
-		if (serial == null || Boolean.FALSE.equals(serial)) {
+		if (!MesIssuedPieceEvidence.wholePiece(stock, receipt)) {
 			return;
 		}
-		if (!Boolean.TRUE.equals(serial) || receipt.getNoticeId() == null || receipt.getWmsOutDetailId() == null
-				|| !receipt.getNoticeId().toString().equals(snapshot.getStr("id"))
-				|| !receipt.getWmsOutDetailId().toString().equals(snapshot.getStr("wmsOutDetailId"))
-				|| !Objects.equals(snapshot.getStr("matCode"), stock.getMatCode())
-				|| !Objects.equals(snapshot.getStr("matUnit"), stock.getMatUnit())
-				|| !Objects.equals(snapshot.getStr("matBatch"), stock.getMatBatch())
-				|| StrUtil.isBlank(stock.getMatBarcode()) || !stock.getMatBarcode().equals(snapshot.getStr("matBarcode"))
-				|| stock.getNum().compareTo(BigDecimal.ONE) != 0 || deduction.compareTo(BigDecimal.ONE) != 0) {
-			throw new CheckedException("出库单件与原签收实物不一致或数量被拆分，请核对原序列号");
+		if (deduction.compareTo(BigDecimal.ONE) != 0) {
+			throw new CheckedException("出库单件数量不能拆分，请核对原序列号");
 		}
 		if (WarehouseOutBizTypeEnum.FEEDING.getCode().equals(request.getBizType())
 				&& !stock.getMatBarcode().equals(request.getMatBarcode())) {
@@ -584,7 +597,7 @@ public class MesWarehouseLiveStockServiceImpl extends ServiceImpl<MesWarehouseLi
 	@Override
 	public IPage<MesWarehouseFeedDTO> getPageFeedBack(Page<MesWarehouseFeedDTO> pageParam, MesWarehouseFeedDTO query) {
 		query.setFactoryCode(factoryAccess.require("read"));
-		return baseMapper.getPageFeedBack(pageParam, query);
+		return baseMapper.getPageFeedBack(pageParam, query, TenantContextHolder.getTenantId());
 	}
 
 	/**

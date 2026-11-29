@@ -1,5 +1,6 @@
 package com.kitex.mom.plan.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 import lombok.experimental.Accessors;
@@ -79,6 +80,11 @@ public final class PlnApsMesDispatchDTO {
         /** 本单元实际确认的 MES 工单。早期回执及未成功的单元没有此字段。 */
         @Schema(description = "按实际接单列出的工单，拆批可返回多张")
         private List<MesOrderReceipt> mesOrders;
+
+        /** 查询时按本单元各工单的原接单量合计。未确认或原件不全时为空。 */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        @Schema(description = "本下达单元的接单总量，按产品单位以十进制文本返回")
+        private String totalAcceptedQuantity;
     }
 
     /** 从 MES 原接单回执及其匹配的冻结载荷取得的一张工单。 */
@@ -111,11 +117,44 @@ public final class PlnApsMesDispatchDTO {
         private LocalDateTime acceptedTime;
     }
 
+    /**
+     * 案件、正式发布和下达原单之间的组织归属。历史下达可缺少已核实的 A3 发布号。
+     *
+     * @param tenantId 下达所属租户主键的精确文本
+     * @param factoryCode 下达所属实际工厂
+     * @param caseId 原案件主键
+     * @param caseNo 原案件业务编号
+     * @param outboxId 原 MES 下达单主键
+     * @param publishRequestId 已消费审批与正式情景均确认的 A3 发布请求号
+     */
+    @Schema(description = "正式下达原单来源")
+    public record Origin(@Schema(description = "租户主键") String tenantId,
+                         @Schema(description = "实际工厂") String factoryCode,
+                         @Schema(description = "原案件主键") String caseId,
+                         @Schema(description = "原案件编号") String caseNo,
+                         @Schema(description = "原下达单号") String outboxId,
+                         @Schema(description = "已核实的 A3 发布请求号，历史记录可空") String publishRequestId) {
+    }
+
+    /**
+     * 计划员按原号查询的只读结果。
+     *
+     * @param origin 实际组织和原案件、发布、下达标识
+     * @param dispatch 指定下达单自身的处理状态、批次和工单回执
+     */
+    @Schema(description = "按原号核对 MES 下达")
+    public record OriginalDispatch(@Schema(description = "原单来源") Origin origin,
+                                   @Schema(description = "原下达单回执") DispatchView dispatch) {
+    }
+
     @Data
     @Accessors(chain = true)
     @Schema(description = "APS到MES下达队列视图")
     public static class DispatchView {
         private String outboxId;
+        /** 与该下达单匹配的已消费 A3 审批的发布请求号，历史依据缺失时为空。 */
+        @Schema(description = "经原审批确认的 A3 发布请求号")
+        private String publishRequestId;
         private String caseId;
         private String scenarioId;
         private String selectedTaskId;

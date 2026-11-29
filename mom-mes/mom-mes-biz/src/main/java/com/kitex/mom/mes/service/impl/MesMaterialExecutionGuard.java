@@ -121,8 +121,8 @@ public class MesMaterialExecutionGuard {
 	}
 
 	/**
-	 * 退料非空taskCode必须沿同组织唯一原领料复核，不能重用旧LIMIT1推断。
-	 * 无工单来源不补造根；有声称归属却无法核验时拒绝新回写，既有永久回执仍由入口先回读。
+	 * 仓库回写沿退料申请冻结的领料主键复核工单并取得原根锁。
+	 * 历史申请缺少领料主键时只接受本组织唯一原单。既有永久回执由入口先回读。
 	 */
 	public MesWarehouseStockFeedJudgeEntity returnRequest(Long id) {
 		scope();
@@ -131,7 +131,12 @@ public class MesMaterialExecutionGuard {
 				.eq(MesWarehouseStockFeedJudgeEntity::getFactoryCode, factory())
 				.eq(MesWarehouseStockFeedJudgeEntity::getId, id));
 		require(before != null, "当前组织未找到原生产退料申请");
-		if (present(before.getTaskCode())) {
+		var frozen = MesReturnPickingEvidence.read(before.getEvidenceSnapshot());
+		Long pickingId = null;
+		if (frozen != null) {
+			require(frozen.taskCode().equals(Objects.toString(before.getTaskCode(), "")), "退料工单与申请冻结来源不一致");
+			pickingId = frozen.pickingId();
+		} else if (present(before.getTaskCode())) {
 			code(before.getBillNo(), "退料原领料单号");
 			var sources = pickings.selectList(new LambdaQueryWrapper<MesWarehousePickingBillEntity>()
 					.eq(MesWarehousePickingBillEntity::getTenantId, tenant())
@@ -139,7 +144,10 @@ public class MesMaterialExecutionGuard {
 					.eq(MesWarehousePickingBillEntity::getBillNo, before.getBillNo()).last("LIMIT 2"));
 			require(sources.size() == 1 && Objects.equals(before.getTaskCode(), sources.get(0).getTaskCode()),
 					"退料申请工单与唯一原领料来源不符，请先核对历史归属");
-			var source = picking(sources.get(0).getId());
+			pickingId = sources.get(0).getId();
+		}
+		if (pickingId != null) {
+			var source = picking(pickingId);
 			require(Objects.equals(before.getBillNo(), source.getBillNo()) &&
 							Objects.equals(before.getTaskCode(), source.getTaskCode()),
 					"退料原领料归属已变化，请重新核对");
@@ -149,7 +157,9 @@ public class MesMaterialExecutionGuard {
 				.eq(MesWarehouseStockFeedJudgeEntity::getFactoryCode, factory())
 				.eq(MesWarehouseStockFeedJudgeEntity::getId, id).last("FOR UPDATE NOWAIT"));
 		require(current != null && Objects.equals(before.getTaskCode(), current.getTaskCode())
-				&& Objects.equals(before.getBillNo(), current.getBillNo()), "退料申请来源归属已变化，请重新核对");
+				&& Objects.equals(before.getBillNo(), current.getBillNo())
+				&& Objects.equals(before.getEvidenceSnapshot(), current.getEvidenceSnapshot()),
+				"退料申请来源归属已变化，请重新核对");
 		return current;
 	}
 

@@ -25,4 +25,8 @@ public interface RemoteInNoticeService {
      */
     @PostMapping("/wmsProduceReturn/inNotice/addInNotice")
     R<Boolean> produceReturn(@RequestBody WmsInNoticeEntity wmsInNotice);
+
+    /** 按原码整件收货。通过独立路径确认仓储端支持该合同，再允许 MES 转出。 */
+    @PostMapping("/wmsProduceReturn/inNotice/addPieceReturn")
+    R<Boolean> produceReturnPiece(@RequestBody WmsInNoticeEntity wmsInNotice);
 }

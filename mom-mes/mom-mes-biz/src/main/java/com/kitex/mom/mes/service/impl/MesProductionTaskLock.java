@@ -18,6 +18,13 @@ public class MesProductionTaskLock {
         return MesProductionTaskMutex.key(tenant, factory, code);
     }
 
+    /** 检验消费与生产共用根互斥；返回值限定保全期间唯一允许确认的退回申请。 */
+    @Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
+    public Long lockForInspectionApplication(String code, Long record) {
+        mutex.lock(code);
+        return holds.authorizeApplication(code, record);
+    }
+
     @Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
     public void lock(String code) {
         mutex.lock(code);

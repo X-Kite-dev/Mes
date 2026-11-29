@@ -8,6 +8,7 @@ import org.apache.ibatis.annotations.Select;
 
 @Mapper
 public interface PlnIssueCallbackReceiptMapper extends MomBaseMapper<PlnIssueCallbackReceiptEntity> {
-    @Select("SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended(CONCAT('PLN_ISSUE_CALLBACK:', #{requestId}), 0))")
+    /** 相同回传号在事务内串行处理，显式文本类型兼容 stringtype=unspecified 连接。 */
+    @Select("SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended('PLN_ISSUE_CALLBACK:' || CAST(#{requestId} AS text), 0))")
     Integer lockRequest(@Param("requestId") String requestId);
 }

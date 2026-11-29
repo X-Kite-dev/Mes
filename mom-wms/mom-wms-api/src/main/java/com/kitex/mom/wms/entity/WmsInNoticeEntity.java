@@ -3,11 +3,14 @@ package com.kitex.mom.wms.entity;
 import com.alibaba.excel.annotation.ExcelIgnore;
 import com.alibaba.excel.annotation.ExcelProperty;
 import com.baomidou.mybatisplus.annotation.FieldFill;
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.github.yulichang.annotation.EntityMapping;
 import com.kitex.common.core.entity.BaseEntity;
 import com.kitex.common.core.util.TenantTable;
+import com.kitex.mom.wms.dto.WmsWorkOrderReceiptTrace.ReportSources;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
@@ -28,6 +31,13 @@ import java.util.List;
 @Schema(description = "入库通知单")
 public class WmsInNoticeEntity extends BaseEntity<WmsInNoticeEntity> {
 
+	/** PDA 在当前授权仓核对的 MES 报工分配，数量为原通知申请量；历史依据缺失时带待核原因。 */
+	@ExcelIgnore
+	@TableField(exist = false)
+	@JsonProperty(access = JsonProperty.Access.READ_ONLY)
+	@Schema(description = "原成品通知的报工和质检来源", accessMode = Schema.AccessMode.READ_ONLY)
+	private ReportSources reportSources;
+
 	@ExcelIgnore
 	@TableField(exist = false)
 	@Schema(description = "当前来源仓库的退料实收可用能力")
@@ -37,9 +47,31 @@ public class WmsInNoticeEntity extends BaseEntity<WmsInNoticeEntity> {
 	@Schema(description = "来源系统永久幂等号")
 	private String sourceRequestId;
 
+	/** WMS 按通知及明细计算的重投摘要。MES 成品申请传入时该字段沿用原接口承载 MES 指纹。 */
 	@ExcelIgnore
 	@Schema(description = "来源请求载荷指纹")
 	private String sourceRequestFingerprint;
+
+	/** MES 成品入库原申请指纹，按工厂和工单核对车间分配与仓库回执。其他业务或历史待核单为空。 */
+	@ExcelIgnore
+	@JsonProperty(access = JsonProperty.Access.READ_ONLY)
+	@TableField(updateStrategy = FieldStrategy.NEVER)
+	@Schema(description = "MES 成品入库原申请指纹", accessMode = Schema.AccessMode.READ_ONLY)
+	private String mesRequestFingerprint;
+
+	/** 未收货整单作废的实际仓管员。旧作废单未取证时为空。 */
+	@ExcelIgnore
+	@TableField(insertStrategy = FieldStrategy.NEVER, updateStrategy = FieldStrategy.NEVER)
+	@JsonProperty(access = JsonProperty.Access.READ_ONLY)
+	@Schema(description = "未收货作废人员主键")
+	private Long mesVoidActor;
+
+	/** MES 已释放且来源计划已确认的原申请回执主键。 */
+	@ExcelIgnore
+	@TableField(insertStrategy = FieldStrategy.NEVER, updateStrategy = FieldStrategy.NEVER)
+	@JsonProperty(access = JsonProperty.Access.READ_ONLY)
+	@Schema(description = "作废回写确认后的 MES 原回执主键")
+	private Long mesVoidReceiptId;
 
 	@ExcelIgnore
 	@Schema(description = "成品实收红冲状态：NONE/PARTIALLY_REVERSED/REVERSED")

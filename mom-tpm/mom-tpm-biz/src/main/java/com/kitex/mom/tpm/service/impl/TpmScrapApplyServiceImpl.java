@@ -48,6 +48,7 @@ public class TpmScrapApplyServiceImpl extends ServiceImpl<TpmScrapApplyMapper, T
     private final TpmCheckPlanService tpmCheckPlanService;
     private final TpmCheckTaskService tpmCheckTaskService;
     private final TpmCheckTaskDetailsService tpmCheckTaskDetailsService;
+	private final TpmInspectionAccess inspectionAccess;
     private final EventPublisherUtil eventPublisherUtil;
     private final TpmDeviceMoldRelaService tpmDeviceMoldRelaService;
     private final TpmPlanEventOutboxService tpmPlanEventOutboxService;
@@ -89,12 +90,19 @@ public class TpmScrapApplyServiceImpl extends ServiceImpl<TpmScrapApplyMapper, T
                 && !ScrapStateEnum.CANCEL.getCode().equals(type))) {
             throw new RuntimeException("报废审批对象或审批动作无效！");
         }
+		boolean approving = ScrapStateEnum.PASS.getCode().equals(type);
+		var scope = approving ? inspectionAccess.current(true) : null;
         Set<Long> requestedIds = new HashSet<>(toList);
         MomUser user = SecurityUtils.getUser();
         LocalDateTime timeNow = LocalDateTime.now();
         LocalDate dateNow = LocalDate.now();
-        List<TpmScrapApplyEntity> applyList = this.list(new LambdaQueryWrapper<TpmScrapApplyEntity>()
-                .in(TpmScrapApplyEntity::getId, requestedIds).last("FOR UPDATE"));
+		var applications = new LambdaQueryWrapper<TpmScrapApplyEntity>()
+				.in(TpmScrapApplyEntity::getId, requestedIds);
+		if (scope != null) {
+			applications.eq(TpmScrapApplyEntity::getTenantId, scope.tenant())
+					.eq(TpmScrapApplyEntity::getFactoryCode, scope.factory());
+		}
+		List<TpmScrapApplyEntity> applyList = this.list(applications.last("FOR UPDATE"));
         if (applyList.size() != requestedIds.size()) {
             throw new RuntimeException("部分报废申请不存在、已删除或超出当前数据范围！");
         }
@@ -107,16 +115,12 @@ public class TpmScrapApplyServiceImpl extends ServiceImpl<TpmScrapApplyMapper, T
             item.setReviewerTime(timeNow);
         });
 
-        if (type.equals(ScrapStateEnum.PASS.getCode())) {
+		if (scope != null) {
             List<String> deviceCodeList = applyList.stream().map(TpmScrapApplyEntity::getDeviceCode).toList();
 
             //查询设备
-            List<MdmDeviceEntity> deviceList = remoteDeviceService.getAllMdmDeviceList().getData();
-            if (CollUtil.isEmpty(deviceList)) {
-                throw new RuntimeException("访问设备数据失败，请授权或检查主数据服务是否运行!");
-            }
-            //更改设备状态
-            deviceList = deviceList.stream().filter(item -> deviceCodeList.contains(item.getDeviceCode())).toList();
+			List<MdmDeviceEntity> deviceList = new ArrayList<>(
+					inspectionAccess.requireDevices(scope, deviceCodeList).values());
             deviceList.forEach(item -> {
                 item.setDeviceUsable(DeviceUsableEnum.NO.getCode());
                 item.setDeviceState(DeviceStateEnum.SCRAP.getCode());
@@ -190,19 +194,24 @@ public class TpmScrapApplyServiceImpl extends ServiceImpl<TpmScrapApplyMapper, T
                 tpmRepairTaskDetailsService.remove(new LambdaQueryWrapper<TpmRepairTaskDetailsEntity>()
                         .in(TpmRepairTaskDetailsEntity::getTaskCode, rtCodes));
             }
-            //点巡检计划和任务
-            tpmCheckPlanService.remove(new LambdaQueryWrapper<TpmCheckPlanEntity>()
-                    .in(TpmCheckPlanEntity::getDeviceCode, deviceCodeList));
-            List<TpmCheckTaskEntity> checkTaskList = tpmCheckTaskService.list(new LambdaQueryWrapper<TpmCheckTaskEntity>()
-                    .in(TpmCheckTaskEntity::getDeviceCode, deviceCodeList)
-                    .and(wq -> wq.eq(TpmCheckTaskEntity::getState, CheckTaskStateEnum.WAIT.getCode())
-                            .or().eq(TpmCheckTaskEntity::getState, CheckTaskStateEnum.ING.getCode())));
-            tpmCheckTaskService.removeBatchByIds(checkTaskList);
-            List<String> ctCodes = checkTaskList.stream().map(TpmCheckTaskEntity::getTaskCode).toList();
-            if (CollUtil.isNotEmpty(ctCodes)) {
-                tpmCheckTaskDetailsService.remove(new LambdaQueryWrapper<TpmCheckTaskDetailsEntity>()
-                        .in(TpmCheckTaskDetailsEntity::getTaskCode, ctCodes));
-            }
+			// 锁定本厂未完成的原任务，避免报废与任务办结并发时误删已经出具记录的检项。
+			tpmCheckPlanService.remove(new LambdaQueryWrapper<TpmCheckPlanEntity>()
+					.eq(TpmCheckPlanEntity::getTenantId, scope.tenant())
+					.eq(TpmCheckPlanEntity::getFactoryCode, scope.factory())
+					.in(TpmCheckPlanEntity::getDeviceCode, deviceCodeList));
+			List<Long> taskIds = tpmCheckTaskService.list(new LambdaQueryWrapper<TpmCheckTaskEntity>()
+					.eq(TpmCheckTaskEntity::getTenantId, scope.tenant())
+					.eq(TpmCheckTaskEntity::getFactoryCode, scope.factory())
+					.in(TpmCheckTaskEntity::getDeviceCode, deviceCodeList)
+					.in(TpmCheckTaskEntity::getState, CheckTaskStateEnum.WAIT.getCode(),
+							CheckTaskStateEnum.ASSIGNED.getCode(), CheckTaskStateEnum.ING.getCode())
+					.orderByAsc(TpmCheckTaskEntity::getId).last("FOR UPDATE"))
+					.stream().map(TpmCheckTaskEntity::getId).toList();
+			if (!taskIds.isEmpty()) {
+				tpmCheckTaskDetailsService.remove(new LambdaQueryWrapper<TpmCheckTaskDetailsEntity>()
+						.in(TpmCheckTaskDetailsEntity::getTaskId, taskIds));
+				tpmCheckTaskService.removeBatchByIds(taskIds);
+			}
         }
         if (type.equals(ScrapStateEnum.CANCEL.getCode())) {
             applyList.forEach(item -> {

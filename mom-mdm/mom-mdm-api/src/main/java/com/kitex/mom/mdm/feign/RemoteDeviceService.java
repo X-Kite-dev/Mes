@@ -2,7 +2,10 @@ package com.kitex.mom.mdm.feign;
 
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.kitex.common.core.util.R;
+import com.kitex.common.feign.annotation.InternalCall;
 import com.kitex.mom.mdm.Constants;
+import com.kitex.mom.mdm.dto.MdmStationPowerProof;
+import com.kitex.mom.mdm.dto.MdmInspectionPowerCommand;
 import com.kitex.mom.mdm.entity.MdmDeviceEntity;
 import org.springframework.cloud.openfeign.FeignClient;
 import org.springframework.cloud.openfeign.SpringQueryMap;
@@ -19,6 +22,21 @@ public interface RemoteDeviceService {
      */
     @GetMapping("/mdmDevice/scopedListByCodes")
     R<List<MdmDeviceEntity>> scopedListByCodes(@RequestParam("deviceCodes") List<String> deviceCodes);
+
+    /** 点检已通过后按预期原状态一次办理设备和模具，保留实际操作人的令牌。 */
+    @InternalCall(userTokenRequired = true)
+    @PostMapping("/mdmDevice/internal/inspection-power")
+    R<Boolean> applyInspectionPower(@RequestBody MdmInspectionPowerCommand command);
+
+    /** 工站点检提交与状态凭证配套，独立点检仍走原接口。 */
+    @InternalCall(userTokenRequired = true)
+    @PostMapping("/mdmDevice/internal/inspection-power/station")
+    R<MdmStationPowerProof> applyStationPower(@RequestBody MdmInspectionPowerCommand command);
+
+    /** 只读本厂、本人的工站原请求。未取得凭证时返回空。 */
+    @InternalCall(userTokenRequired = true)
+    @GetMapping("/mdmDevice/internal/inspection-power/receipt")
+    R<MdmStationPowerProof> stationPowerProof(@RequestParam("requestId") String requestId);
 
     @PostMapping("/mdmDevice/controlled-pause")
     R<com.kitex.mom.mdm.entity.MdmDevicePauseReceipt> controlledPause(

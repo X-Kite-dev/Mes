@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.util.R;
 import com.kitex.common.data.orgFilter.FactoryContextHolder;
+import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.mom.mdm.dto.MdmFactoryPlanningPolicyDTO;
 import com.kitex.mom.mes.api.feign.RemoteMesTaskService;
 import com.kitex.mom.mes.dto.MesPlanSourceMappingDTO;
@@ -891,6 +892,42 @@ public class PlnSchedulingAgentServiceImpl implements PlnSchedulingAgentService 
         scenario.setPublishedBy(command.getApproverCode().trim());
         scenario.setPublishedTime(LocalDateTime.now());
         require(scenarioMapper.updateById(scenario) == 1, "Agent正式锁定审计保存失败");
+        return receipt(scenario);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public PlanSchedulingAgentDTO.PublishReceipt readPublished(PlnApsA3ApprovalEntity approval,
+                                                              String publicationFingerprint) {
+        require(approval != null && "CONSUMED".equals(approval.getStatus()) && approval.getConsumedTime() != null
+                        && approval.getTenantId() != null
+                        && Objects.equals(approval.getTenantId(), TenantContextHolder.getTenantId())
+                        && StrUtil.isNotBlank(approval.getFactoryCode())
+                        && Objects.equals(approval.getFactoryCode(), FactoryContextHolder.getFactoryCode()),
+                "回查正式发布要求当前组织的已消费审批");
+        PlnSchedulingScenarioEntity scenario = scenarioMapper.selectOne(new LambdaQueryWrapper<PlnSchedulingScenarioEntity>()
+                .select(PlnSchedulingScenarioEntity::getId, PlnSchedulingScenarioEntity::getScenarioNo,
+                        PlnSchedulingScenarioEntity::getScenarioStatus, PlnSchedulingScenarioEntity::getSelectedTaskId,
+                        PlnSchedulingScenarioEntity::getPublishRequestId, PlnSchedulingScenarioEntity::getPublishRequestFingerprint,
+                        PlnSchedulingScenarioEntity::getAgentApprovalNo, PlnSchedulingScenarioEntity::getPublishedBy,
+                        PlnSchedulingScenarioEntity::getPublishedTime)
+                .eq(PlnSchedulingScenarioEntity::getTenantId, approval.getTenantId())
+                .eq(PlnSchedulingScenarioEntity::getFactoryCode, approval.getFactoryCode())
+                .eq(PlnSchedulingScenarioEntity::getId, approval.getScenarioId())
+                .eq(PlnSchedulingScenarioEntity::getSelectedTaskId, approval.getSelectedTaskId())
+                .eq(PlnSchedulingScenarioEntity::getPublishRequestId, approval.getPublishRequestId())
+                .eq(PlnSchedulingScenarioEntity::getAgentApprovalId, approval.getId())
+                .eq(PlnSchedulingScenarioEntity::getAgentApprovalNo, approval.getApprovalNo())
+                .eq(PlnSchedulingScenarioEntity::getDelFlag, "0"));
+        require(scenario != null && scenario.getPublishedTime() != null
+                        && Objects.equals(scenario.getPublishedBy(), approval.getApproverCode()),
+                "找不到与原审批一致的正式发布情景，请核对发布记录");
+        // 情景的运行指标和工厂策略此时可能已经变化，发布指纹只按原审批与实际情景编号重建。
+        var command = PlanSchedulingAgentDTO.PublishCommand.fromApproval(scenario.getScenarioNo(), approval);
+        validatePublish(command);
+        String expected = hash(json(publishFingerprintFields(command)));
+        require(expected.equals(scenario.getPublishRequestFingerprint()) && expected.equals(publicationFingerprint),
+                "原审批、正式发布情景与MES下达单的发布指纹不一致");
         return receipt(scenario);
     }
 

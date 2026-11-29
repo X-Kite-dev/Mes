@@ -2,6 +2,7 @@ package com.kitex.mom.mes.mapper;
 
 import com.kitex.common.data.datascope.MomBaseMapper;
 import com.kitex.mom.mes.entity.MesTaskReportEntity;
+import com.kitex.mom.mes.entity.MesTimingExceptionEntity;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
@@ -20,6 +21,19 @@ public interface MesTaskReportMapper extends MomBaseMapper<MesTaskReportEntity> 
      */
     @Select("SELECT clock_timestamp()::timestamp(6)")
     java.time.LocalDateTime timingClock();
+
+    /**
+     * 现场原号只回读本人原厂的合格报工观察。审核意见和其他人的案件不随报工查询返回。
+     */
+    @Select("""
+            SELECT id, status, limit_until, proposed_until, approved_until, context_json
+              FROM "mom_mes".mes_timing_exception
+             WHERE tenant_id = #{tenantId} AND factory_code = #{factoryCode}
+               AND actor_id = #{actorId} AND actor_code = #{actorCode}
+               AND report_kind = 'GOOD' AND report_request_id = #{requestId} AND del_flag = '0'
+            """)
+    MesTimingExceptionEntity findOperatorTiming(@Param("tenantId") Long tenantId, @Param("factoryCode") String factoryCode,
+            @Param("actorId") Long actorId, @Param("actorCode") String actorCode, @Param("requestId") String requestId);
 
     /**
      * 依据实际批准路线及下一应过工序解析当次轮次；不取外层审批事务已持有的行锁。

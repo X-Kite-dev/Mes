@@ -54,6 +54,14 @@ public class MesTaskReportController {
         return R.ok(reportCommands.receipt(requestId));
     }
 
+    /** 现场本人查询原号，批准进度和正式报工结果分别返回。 */
+    @Operation(summary = "查询本人合格报工原号的回执和延期进度")
+    @GetMapping("/recovery")
+    @PreAuthorize("@pms.hasPermission('mesTaskReport:show','mesTaskReport:report','mesStationPass:report')")
+    public R<MesReportRecoveryDTO> recovery(@RequestParam String requestId) {
+        return R.ok(reportCommands.recovery(requestId));
+    }
+
     @GetMapping("/command-context")
     @Operation(summary = "查询原号登记真实身份", description = "不包含令牌，不授予报工或离线许可")
     @PreAuthorize("@pms.hasPermission('mesTaskReport:show','mesTaskReport:report','mesStationPass:report','mesTaskReport:integration')")

@@ -13,10 +13,13 @@ import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.service.MomUser;
 import com.kitex.common.security.component.PermissionService;
 import com.kitex.common.security.util.SecurityUtils;
+import com.kitex.mom.mes.api.feign.RemoteMesFinishedGoodsReceiptReverseService;
 import com.kitex.mom.mes.dto.MesFinishedGoodsReceiptReverseEvent;
+import com.kitex.mom.mes.dto.MesFinishedGoodsReceiptReverseEvent.StockLine;
 import com.kitex.mom.qms.api.feign.RemoteQmsFinishedGoodsDecisionReversalService;
 import com.kitex.mom.qms.dto.QmsFinishedGoodsDecisionReversalDTO;
 import com.kitex.mom.qms.dto.QmsFinishedGoodsDecisionReversalExecutionEvent;
+import com.kitex.mom.wms.dto.WmsFinishedGoodsMesWriteback;
 import com.kitex.mom.wms.dto.WmsFinishedGoodsReceiptCorrectionCommand;
 import com.kitex.mom.wms.dto.WmsFinishedGoodsReceiptCorrectionView;
 import com.kitex.mom.wms.entity.*;
@@ -24,6 +27,7 @@ import com.kitex.mom.wms.enums.InBillTypeEnum;
 import com.kitex.mom.wms.enums.InOutEnum;
 import com.kitex.mom.wms.mapper.*;
 import com.kitex.mom.wms.service.*;
+import com.kitex.mom.wms.service.bill.WmsFinishedGoodsWritebackReader;
 import com.kitex.mom.wms.util.WmsStockAvailability;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -70,6 +74,8 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 	private final RemoteQmsFinishedGoodsDecisionReversalService qualityDecisionReversalService;
 	private final WmsFinishedGoodsCorrectionMobileAccess mobileAccess;
 	private final com.kitex.mom.wms.repository.WmsCorrectionTerminationRepository requestStates;
+	private final WmsFinishedGoodsWritebackReader writebacks;
+	private final RemoteMesFinishedGoodsReceiptReverseService mesReverse;
 
 	@Override
 	@Transactional(readOnly = true)
@@ -165,6 +171,7 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 		BigDecimal selectedQuantity = selected.stream().map(SelectedStock::quantity)
 				.reduce(BigDecimal.ZERO, BigDecimal::add);
 		String reversalMode = reversalMode(proof, selected, selectedQuantity);
+		checkReportSources(proof, selectedQuantity, stockLines(selected));
 		String evidenceFingerprint = selectionEvidenceFingerprint(proof, selected);
 		QmsFinishedGoodsDecisionReversalDTO.Authorization qualityAuthorization =
 				consumeQualityAuthorization(proof, command.getQmsDecisionReversalId(),
@@ -178,7 +185,7 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 				.setRequestId(requestId).setRequestFingerprint(requestFingerprint)
 				.setNoticeId(command.getNoticeId())
 				.setSourceMesInboundRequestId(proof.sourceMesRequestId())
-				.setSourceRequestFingerprint(proof.notice().getSourceRequestFingerprint())
+				.setSourceRequestFingerprint(proof.notice().getMesRequestFingerprint())
 				.setEvidenceFingerprint(evidenceFingerprint).setStatus("SUBMITTED")
 				.setQmsDecisionReversalId(qualityAuthorization == null ? null
 						: qualityAuthorization.getReversalId())
@@ -217,7 +224,7 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 		}
 		operation(row, requestId, requestFingerprint, "SUBMIT", null, "SUBMITTED",
 				JSONUtil.toJsonStr(Map.of("reason", row.getReason(), "evidenceFingerprint", evidenceFingerprint,
-						"reversalMode", reversalMode, "stockLineCount", selected.size(),
+						"reversalMode", reversalMode, "stockLineCount", selected.size(), "mesSourceCheck", 4,
 						"quantity", selectedQuantity)), user, now);
 		return row;
 	}
@@ -299,7 +306,8 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 		Proof current = proof(row.getNoticeId(), true);
 		List<WmsFinishedGoodsReceiptCorrectionDetailEntity> frozenDetails = details(row.getId());
 		List<SelectedStock> selected = frozenSelections(current, frozenDetails);
-		LocalDateTime now = LocalDateTime.now();
+		// 同一次执行的数据库原单与质量回执共用微秒，确保重读原单仍能生成相同指纹。
+		LocalDateTime now = LocalDateTime.now().truncatedTo(ChronoUnit.MICROS);
 		String currentEvidence = selectionEvidenceFingerprint(current, selected);
 		if (!current.blockers().isEmpty() || !Objects.equals(row.getEvidenceFingerprint(), currentEvidence)) {
 			String drift = current.blockers().isEmpty() ? "通知、入库单或库存证据在申请后发生变化"
@@ -311,13 +319,22 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 					"SUBMITTED", "STALE", drift, reviewer, now);
 			return row;
 		}
+		var lines = stockLines(selected);
+		// 新申请已核原入库余额，复核时原库存证据仍须相等。升级前的待复核申请在扣库前补核一次。
+		var submitted = operationMapper.selectOne(new LambdaQueryWrapper<WmsFinishedGoodsReceiptCorrectionOperationEntity>()
+				.eq(WmsFinishedGoodsReceiptCorrectionOperationEntity::getCorrectionId, row.getId())
+				.eq(WmsFinishedGoodsReceiptCorrectionOperationEntity::getCommandId, row.getRequestId())
+				.eq(WmsFinishedGoodsReceiptCorrectionOperationEntity::getOperationType, "SUBMIT"));
+		if (submitted == null || !JSONUtil.isTypeJSONObject(submitted.getContent())
+				|| !Integer.valueOf(4).equals(JSONUtil.parseObj(submitted.getContent()).getInt("mesSourceCheck"))) {
+			checkReportSources(current, row.getTotalQuantity(), lines);
+		}
 		consumeQualityAuthorization(current, row.getQmsDecisionReversalId(),
 				row.getQmsDecisionAuthorizationCode(), row.getRequestId());
 		Map<Long, WmsInBillEntity> bills = current.bills().stream()
 				.collect(Collectors.toMap(WmsInBillEntity::getId, Function.identity()));
 		Map<Long, WmsInoutFlowEntity> inboundByDetail = current.inboundFlows().stream()
-				.collect(Collectors.toMap(WmsInoutFlowEntity::getSourceInBillDetailId,
-						Function.identity(), (left, right) -> left));
+				.collect(Collectors.toMap(WmsInoutFlowEntity::getSourceInBillDetailId, Function.identity()));
 		Map<Long, BigDecimal> reversedByNoticeDetail = new HashMap<>();
 		for (SelectedStock selection : selected) {
 			WmsLiveStockEntity stock = selection.stock();
@@ -337,8 +354,8 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 			WmsInBillDetailEntity sourceDetail = current.billDetails().stream()
 					.filter(item -> Objects.equals(item.getId(), stock.getSourceInBillDetailId()))
 					.findFirst().orElse(null);
-			require(sourceDetail != null && sourceDetail.getNoticeDetailId() != null,
-					"冻结库存缺少原通知明细来源，红冲事务回滚");
+			require(sourceBill != null && sourceFlow != null && sourceDetail != null && sourceDetail.getNoticeDetailId() != null,
+					"冻结库存缺少原实收单、入库流水或通知明细，红冲事务回滚");
 			reversedByNoticeDetail.merge(sourceDetail.getNoticeDetailId(), reverseQuantity, BigDecimal::add);
 			WmsInoutFlowEntity reverse = new WmsInoutFlowEntity();
 			org.springframework.beans.BeanUtils.copyProperties(stock, reverse);
@@ -346,8 +363,8 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 			reverse.setBillId(stock.getSourceInBillId());
 			reverse.setBillDetailId(stock.getSourceInBillDetailId());
 			reverse.setSourceStockId(stock.getId());
-			reverse.setSourceFlowId(sourceFlow == null ? null : sourceFlow.getId());
-			reverse.setBillNo(sourceBill == null ? null : sourceBill.getBillNo());
+			reverse.setSourceFlowId(sourceFlow.getId());
+			reverse.setBillNo(sourceBill.getBillNo());
 			reverse.setBillType(InBillTypeEnum.PRODUCT.getCode());
 			reverse.setOperateType(InOutEnum.OUT.getCode());
 			reverse.setMatNum(reverseQuantity.doubleValue());
@@ -375,7 +392,8 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 			require(noticeDetailMapper.updateById(detail) == 1, "成品入库通知明细累计红冲保存失败");
 		}
 		WmsInNoticeEntity notice = current.notice();
-		BigDecimal cumulativeReversed = zero(notice.getFinishedGoodsReversedNum()).add(row.getTotalQuantity());
+		BigDecimal previousReversed = zero(notice.getFinishedGoodsReversedNum());
+		BigDecimal cumulativeReversed = previousReversed.add(row.getTotalQuantity());
 		require(cumulativeReversed.compareTo(current.receivedQuantity()) <= 0,
 				"通知累计红冲超过原实收数量");
 		notice.setFinishedGoodsReversedNum(cumulativeReversed);
@@ -388,7 +406,8 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 				.setSourceStockQuantityAfter(current.stockQuantity().subtract(row.getTotalQuantity()));
 		require(updateById(row), "成品实物红冲执行状态保存失败");
 		MesFinishedGoodsReceiptReverseEvent event = new MesFinishedGoodsReceiptReverseEvent()
-				.setVersion(2).setEventId("WMS-FG-REVERSE:" + row.getId())
+				.setVersion(4).setStockLines(lines).setPreviousReversedQuantity(previousReversed)
+				.setEventId("WMS-FG-REVERSE:" + row.getId())
 				.setCorrectionId(row.getId()).setWmsNoticeId(row.getNoticeId())
 				.setSourceMesInboundRequestId(row.getSourceMesInboundRequestId())
 				.setSourceRequestFingerprint(row.getSourceRequestFingerprint())
@@ -470,16 +489,16 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 		if (StrUtil.isBlank(sourceRequest)) {
 			blockers.add("通知缺少MES成品入库永久请求号，历史数据禁止猜测来源");
 		}
-		if (StrUtil.isBlank(notice.getSourceRequestFingerprint())
-				|| notice.getSourceRequestFingerprint().length() != 64) {
+		if (StrUtil.isBlank(notice.getMesRequestFingerprint())
+				|| notice.getMesRequestFingerprint().length() != 64) {
 			blockers.add("通知缺少MES原入库命令指纹");
 		}
 		BigDecimal expected = quantity(notice.getNoticeInNum());
-		BigDecimal received = quantity(notice.getAllInNum());
+		BigDecimal registered = quantity(notice.getAllInNum());
 		if (expected.signum() <= 0) {
 			blockers.add("成品入库通知数量必须大于0");
 		}
-		if (!"2".equals(notice.getState()) || received.compareTo(expected) != 0
+		if (!"2".equals(notice.getState()) || registered.compareTo(expected) != 0
 				|| quantity(notice.getAllNotInNum()).signum() != 0) {
 			blockers.add("通知必须已经全量实收并处于已完成状态");
 		}
@@ -500,7 +519,8 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 		List<WmsInBillEntity> bills = inBillMapper.selectList(new LambdaQueryWrapper<WmsInBillEntity>()
 				.eq(WmsInBillEntity::getNoticeId, noticeId).orderByAsc(WmsInBillEntity::getId)
 				.last(lock ? "FOR UPDATE" : ""));
-		if (bills.isEmpty() || bills.stream().anyMatch(item -> !TERMINAL_BILLS.contains(item.getState()))) {
+		if (bills.isEmpty() || bills.stream().anyMatch(item -> item.getState() == null
+				|| !TERMINAL_BILLS.contains(item.getState()))) {
 			blockers.add("通知下所有入库单必须已经通过或完成");
 		}
 		List<Long> billIds = bills.stream().map(WmsInBillEntity::getId).toList();
@@ -552,15 +572,15 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 		if (stocks.stream().anyMatch(stock -> {
 			WmsInBillDetailEntity source = detailById.get(stock.getSourceInBillDetailId());
 			return source != null && (!Objects.equals(source.getMatCode(), stock.getMatCode())
-					||
-					!Objects.equals(StrUtil.nullToEmpty(source.getMatBatch()),
-							StrUtil.nullToEmpty(stock.getMatBatch()))
+					|| !Objects.equals(source.getBillId(), stock.getSourceInBillId())
+					|| !Objects.equals(StrUtil.nullToEmpty(source.getMatBatch()), StrUtil.nullToEmpty(stock.getMatBatch()))
+					|| !Objects.equals(StrUtil.nullToEmpty(source.getMatBarcode()), StrUtil.nullToEmpty(stock.getMatBarcode()))
 					|| !Objects.equals(source.getMatUnit(), stock.getMatUnit())
 					|| !Objects.equals(source.getSourceQualityTaskIds(), stock.getSourceQualityTaskIds())
 					|| !Objects.equals(source.getSourceQualityEvidenceFingerprint(),
 					stock.getSourceQualityEvidenceFingerprint()));
 		})) {
-			blockers.add("来源库存与原入库明细的物料、批次、单位或质量证据不一致");
+			blockers.add("来源库存的入库单、物料、批次、单件码、单位或质量证据与原明细不一致");
 		}
 		BigDecimal stockTotal = stocks.stream().map(item -> quantity(item.getMatNum()))
 				.reduce(BigDecimal.ZERO, BigDecimal::add);
@@ -591,28 +611,89 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 						.eq(WmsInoutFlowEntity::getStockProofType, "MES_FINISHED_GOODS_RECEIPT")
 						.eq(WmsInoutFlowEntity::getOperateType, InOutEnum.IN.getCode())
 						.orderByAsc(WmsInoutFlowEntity::getId).last(lock ? "FOR UPDATE" : ""));
-		Set<Long> evidenced = inboundFlows.stream().map(WmsInoutFlowEntity::getSourceInBillDetailId)
-				.filter(Objects::nonNull).collect(Collectors.toSet());
-		if (!evidenced.containsAll(billDetailIds)) {
-			blockers.add("原实收入库缺少新版精确流水证据，禁止按历史普通流水推断");
+		Set<Long> sourceLines = noticeDetails.stream().map(WmsInNoticeDetailEntity::getId)
+				.collect(Collectors.toSet());
+		BigDecimal received = null;
+		if (billDetails.stream().anyMatch(line -> line.getNoticeDetailId() == null
+				|| !sourceLines.contains(line.getNoticeDetailId()))) {
+			blockers.add("入库单明细未对应本通知的原行，无法核对实收或冲减通知数量");
 		}
-		Map<Long, BigDecimal> flowQuantityByDetail = inboundFlows.stream().collect(Collectors.groupingBy(
-				WmsInoutFlowEntity::getSourceInBillDetailId, Collectors.reducing(BigDecimal.ZERO,
-						item -> quantity(item.getMatNum()), BigDecimal::add)));
-		if (billDetails.stream().anyMatch(detail -> flowQuantityByDetail
-				.getOrDefault(detail.getId(), BigDecimal.ZERO).compareTo(quantity(detail.getMatNum())) != 0)) {
-			blockers.add("原实收入库流水与入库单明细数量不守恒");
+		else if (StrUtil.isNotBlank(sourceRequest)) {
+			received = postedQuantity(bills, detailById, inboundFlows, blockers);
 		}
-		if (inboundFlows.stream().anyMatch(flow -> flow.getSourceInBillId() == null
-				|| !billIds.contains(flow.getSourceInBillId())
-				|| !Objects.equals(flow.getBillDetailId(), flow.getSourceInBillDetailId()))) {
-			blockers.add("原实收入库流水的入库单或明细来源不一致");
+		if ("2".equals(notice.getState()) && (received == null || received.compareTo(expected) != 0)) {
+			blockers.add("已完成通知的正向过账流水与通知数量未核平");
 		}
 		String fingerprint = evidenceFingerprint(notice, noticeDetails, bills, billDetails, stocks,
 				inboundFlows, productionReserved, salesReserved);
 		return new Proof(notice, noticeDetails, bills, billDetails, stocks, inboundFlows,
 				sourceRequest, expected, received, stockTotal, productionReservedByStock,
 				salesReservedByStock, blockers, fingerprint);
+	}
+
+	/**
+	 * 草稿、待审和 PDA 未收齐的明细仅占用通知量。按已过账单据逐行核原流水，移库拆行不增加实收。
+	 * 无法唯一核对时保留具体阻断原因并返回空值，使预览和批准使用同一份数量依据。
+	 */
+	private BigDecimal postedQuantity(List<WmsInBillEntity> bills, Map<Long, WmsInBillDetailEntity> details,
+			List<WmsInoutFlowEntity> flows, List<String> blockers) {
+		Set<Long> posted = new HashSet<>();
+		for (WmsInBillEntity bill : bills) {
+			if (bill.getState() != null && TERMINAL_BILLS.contains(bill.getState())) {
+				posted.add(bill.getId());
+			}
+			else if (!List.of("0", "1", "11").contains(StrUtil.nullToEmpty(bill.getState()))) {
+				blockers.add("入库单状态无法核对实收流水");
+				return null;
+			}
+		}
+		Set<Long> evidenced = new HashSet<>();
+		Set<Long> evidencedBills = new HashSet<>();
+		BigDecimal total = BigDecimal.ZERO;
+		for (WmsInoutFlowEntity flow : flows) {
+			Long detailId = flow.getSourceInBillDetailId();
+			if (!posted.contains(flow.getBillId()) || !matchesOriginalReceipt(flow, details.get(detailId))) {
+				blockers.add("原实收流水与已过账单据的来源、实物或数量不一致");
+				return null;
+			}
+			if (!evidenced.add(detailId)) {
+				blockers.add("同一实收明细存在多笔原入库流水，无法确定红冲来源");
+				return null;
+			}
+			evidencedBills.add(flow.getBillId());
+			total = total.add(quantity(flow.getMatNum()));
+		}
+		if (!evidencedBills.equals(posted) || details.values().stream()
+				.anyMatch(line -> posted.contains(line.getBillId()) && !evidenced.contains(line.getId()))) {
+			blockers.add("原实收入库缺少新版精确流水证据，禁止按历史普通流水推断");
+			return null;
+		}
+		return total;
+	}
+
+	/**
+	 * 将首次实收流水与原入库明细的组织、库位和实物逐项核对。
+	 * 当前库存可已移位或拆分，使用出生库存主键确认原件存在，不与现存库存主键比较。
+	 */
+	private boolean matchesOriginalReceipt(WmsInoutFlowEntity flow, WmsInBillDetailEntity detail) {
+		if (detail == null) {
+			return false;
+		}
+		BigDecimal received = quantity(flow.getMatNum());
+		return flow.getSourceStockId() != null && flow.getId() != null
+				&& InBillTypeEnum.PRODUCT.getCode().equals(flow.getBillType())
+				&& Objects.equals(flow.getBillId(), detail.getBillId())
+				&& Objects.equals(flow.getSourceInBillId(), detail.getBillId())
+				&& Objects.equals(flow.getBillDetailId(), detail.getId())
+				&& Objects.equals(flow.getTenantId(), detail.getTenantId())
+				&& Objects.equals(flow.getFactoryCode(), detail.getFactoryCode())
+				&& Objects.equals(flow.getWarehouseCode(), detail.getWarehouseCode())
+				&& Objects.equals(flow.getSiteCode(), detail.getSiteCode())
+				&& Objects.equals(flow.getMatCode(), detail.getMatCode())
+				&& Objects.equals(flow.getMatUnit(), detail.getMatUnit())
+				&& Objects.equals(StrUtil.nullToEmpty(flow.getMatBatch()), StrUtil.nullToEmpty(detail.getMatBatch()))
+				&& Objects.equals(StrUtil.nullToEmpty(flow.getMatBarcode()), StrUtil.nullToEmpty(detail.getMatBarcode()))
+				&& received.signum() > 0 && received.compareTo(quantity(detail.getMatNum())) == 0;
 	}
 
 	private WmsFinishedGoodsReceiptCorrectionView toView(Proof proof,
@@ -642,8 +723,15 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 		WmsFinishedGoodsReceiptCorrectionView view = new WmsFinishedGoodsReceiptCorrectionView()
 				.setNoticeId(proof.notice().getId())
 				.setSourceMesInboundRequestId(proof.sourceMesRequestId())
-				.setSourceRequestFingerprint(proof.notice().getSourceRequestFingerprint())
+				.setSourceRequestFingerprint(proof.notice().getMesRequestFingerprint())
 				.setNoticeQuantity(proof.noticeQuantity()).setReceivedQuantity(proof.receivedQuantity())
+				.setRegisteredQuantity(proof.notice().getAllInNum() == null ? null : quantity(proof.notice().getAllInNum()))
+				.setSourceBillNumbers(proof.bills().stream()
+						.filter(bill -> Objects.equals(bill.getWarehouseCode(), proof.notice().getWarehouseCode())
+								&& Objects.equals(bill.getTenantId(), proof.notice().getTenantId())
+								&& Objects.equals(bill.getFactoryCode(), proof.notice().getFactoryCode())
+								&& StrUtil.isNotBlank(bill.getBillNo()))
+						.collect(Collectors.toMap(WmsInBillEntity::getId, WmsInBillEntity::getBillNo)))
 				.setCurrentStockQuantity(proof.stockQuantity()).setCurrentStockLineCount(proof.stocks().size())
 				.setSelectableStockQuantity(selectableQuantity).setStockOptions(stockOptions)
 				.setSourceQualityTaskIds(qualityTaskIds)
@@ -651,6 +739,8 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 						.map(WmsLiveStockEntity::getSourceQualityEvidenceFingerprint)
 						.filter(StrUtil::isNotBlank).distinct().findFirst().orElse(null))
 				.setQualityAuthorizationRequired(!qualityTaskIds.isEmpty())
+				.setQualityApplicationAllowed(proof.blockers().isEmpty()
+						&& mayRequestQuality(authorization, correction))
 				.setEligible(blockers.isEmpty()).setEvidenceFingerprint(proof.fingerprint())
 				.setBlockers(blockers).setCorrection(correction).setDetails(frozen)
 				.setApprovalRequestEnded(
@@ -666,7 +756,30 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 					.setQualityAuthorizationEvidenceFingerprint(authorization.getQmsEvidenceFingerprint())
 					.setQualityAuthorizationExpiresAt(authorization.getAuthorizationExpiresAt());
 		}
+		if (correction != null && "EXECUTED".equals(correction.getStatus())) {
+			var notice = proof.notice();
+			var byNumber = writebacks.read(notice.getTenantId(), notice.getFactoryCode(), notice.getWarehouseCode(),
+					notice.getDocumentId(), notice.getId(), List.of(correction.getCorrectionNo()));
+			view.setMesWriteback(byNumber.getOrDefault(correction.getCorrectionNo(), WmsFinishedGoodsMesWriteback.unverified()));
+		}
 		return view;
+	}
+
+	/** 仍有实物时允许按原通知另取一次性授权。已消费的在途请求须先取得原 WMS 处理结果。 */
+	private boolean mayRequestQuality(QmsFinishedGoodsDecisionReversalDTO.Authorization authorization,
+			WmsFinishedGoodsReceiptCorrectionEntity last) {
+		if (authorization == null || authorization.getStatus() == null
+				|| (last != null && !CLOSED.contains(last.getStatus()))) {
+			return false;
+		}
+		return switch (authorization.getStatus()) {
+			case "NOT_APPLIED", "REJECTED", "WITHDRAWN", "STALE", "EXECUTED" -> true;
+			case "APPROVED" -> Boolean.FALSE.equals(authorization.getEligible())
+					&& authorization.getAuthorizationExpiresAt() != null;
+			case "CONSUMED" -> last != null && authorization.getReversalId() != null
+					&& Objects.equals(last.getQmsDecisionReversalId(), authorization.getReversalId());
+			default -> false;
+		};
 	}
 
 	private WmsFinishedGoodsReceiptCorrectionView.StockOption stockOption(
@@ -686,6 +799,7 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 			blocker = "库存已被生产或销售全量预留";
 		}
 		return new WmsFinishedGoodsReceiptCorrectionView.StockOption()
+				.setSourceInBillId(Objects.toString(stock.getSourceInBillId(), null))
 				.setStockId(stock.getId()).setMatCode(stock.getMatCode()).setMatName(stock.getMatName())
 				.setMatBatch(stock.getMatBatch()).setMatBarcode(stock.getMatBarcode())
 				.setMatUnit(stock.getMatUnit()).setWarehouseCode(stock.getWarehouseCode())
@@ -757,7 +871,7 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 	                                   BigDecimal productionReserved, BigDecimal salesReserved) {
 		List<Object> facts = new ArrayList<>();
 		facts.add(Arrays.asList(notice.getId(), notice.getState(), notice.getSourceRequestId(),
-				notice.getSourceRequestFingerprint(), number(quantity(notice.getNoticeInNum())),
+				notice.getMesRequestFingerprint(), number(quantity(notice.getNoticeInNum())),
 				number(quantity(notice.getAllInNum())), number(quantity(notice.getAllNotInNum())),
 				notice.getFinishedGoodsReversalStatus(), number(zero(notice.getFinishedGoodsReversedNum())),
 				notice.getFactoryCode()));
@@ -902,6 +1016,41 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 					"冻结库存行在申请后发生数量、位置、容器、质量或来源漂移");
 		}
 		return result;
+	}
+
+	/** 红冲申请与实际批准均取经过原入库单、库存行和选量校验的明细，顺序独立于终端选择。 */
+	private List<StockLine> stockLines(List<SelectedStock> selected) {
+		return selected.stream()
+				.sorted(Comparator.comparing(item -> item.stock().getId()))
+				.map(item -> new StockLine()
+						.setStockId(item.stock().getId())
+						.setBillDetailId(item.stock().getSourceInBillDetailId())
+						.setBarcode(StrUtil.blankToDefault(item.stock().getMatBarcode(), null))
+						.setQuantity(item.quantity()))
+				.toList();
+	}
+
+	/** 提交前只读核实原申请的 MES 报工来源，错误条码和缺证在消费质量授权、扣库之前反馈。 */
+	private void checkReportSources(Proof proof, BigDecimal quantity, List<StockLine> lines) {
+		BigDecimal previous = zero(proof.notice().getFinishedGoodsReversedNum());
+		// 无条码且清退原通知的全部剩余量时，所有来源都必须退清，无需为这类申请增加在线依赖。
+		if (proof.noticeQuantity().subtract(previous).compareTo(quantity) == 0
+				&& lines.stream().allMatch(line -> line.getBarcode() == null)) {
+			return;
+		}
+		var check = new MesFinishedGoodsReceiptReverseEvent.SourceCheck()
+				.setRequestId(proof.sourceMesRequestId())
+				.setFingerprint(proof.notice().getMesRequestFingerprint())
+				.setFactoryCode(proof.notice().getFactoryCode())
+				.setPreviousQuantity(previous)
+				.setQuantity(quantity)
+				.setStockLines(lines);
+		R<Boolean> response = mesReverse.checkSources(check);
+		if (response != null && !response.isOk() && StrUtil.isNotBlank(response.getMsg())) {
+			throw new CheckedException(response.getMsg());
+		}
+		require(response != null && response.isOk() && Boolean.TRUE.equals(response.getData()),
+				"MES 未确认原报工可红冲的实物，请核对原入库申请后重试");
 	}
 
 	private String reversalMode(Proof proof, List<SelectedStock> selected, BigDecimal selectedQuantity) {

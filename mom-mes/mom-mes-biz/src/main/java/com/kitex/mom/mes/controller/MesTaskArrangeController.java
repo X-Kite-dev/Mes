@@ -136,11 +136,12 @@ public class MesTaskArrangeController {
         return R.ok(service.runningCandidates(page, shiftCode, workshopCode, worksiteCode, keyword));
     }
 
-    @Operation(summary = "查询详情", description = "查询详情")
+    @Operation(summary = "查询实际工站的活动派工和设备")
     @GetMapping("/getCurrentDevice")
     @PreAuthorize("@pms.hasPermission('mesTaskArrange:show')")
-    public R<MesArrangeDeviceVO> getCurrentDevice(String shiftCode, String workshopCode, String worksiteCode) {
-        return R.ok(service.getRunningDevice(shiftCode, workshopCode, worksiteCode));
+    public R<MesArrangeDeviceVO> getCurrentDevice(String shiftCode, String workshopCode, String worksiteCode,
+                                                  @RequestParam(required = false) Long arrangeId) {
+        return R.ok(service.getRunningDevice(shiftCode, workshopCode, worksiteCode, arrangeId));
     }
 
     @Operation(summary = "查询详情", description = "查询详情")
@@ -172,6 +173,15 @@ public class MesTaskArrangeController {
         return R.ok();
     }
 
+    /** 作业员从原派工补核历史固定消耗，完工权限与实名归属须同时满足。 */
+    @Operation(summary = "核对派工固定用量")
+    @PreAuthorize("@pms.hasPermission('mesProduceTask:finish')")
+    @PostMapping("/tooling/{arrangeId}/reconcile-fixed")
+    public R<Void> reconcileFixedTooling(@PathVariable("arrangeId") Long arrangeId) {
+        service.reconcileFixedTooling(arrangeId);
+        return R.ok();
+    }
+
     @Operation(summary = "查询派工任务工装执行记录")
     @GetMapping("/tooling/executions")
     public R<List<MesToolingExecutionEntity>> listToolingExecutions(Long arrangeId) {
@@ -181,8 +191,12 @@ public class MesTaskArrangeController {
     @Operation(summary = "任务开工", description = "任务开工")
     @PostMapping("/start")
     @PreAuthorize("@pms.hasPermission('mesProduceTask:start')")
-    public R<Void> start(Long id) {
-        service.start(id);
+    public R<Void> start(Long id, @RequestParam(required = false) String worksiteCode) {
+        if (worksiteCode == null) {
+            service.start(id);
+        } else {
+            service.startAtWorksite(id, worksiteCode);
+        }
         return R.ok();
     }
 
@@ -216,12 +230,25 @@ public class MesTaskArrangeController {
         return R.ok();
     }
 
+    /** 新版工站写入口。旧服务缺少该路径时，终端可直接查原号。 */
+    @PostMapping("/deviceStart/station")
+    @Operation(summary = "按原工站请求办理设备开机")
+    @PreAuthorize("isAuthenticated()")
+    public R<MesDevicePowerReceipt> startStation(@RequestBody DeviceCheckTaskStartDto dto) {
+        if (dto.getPowerRequestId() == null || Boolean.TRUE.equals(dto.getChangeMold())) {
+            return R.failed("请选择原派工并提交开机请求号");
+        }
+        return R.ok(service.deviceStart(dto));
+    }
+
     @Operation(summary = "设备开机/换模", description = "设备开机/换模")
     @PostMapping("/deviceStart")
     @PreAuthorize("#deviceCheckTaskStartDto != null and (#deviceCheckTaskStartDto.changeMold != true or (@pms.hasPermission('mesChangeoverExecution:view') and @pms.hasPermission('mesChangeoverExecution:complete')))")
-    public R<Void> deviceStart(@RequestBody DeviceCheckTaskStartDto deviceCheckTaskStartDto) {
-        service.deviceStart(deviceCheckTaskStartDto);
-        return R.ok();
+    public R<MesDevicePowerReceipt> deviceStart(@RequestBody DeviceCheckTaskStartDto deviceCheckTaskStartDto) {
+        if (deviceCheckTaskStartDto.getPowerRequestId() != null) {
+            return R.failed("请从原工站开机入口办理");
+        }
+        return R.ok(service.deviceStart(deviceCheckTaskStartDto));
     }
 
     @Operation(summary = "开始换型并建立计时账")

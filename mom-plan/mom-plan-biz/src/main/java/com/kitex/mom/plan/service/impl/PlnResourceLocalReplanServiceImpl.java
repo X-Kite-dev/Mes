@@ -2516,38 +2516,8 @@ public class PlnResourceLocalReplanServiceImpl implements PlnResourceLocalReplan
      * 正式计划只写copySchedule对应属性，null也明确清空；不覆盖数量、来源及现场回传。
      */
     private boolean updateFormalPlan(PlnSchedulingOperationEntity row) {
-        return schedulingOperationMapper.update(null, new LambdaUpdateWrapper<PlnSchedulingOperationEntity>()
-                .eq(PlnSchedulingOperationEntity::getId, row.getId())
-                .eq(PlnSchedulingOperationEntity::getTenantId, TenantContextHolder.getTenantId())
-                .eq(PlnSchedulingOperationEntity::getFactoryCode, row.getFactoryCode())
-                .set(PlnSchedulingOperationEntity::getResourceType, row.getResourceType())
-                .set(PlnSchedulingOperationEntity::getResourceCode, row.getResourceCode())
-                .set(PlnSchedulingOperationEntity::getResourceName, row.getResourceName())
-                .set(PlnSchedulingOperationEntity::getResourceSlotNo, row.getResourceSlotNo())
-                .set(PlnSchedulingOperationEntity::getResourceGroupCode, row.getResourceGroupCode())
-                .set(PlnSchedulingOperationEntity::getResourceGroupName, row.getResourceGroupName())
-                .set(PlnSchedulingOperationEntity::getResourceGroupCapacity, row.getResourceGroupCapacity())
-                .set(PlnSchedulingOperationEntity::getResourceGroupSlotNo, row.getResourceGroupSlotNo())
-                .set(PlnSchedulingOperationEntity::getCandidateResourceSnapshot, row.getCandidateResourceSnapshot())
-                .set(PlnSchedulingOperationEntity::getDeviceCode, row.getDeviceCode())
-                .set(PlnSchedulingOperationEntity::getDeviceName, row.getDeviceName())
-                .set(PlnSchedulingOperationEntity::getDeviceAvailabilitySnapshot, row.getDeviceAvailabilitySnapshot())
-                .set(PlnSchedulingOperationEntity::getEmployeeCode, row.getEmployeeCode())
-                .set(PlnSchedulingOperationEntity::getEmployeeName, row.getEmployeeName())
-                .set(PlnSchedulingOperationEntity::getWorkforceAvailabilitySnapshot, row.getWorkforceAvailabilitySnapshot())
-                .set(PlnSchedulingOperationEntity::getToolingCodes, row.getToolingCodes())
-                .set(PlnSchedulingOperationEntity::getToolingNames, row.getToolingNames())
-                .set(PlnSchedulingOperationEntity::getToolingAllocationSnapshot, row.getToolingAllocationSnapshot())
-                .set(PlnSchedulingOperationEntity::getToolingLifeUsageSnapshot, row.getToolingLifeUsageSnapshot())
-                .set(PlnSchedulingOperationEntity::getScheduledStartTime, row.getScheduledStartTime())
-                .set(PlnSchedulingOperationEntity::getScheduledEndTime, row.getScheduledEndTime())
-                .set(PlnSchedulingOperationEntity::getTransferReadyTime, row.getTransferReadyTime())
-                .set(PlnSchedulingOperationEntity::getScheduleStatus, row.getScheduleStatus())
-                .set(PlnSchedulingOperationEntity::getHardBlocked, row.getHardBlocked())
-                .set(PlnSchedulingOperationEntity::getConstraintSummary, row.getConstraintSummary())
-                .set(PlnSchedulingOperationEntity::getSourceSnapshot, row.getSourceSnapshot())
-                .set(PlnSchedulingOperationEntity::getUpdateBy, currentUser().getUsername())
-                .set(PlnSchedulingOperationEntity::getUpdateTime, LocalDateTime.now())) == 1;
+        return schedulingOperationMapper.update(null, PlnSchedulingOperationMapper.formalSchedule(
+                row, TenantContextHolder.getTenantId(), currentUser().getUsername())) == 1;
     }
 
     private String scheduleFingerprint(List<PlnSchedulingOperationEntity> rows) {

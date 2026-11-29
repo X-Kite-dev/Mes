@@ -83,10 +83,10 @@ public interface PlnIssueService extends MPJDeepService<PlnIssueEntity> {
     Boolean feedback(List<PlnIssueFeedbackEntity> plnFeedbackEntities);
 
     /**
-     * 通过id查询计划下达表
+     * 按主键读取当前登录人获准查看工厂的生产计划，附同一组织、可唯一归属的下达反馈。
      *
-     * @param id id
-     * @return R
+     * @param id 原生产计划主键
+     * @return 生产计划及反馈，历史反馈归属无法核定时反馈列表为空值
      */
     PlnIssueEntity getIssueDetail(Long id);
 

@@ -11,7 +11,6 @@ import com.kitex.mom.mes.entity.MesTaskEntity;
 import com.kitex.mom.mes.mapper.MesTaskArrangeMapper;
 import com.kitex.mom.mes.mapper.MesTaskMapper;
 import com.kitex.mom.mes.service.MesWarehouseLiveStockService;
-import com.kitex.mom.mes.util.MesMaterialSubstituteResolver;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
@@ -65,23 +64,15 @@ public class MesWarehouseFeedPreparationReader {
 				.eq(MesTaskEntity::getCode, arrange.getTaskCode()).last("LIMIT 2"));
 		require(parents.size() == 1, "派工的实际父工单缺失或不唯一");
 		var task = parents.get(0);
-		var route = com.kitex.mom.mes.util.MesTaskUtils.getCurrentProcess(task.getProcessRouteSnapshot(),
-				arrange.getRouteCode(), arrange.getSourceRouteNodeCode());
-		require(route.getMdmProcessProcedureMatList() != null, "原冻结工序未声明物料需求，不能准备投料");
 		var consumptionMode = consumptionModes.resolve(arrange);
-		var demandCodes = MesMaterialConsumptionModeResolver.partition(consumptionMode,
-						route.getMdmProcessProcedureMatList(),
-						MesMaterialConsumptionModeResolver.Mode.FEED).stream().filter(Objects::nonNull)
-				.map(com.kitex.mom.mes.dto.ProcessProcedureDTO.ProcessProcedureMatDTO::getMaterialCode)
-				.collect(java.util.stream.Collectors.toSet());
 		require(Set.of("DISPATCH", "PRODUCT").contains(Objects.toString(task.getStatus(), ""))
 						&&
 						Set.of("UN_RECEIVE", "RECEIVE", "PRODUCT", "PAUSE").contains(Objects.toString(arrange.getStatus(), "")),
 				"当前工单或派工状态不允许新增投料");
 		terminals.assertUnoccupied(arrange);
 		reworkPlans.assertReady(task);
-		require(consumptionMode != MesMaterialConsumptionModeResolver.Mode.BACKFLUSH,
-				"原派工固定为倒冲模式，不能准备手工投料重复扣库");
+		var manualBindings = MesMaterialConsumptionModeResolver.manualFeedBindings(task, arrange, consumptionMode,
+				query.getMaterialCode(), query.getRequirementMaterialCode());
 		var response = materials.productionMeasure(query.getMaterialCode());
 		var measure = response == null ? null : response.getData();
 		require(response != null && response.isOk() && measure != null && Boolean.TRUE.equals(measure.getEnabled())
@@ -91,13 +82,9 @@ public class MesWarehouseFeedPreparationReader {
 				"实际物料计量未启用或组织身份不可核验");
 		codec.code(measure.getBasicUnit(), "实际基本单位", 100);
 		codec.code(arrange.getProduceTaskCode(), "实际工序任务", 100);
-		var bindings = MesMaterialSubstituteResolver.feedBindings(task.getBomSnapshot(), query.getMaterialCode(),
-						query.getRequirementMaterialCode()).stream()
-				.filter(b -> demandCodes.contains(b.requirementMatCode()))
+		var bindings = manualBindings.stream()
 				.map(b -> new MesWarehouseFeedPreparationDTO.Binding(b.requirementMatCode(), b.actualMatCode(),
 						codec.amount(b.ratio()), b.substitute(), b.allowMixed(), b.strategy())).toList();
-		require(bindings.size() <= 1000, "BOM绑定超过1000项，须明确需求而非截断候选");
-		require(!bindings.isEmpty(), "投料物料未绑定本派工冻结工序需求");
 		// 即使当前没有库存也先校验完整冻结来源，不能把坏正文呈现为零个候选。
 		for (var binding : bindings) {
 			sourceEligibility.constrain(new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<>(),

@@ -177,12 +177,7 @@ public class MesNgMaterialPolicyService {
 			var cas = new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<MesWarehouseFeedEntity>()
 					.eq(MesWarehouseFeedEntity::getId, f.feedId()).eq(MesWarehouseFeedEntity::getTenantId, tenant)
 					.eq(MesWarehouseFeedEntity::getFactoryCode, factory).eq(MesWarehouseFeedEntity::getFeedNum, f.feedQuantity())
-					.and(w -> {
-						w.eq(MesWarehouseFeedEntity::getUsedNum, f.usedBefore());
-						if (f.usedBefore().signum() == 0) {
-							w.or().isNull(MesWarehouseFeedEntity::getUsedNum);
-						}
-					});
+					.eq(MesWarehouseFeedEntity::getUsedNum, f.usedBefore());
 			require(feeds.update(null, cas.set(MesWarehouseFeedEntity::getUsedNum, f.usedAfter())) == 1, "NG投料原份额CAS失败");
 			var after = feeds.selectById(f.feedId());
 			require(after != null && equal(after.getUsedNum(), f.usedAfter()) && feedFacts(after).equals(feedFacts(feed)), "NG投料实际回读精度或来源漂移");

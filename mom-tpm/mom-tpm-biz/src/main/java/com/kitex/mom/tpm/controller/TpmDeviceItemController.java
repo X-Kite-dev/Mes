@@ -1,8 +1,6 @@
 package com.kitex.mom.tpm.controller;
 
 import cn.hutool.core.collection.CollUtil;
-import cn.hutool.core.util.ArrayUtil;
-import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.kitex.common.core.entity.SearchPage;
 import com.kitex.common.core.util.R;
 import com.kitex.common.excel.annotation.ResponseExcel;
@@ -86,7 +84,7 @@ public class TpmDeviceItemController {
     @DeleteMapping
     @PreAuthorize("@pms.hasPermission('tpm_tpmDeviceItem')")
     public R removeById(@RequestBody Long[] ids) {
-        return R.ok(tpmDeviceItemService.removeBatchByIds(CollUtil.toList(ids)));
+        return R.ok(tpmDeviceItemService.unbind(CollUtil.toList(ids)));
     }
 
 
@@ -102,6 +100,6 @@ public class TpmDeviceItemController {
     @PreAuthorize("@pms.hasPermission('tpm_tpmDeviceItem')")
     @Operation(summary = "导出设备-项目绑定", description = "导出设备-项目绑定数据到Excel")
     public List<TpmDeviceItemEntity> export(TpmDeviceItemEntity tpmDeviceItem, Long[] ids) {
-        return tpmDeviceItemService.list(Wrappers.lambdaQuery(tpmDeviceItem).in(ArrayUtil.isNotEmpty(ids), TpmDeviceItemEntity::getId, ids));
+        return tpmDeviceItemService.exportBindings(tpmDeviceItem, ids == null ? List.of() : CollUtil.toList(ids));
     }
 }

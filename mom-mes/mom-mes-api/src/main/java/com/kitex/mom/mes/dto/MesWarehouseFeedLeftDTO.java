@@ -7,7 +7,7 @@ import java.math.BigDecimal;
 import java.util.Date;
 
 @Data
-@Schema(description = "当前派工投料与可退线边库存定位信息")
+@Schema(description = "当前派工的已投未耗量与来源库位")
 public class MesWarehouseFeedLeftDTO {
 
     @Schema(description = "生产工单编码")
@@ -39,6 +39,10 @@ public class MesWarehouseFeedLeftDTO {
 
     private BigDecimal substituteRatio;
 
+	/** 同派工、需求物料、实际物料及原比例这一组的工位未耗当量。 */
+	@Schema(description = "分组工位未耗对应的需求当量")
+	private MesFeedDemandBalanceDTO demandBalance;
+
     private String matName;
 
     private String matSpec;
@@ -47,7 +51,15 @@ public class MesWarehouseFeedLeftDTO {
 
     private String status;
 
+    /** 本组按原单位计量的未耗量，历史数量不完整或自相矛盾时为空。 */
+    @Schema(description = "分组未耗量，数量或单位待核时为空")
     private BigDecimal leftNum;
+
+    /** 工站和管理端显示十进制原值，避免浮点取整。 */
+    @Schema(description = "分组未耗量的精确十进制文本")
+    public String getLeftNumText() {
+        return leftNum == null ? null : leftNum.stripTrailingZeros().toPlainString();
+    }
 
     private String judgeStatus;
 

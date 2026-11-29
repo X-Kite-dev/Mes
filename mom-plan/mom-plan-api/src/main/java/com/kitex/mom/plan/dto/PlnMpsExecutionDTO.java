@@ -149,6 +149,10 @@ public final class PlnMpsExecutionDTO {
         @Schema(description = "直接来源或APS分配来源")
         private String relationType;
 
+        /** 原 MES 工单接单时冻结的物料分摊口径，旧取证正文可能缺少该项。 */
+        @Schema(description = "原工单物料口径，WHOLE_IN_ORDER 为整件，PROPORTIONAL 为可分割")
+        private String inboundAllocationMode;
+
         @Schema(description = "APS分配行主键文本")
         private String allocationId;
 

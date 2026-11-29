@@ -3,6 +3,7 @@ package com.kitex.mom.wms.service.impl;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.util.R;
@@ -73,14 +74,17 @@ public class WmsFinishedGoodsReceiptReverseOutboxServiceImpl
     @Override
     public int processDue(int limit) {
         int delivered = 0;
-        for (WmsFinishedGoodsReceiptReverseOutboxEntity candidate : baseMapper.dueAcrossTenants(
-                Math.min(100, Math.max(1, limit)))) {
+        int batchSize = Math.min(100, Math.max(1, limit));
+        var candidates = baseMapper.dueAcrossTenants(LocalDateTime.now(), batchSize);
+        for (WmsFinishedGoodsReceiptReverseOutboxEntity candidate : candidates) {
             String previous = FactoryContextHolder.getFactoryCode();
             try {
                 FactoryContextHolder.setFactoryCode(candidate.getFactoryCode());
                 WmsFinishedGoodsReceiptReverseOutboxEntity result = TenantBroker.applyAs(
-                        candidate.getTenantId(), ignored -> dispatch(candidate.getId()));
-                if (result != null && "DELIVERED".equals(result.getStatus())) delivered++;
+                        candidate.getTenantId(), ignored -> dispatch(candidate));
+                if (result != null && "DELIVERED".equals(result.getStatus())) {
+                    delivered++;
+                }
             } catch (RuntimeException exception) {
                 log.warn("WMS成品实物红冲事件调度失败，outboxId={}，原因={}",
                         candidate.getId(), safeError(exception));
@@ -94,6 +98,8 @@ public class WmsFinishedGoodsReceiptReverseOutboxServiceImpl
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
     public int resetCorrection(Long correctionId) {
+        require(correctionMapper.lockExecutedForDelivery(correctionId, FactoryContextHolder.getFactoryCode()) != null,
+                "当前工厂缺少可续投的已执行红冲申请");
         List<WmsFinishedGoodsReceiptReverseOutboxEntity> rows = list(
                 new LambdaQueryWrapper<WmsFinishedGoodsReceiptReverseOutboxEntity>()
                         .eq(WmsFinishedGoodsReceiptReverseOutboxEntity::getCorrectionId, correctionId)
@@ -111,11 +117,11 @@ public class WmsFinishedGoodsReceiptReverseOutboxServiceImpl
         return rows.size();
     }
 
-    private WmsFinishedGoodsReceiptReverseOutboxEntity dispatch(Long id) {
+    private WmsFinishedGoodsReceiptReverseOutboxEntity dispatch(WmsFinishedGoodsReceiptReverseOutboxEntity candidate) {
         require(!TransactionSynchronizationManager.isActualTransactionActive(),
                 "禁止在WMS红冲源事务内远程投递MES事件");
         WmsFinishedGoodsReceiptReverseOutboxEntity claimed = tx().execute(status -> {
-            WmsFinishedGoodsReceiptReverseOutboxEntity row = lock(id);
+            WmsFinishedGoodsReceiptReverseOutboxEntity row = lock(candidate);
             LocalDateTime now = LocalDateTime.now();
             if ("DELIVERED".equals(row.getStatus()) || "DEAD".equals(row.getStatus())) return null;
             if ("SENDING".equals(row.getStatus()) && row.getLeaseUntil() != null
@@ -129,7 +135,9 @@ public class WmsFinishedGoodsReceiptReverseOutboxServiceImpl
             updateCorrectionReceipt(row.getCorrectionId(), "SENDING", null);
             return row;
         });
-        if (claimed == null) return getById(id);
+        if (claimed == null) {
+            return null;
+        }
         try {
             MesFinishedGoodsReceiptReverseEvent event = JSONUtil.toBean(
                     claimed.getPayloadJson(), MesFinishedGoodsReceiptReverseEvent.class);
@@ -144,12 +152,14 @@ public class WmsFinishedGoodsReceiptReverseOutboxServiceImpl
                 require(response != null && response.isOk(), "MES未确认成品实物红冲事件");
                 receipt = response.getData();
             }
-            require(receipt != null && receipt.matches(event) && receipt.getAcceptedTime() != null,
+            require(receipt != null && receipt.matches(event),
                     "MES成品实物红冲回执与冻结事件不一致");
             MesFinishedGoodsReceiptReverseEvent.Receipt accepted = receipt;
             return tx().execute(status -> {
-                WmsFinishedGoodsReceiptReverseOutboxEntity row = lock(id);
-                if (!Objects.equals(row.getLeaseToken(), claimed.getLeaseToken())) return row;
+                WmsFinishedGoodsReceiptReverseOutboxEntity row = lock(candidate);
+                if (!Objects.equals(row.getLeaseToken(), claimed.getLeaseToken())) {
+                    return null;
+                }
                 String receiptJson = JSONUtil.toJsonStr(accepted);
                 row.setStatus("DELIVERED").setReceiptJson(receiptJson).setDeliveredTime(LocalDateTime.now())
                         .setLeaseToken(null).setLeaseUntil(null).setNextAttemptTime(null).setLastError(null);
@@ -159,8 +169,10 @@ public class WmsFinishedGoodsReceiptReverseOutboxServiceImpl
             });
         } catch (Exception exception) {
             return tx().execute(status -> {
-                WmsFinishedGoodsReceiptReverseOutboxEntity row = lock(id);
-                if (!Objects.equals(row.getLeaseToken(), claimed.getLeaseToken())) return row;
+                WmsFinishedGoodsReceiptReverseOutboxEntity row = lock(candidate);
+                if (!Objects.equals(row.getLeaseToken(), claimed.getLeaseToken())) {
+                    return null;
+                }
                 boolean dead = row.getCycleAttempts() >= 5;
                 row.setStatus(dead ? "DEAD" : "RETRY").setLastError(safeError(exception))
                         .setLeaseToken(null).setLeaseUntil(null)
@@ -174,17 +186,26 @@ public class WmsFinishedGoodsReceiptReverseOutboxServiceImpl
     }
 
     private void updateCorrectionReceipt(Long correctionId, String status, String receiptJson) {
-        WmsFinishedGoodsReceiptCorrectionEntity correction = correctionMapper.selectById(correctionId);
-        require(correction != null, "成品实物红冲申请不存在");
-        correction.setMesReceiptStatus(status);
-        if (receiptJson != null) correction.setMesReceiptJson(receiptJson);
-        require(correctionMapper.updateById(correction) == 1, "红冲申请MES回执状态更新失败");
+        // MES 和 QMS 独立确认同一张红冲单，各自只写所属回执，避免并发确认时覆盖另一岗位的结果。
+        var update = new LambdaUpdateWrapper<WmsFinishedGoodsReceiptCorrectionEntity>()
+                .eq(WmsFinishedGoodsReceiptCorrectionEntity::getId, correctionId)
+                .eq(WmsFinishedGoodsReceiptCorrectionEntity::getFactoryCode, FactoryContextHolder.getFactoryCode())
+                .eq(WmsFinishedGoodsReceiptCorrectionEntity::getStatus, "EXECUTED")
+                .set(WmsFinishedGoodsReceiptCorrectionEntity::getMesReceiptStatus, status)
+                .set(receiptJson != null, WmsFinishedGoodsReceiptCorrectionEntity::getMesReceiptJson, receiptJson);
+        require(correctionMapper.update(null, update) == 1, "红冲申请MES回执状态更新失败");
     }
 
-    private WmsFinishedGoodsReceiptReverseOutboxEntity lock(Long id) {
+    /** 每段本地事务均按人工续投的顺序加锁，远程请求期间释放主账和事件锁。 */
+    private WmsFinishedGoodsReceiptReverseOutboxEntity lock(WmsFinishedGoodsReceiptReverseOutboxEntity candidate) {
+        require(correctionMapper.lockExecutedForDelivery(candidate.getCorrectionId(), candidate.getFactoryCode()) != null,
+                "当前工厂缺少事件所属的已执行红冲申请");
         WmsFinishedGoodsReceiptReverseOutboxEntity row = getOne(
                 new LambdaQueryWrapper<WmsFinishedGoodsReceiptReverseOutboxEntity>()
-                        .eq(WmsFinishedGoodsReceiptReverseOutboxEntity::getId, id).last("FOR UPDATE"), false);
+                        .eq(WmsFinishedGoodsReceiptReverseOutboxEntity::getId, candidate.getId())
+                        .eq(WmsFinishedGoodsReceiptReverseOutboxEntity::getCorrectionId, candidate.getCorrectionId())
+                        .eq(WmsFinishedGoodsReceiptReverseOutboxEntity::getFactoryCode, candidate.getFactoryCode())
+                        .last("FOR UPDATE"), false);
         require(row != null, "成品实物红冲投递事件不存在");
         return row;
     }

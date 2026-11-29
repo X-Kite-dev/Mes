@@ -1,13 +1,16 @@
 package com.kitex.mom.mes.service.impl;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.data.orgFilter.FactoryContextHolder;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.mom.mes.entity.MesInspectionEventApplicationEntity;
+import com.kitex.mom.mes.entity.MesInspectionEventInboxEntity;
 import com.kitex.mom.mes.entity.MesInspectionEventStateEntity;
 import com.kitex.mom.mes.entity.MesInspectionGenRecordEntity;
 import com.kitex.mom.mes.entity.MesSourceQuantityPlanOutboxEntity;
 import com.kitex.mom.mes.mapper.MesInspectionEventStateMapper;
+import com.kitex.mom.qms.dto.inspection.QmsProcedureReturnContract;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -281,6 +284,20 @@ public class MesInspectionEventApplicationQuery {
                         .setPreviousFingerprint(application.getPreviousFingerprint())
                         .setAppliedAt(application.getAppliedAt())
                         .setDecisionFingerprint(application.getDecisionFingerprint());
+        DispositionSource disposition = null;
+        if ("DISPOSITION".equals(original.getEventType())) {
+            try {
+                var receipt = com.kitex.mom.qms.dto.inspection.QmsProcedureDispositionContract
+                        .validateEvent(JSON.readTree(original.getPayload()));
+                disposition = new DispositionSource(receipt.body().path("receiptId").textValue(),
+                        receipt.requestId(), receipt.quantity());
+            } catch (Exception invalid) {
+                throw new CheckedException("原处置数量与检验事件不一致");
+            }
+        }
+        var count = body.get("stockEffectCount");
+        require(count == null || (count.isIntegralNumber() && count.canConvertToLong() && count.longValue() >= 0),
+                "事件库存转换凭证笔数无效");
         return new ApplicationDetail(
                 WORKBENCH,
                 record.getTenantId().toString(),
@@ -288,7 +305,46 @@ public class MesInspectionEventApplicationQuery {
                 actor(),
                 recordId.toString(),
                 summary,
-                decisionView(body.get("decision")));
+                decisionView(body.get("decision")), count == null ? null : count.longValue(), disposition,
+                returnConfirmation(original, body));
+    }
+
+    /** 按已应用的退回原文展示办理时余额，查历史申请时也沿用当时的质检单和实物回执。 */
+    private ReturnConfirmation returnConfirmation(MesInspectionEventInboxEntity event, JsonNode application) {
+        if (!QmsProcedureReturnContract.ACTION.equals(event.getEventType())) {
+            return null;
+        }
+        require(states.matchesReturn(event.getTenantId(), event.getFactoryCode(), event.getGenRecordId(),
+                event.getPayload()), "退回确认与原实物回执不符");
+        JsonNode packet;
+        try {
+            packet = JSON.readTree(event.getPayload());
+        } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+            throw new CheckedException("退回原件不能解析", invalid);
+        }
+        require(packet.path("mesPostingFingerprint").equals(application.path("mesPostingFingerprint"))
+                && packet.path("receiptId").equals(application.path("receiptId"))
+                && application.path("stockEffectCount").isIntegralNumber()
+                && application.get("stockEffectCount").longValue() == 0, "退回确认与已应用快照不符");
+        var source = packet.get("source");
+        return new ReturnConfirmation(packet.get("receiptId").textValue(), packet.get("quantity").intValue(),
+                packet.get("receiptRemaining").intValue(), source.get("usableNum").intValue(),
+                source.get("num").intValue() - source.get("handleNum").intValue());
+    }
+
+    /** 从已验指纹的事件原件分页核对具体报工和库存行。历史应用缺少关联时不能报作零笔。 */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public StockPage stockEffects(
+            Long recordId, Long eventId, long after) {
+        require(after >= 0, "库存转换翻页位置无效");
+        var detail = applicationDetail(recordId, eventId);
+        Long tenant = Long.valueOf(detail.tenantId());
+        require(detail.stockEffectCount() != null, "该历史应用没有逐笔库存转换依据");
+        require(detail.stockEffectCount() == states.stockEffectCount(tenant, detail.factoryCode(), eventId),
+                "原事件与当前转换凭证笔数不符");
+        var rows = states.stockEffects(tenant, detail.factoryCode(), eventId, after);
+        return new StockPage(detail.tenantId(), detail.factoryCode(), detail.recordId(), eventId.toString(),
+                detail.summary().getDecisionFingerprint(), rows.stream().limit(20).toList(), rows.size() > 20);
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -372,6 +428,26 @@ public class MesInspectionEventApplicationQuery {
             boolean hasMore) {
     }
 
+    /** 原事件本次产生的库存转换分页，每行保留原报工和拆分前后库存号。 */
+    public record StockPage(String tenantId, String factoryCode, String recordId, String eventId, String fingerprint,
+            java.util.List<com.kitex.mom.mes.dto.MesInspectionStockEffect> items, boolean hasMore) {
+    }
+
+    /** QMS 本次原处置号及其批准量。后件集中应用时，本量可与 MES 本次实际放行量不同。 */
+    public record DispositionSource(String receiptId, String requestId, int quantity) {
+    }
+
+    /**
+     * MES 已确认的 QMS 减量，以原质检单的计数单位列示。
+     * @param receiptId 被退回的原处置回执号
+     * @param quantity 本次退回数量
+     * @param remaining 原处置在本次退回后的净量
+     * @param usable 原质检任务确认时的累计可用量
+     * @param pending 原质检任务确认时的待判量
+     */
+    public record ReturnConfirmation(String receiptId, int quantity, int remaining, int usable, int pending) {
+    }
+
     public record ApplicationDetail(
             String contractVersion,
             String tenantId,
@@ -379,7 +455,8 @@ public class MesInspectionEventApplicationQuery {
             String actorId,
             String recordId,
             com.kitex.mom.mes.dto.MesInspectionEventSummaryDTO summary,
-            com.fasterxml.jackson.databind.JsonNode decision) {
+            com.fasterxml.jackson.databind.JsonNode decision, Long stockEffectCount, DispositionSource disposition,
+            ReturnConfirmation returnConfirmation) {
     }
 
     public record PlanPage(

@@ -201,7 +201,7 @@ public final class MesDispatchCorrectionDTO {
 		private List<Choice> candidateShifts;
 
 		/**
-		 * 原真实工序任务允许选择的工位候选。
+		 * 原工序与 APS 范围内仍启用的工位，显示所属产线。
 		 */
 		private List<Choice> candidateWorksites;
 	}

@@ -3,6 +3,7 @@ package com.kitex.mom.mes.service;
 import com.baomidou.mybatisplus.extension.service.IService;
 import com.kitex.mom.mes.dto.MesReportCommandReceiptDTO;
 import com.kitex.mom.mes.dto.MesReportOperatorContextDTO;
+import com.kitex.mom.mes.dto.MesReportRecoveryDTO;
 import com.kitex.mom.mes.dto.MesTaskReportVO;
 import com.kitex.mom.mes.entity.MesReportCommandEntity;
 import com.kitex.mom.mes.entity.MesTaskReportEntity;
@@ -39,6 +40,15 @@ public interface MesReportCommandService extends IService<MesReportCommandEntity
      * 仅原发起人、原工厂查询；查询不重新执行任何报工动作。
      */
     MesReportCommandReceiptDTO receipt(String requestId);
+
+    /**
+     * 查询本人原号的现场办理进度，优先返回正式回执，其次核原超时观察和数据库当前时间。
+     * 查无结果时仍需保留本机原号，禁止据此认定未执行。
+     *
+     * @param requestId 工站或 PDA 持久保存的原合格报工号
+     * @return 同一数据库快照中的回执、延期状态或待核结果
+     */
+    MesReportRecoveryDTO recovery(String requestId);
 
     /**
      * 交付当前实名组织身份及兼容旧终端的部署摘要，不授予执行或离线许可。

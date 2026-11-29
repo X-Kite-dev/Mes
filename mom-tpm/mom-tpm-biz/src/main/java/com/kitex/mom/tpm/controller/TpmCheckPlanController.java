@@ -110,7 +110,7 @@ public class TpmCheckPlanController {
     @PutMapping
     @PreAuthorize("@pms.hasPermission('tpm_tpmCheckPlan_edit')")
     public R<Boolean> updateById(@RequestBody TpmCheckPlanEntity tpmCheckPlan) {
-        return R.ok(tpmCheckPlanService.updateById(tpmCheckPlan));
+        return R.ok(tpmCheckPlanService.updatePlan(tpmCheckPlan));
     }
 
     /**

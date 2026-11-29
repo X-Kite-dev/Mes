@@ -15,7 +15,7 @@ public record MesTaskInWmsReceiptDTO(
         @Schema(description = "原入库仓库编码") String warehouseCode,
         @Schema(description = "原入库数量，不扣除后续红冲") String quantity,
         @Schema(description = "MES永久回执主键；非RECORDED为空") String receiptId,
-        @Schema(description = "当前红冲状态；不是原提交结果") String reversalStatus,
+        @Schema(description = "入库申请后续状态，含实物红冲、VOID_PLAN_PENDING（已释放待回写）、VOID_CONFIRMED（作废已确认）") String reversalStatus,
         @Schema(description = "新协议永久命令主键；旧协议或未登记为空") String commandId,
         @Schema(description = "永久发送边界状态；OUTBOUND_STARTED也不证明WMS已收到") String dispatchState) {
 }

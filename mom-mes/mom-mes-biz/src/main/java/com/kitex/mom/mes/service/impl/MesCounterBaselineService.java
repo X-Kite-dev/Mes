@@ -31,6 +31,7 @@ public class MesCounterBaselineService {
     private final MesCounterBaselineCaseMapper cases;
     private final MesCounterBaselineOperationMapper operations;
     private final org.mybatis.spring.SqlSessionTemplate sqlSession;
+    private final MesDeviceSamplingWindow samplingWindow;
 
     private static String hash(String value) {
         try {
@@ -190,7 +191,7 @@ public class MesCounterBaselineService {
         var arrange = arranges.selectOne(query);
         require(arrange != null && "PRODUCT".equals(arrange.getStatus())
                 && Objects.equals(rule.getDeviceCode(), arrange.getPlannedDeviceCode()), "新基线须绑定同厂设备的生产中自动派工");
-        require(arrange.getStartTime() != null && !event.getSourceEventTime().isBefore(arrange.getStartTime()), "基线事件不得早于目标派工实际开工；开工时间缺失须先治理，不能猜测计数归属");
+        samplingWindow.require(arrange, event.getSourceEventTime(), null, true);
         require(StrUtil.isBlank(event.getRequestedArrangeCode()) || arrange.getCode().equals(event.getRequestedArrangeCode()), "事件指定的派工与校准目标不一致");
         require(MesWorksiteTriggerProjection.allowsDeviceRule(arrange, rule),
                 "基线派工的实际开工工位须允许自动报工且符合规则的工序、工位限定");

@@ -26,6 +26,9 @@ public interface WmsInNoticeHandler<T extends WmsInNoticeEntity, E extends WmsIn
      */
     Boolean saveDeep(T wmsOutNotice);
 
+    /** 核对当前租户工厂已登记的来源通知，原号不存在时返回 false，原件不符时拒绝。 */
+    boolean confirmOriginal(T notice);
+
     /**
      * 设置默认状态
      *
@@ -41,7 +44,11 @@ public interface WmsInNoticeHandler<T extends WmsInNoticeEntity, E extends WmsIn
      */
     Boolean updateDeep(T wmsOutNotice);
 
+    /** 在持有原通知行锁后核查关联单据并作废。 */
     void voidObjs(Long id);
+
+    /** 岗位页面还须与实际通知类型一致，防止从其他菜单操作同主键。 */
+    void voidObjs(Long id, String expectedBillType);
 
     /**
      * 作废后的回调

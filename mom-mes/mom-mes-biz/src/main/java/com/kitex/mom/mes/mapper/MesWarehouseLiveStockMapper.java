@@ -31,7 +31,7 @@ public interface MesWarehouseLiveStockMapper extends MomBaseMapper<MesWarehouseL
     /** 读取已锁库存关联的原始签收快照。同批不同件按各自签收 ID 解析，避免逐库存远程查询。 */
     @Select("""
             <script>
-            SELECT id, notice_id, wms_out_detail_id, source_snapshot
+            SELECT id, notice_id, picking_bill_id, wms_out_detail_id, source_snapshot
             FROM mom_mes.mes_material_receipt
             WHERE tenant_id = #{tenant} AND factory_code = #{factory}
               AND operation_type = 'RECEIVE' AND del_flag = '0' AND id IN
@@ -41,7 +41,9 @@ public interface MesWarehouseLiveStockMapper extends MomBaseMapper<MesWarehouseL
     List<MesMaterialReceiptEntity> receiptSources(@Param("tenant") Long tenant, @Param("factory") String factory,
                                                  @Param("ids") Set<Long> receiptIds);
 
-    IPage<MesWarehouseFeedDTO> getPageFeedBack(Page<MesWarehouseFeedDTO> pageParam, @Param("query") MesWarehouseFeedDTO query);
+    /** 按实际组织查询可退库存；按工单筛选时逐原库存返回，保留签收与领料归属。 */
+    IPage<MesWarehouseFeedDTO> getPageFeedBack(Page<MesWarehouseFeedDTO> pageParam,
+            @Param("query") MesWarehouseFeedDTO query, @Param("tenant") Long tenant);
 
     /**
      * 分页查询-线边库原材料

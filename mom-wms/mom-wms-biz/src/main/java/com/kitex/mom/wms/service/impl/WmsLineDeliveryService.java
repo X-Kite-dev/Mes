@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.util.R;
 import com.kitex.common.data.orgFilter.FactoryContextHolder;
+import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.service.MomUser;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.mdm.feign.RemoteFactoryModelService;
@@ -22,6 +23,7 @@ import com.kitex.mom.wms.service.bill.WmsOutBillAccess.Action;
 import com.kitex.mom.wms.service.bill.WmsOutBillAccess.Family;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -311,29 +313,52 @@ public class WmsLineDeliveryService {
     /**
      * 内部证据返回原配送任务目标工位及已到达或经异岗追回的可签收数量。
      */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public WmsLineDeliveryEvidenceDTO evidence(Long outBillDetailId) {
+        WmsLineDeliveryEvidenceDTO result = progress(outBillDetailId);
+        require(Set.of(ARRIVED, EXCEPTION, CLOSED).contains(result.getState()), "物料尚未完成目的工位到达确认");
+        return result;
+    }
+
+    /**
+     * 从同一数据库快照读取原发料行、配送任务与到达数量。MES 仅凭已核实的出库行读取交接信息。
+     * 未到达的任务可供查询，实际签收始终经过 evidence 的到达门禁。
+     */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public WmsLineDeliveryEvidenceDTO progress(Long outBillDetailId) {
+        Long tenant = TenantContextHolder.getTenantId();
         WmsOutBillDetailEntity source = outBillDetailMapper.selectById(outBillDetailId);
-        require(source != null, "WMS生产发料明细不存在");
+        require(tenant != null && tenant > 0 && !TenantContextHolder.getTenantSkip()
+                && !Boolean.TRUE.equals(FactoryContextHolder.getFactorySkip())
+                && source != null && tenant.equals(source.getTenantId()),
+                "当前租户未找到生产发料明细");
+        requireFactory(source.getFactoryCode());
         WmsOutBillEntity bill = outBillMapper.selectById(source.getBillId());
-        require(bill != null && OutBillTypeEnum.PRODUCE_OUT.getCode().equals(bill.getBillType()), "WMS生产发料主单不存在或类型不符");
+        require(bill != null && tenant.equals(bill.getTenantId()) && source.getFactoryCode().equals(bill.getFactoryCode())
+                && OutBillTypeEnum.PRODUCE_OUT.getCode().equals(bill.getBillType()), "生产发料主单组织或类型不符");
         require(Boolean.TRUE.equals(bill.getLineDeliveryRequired()) && bill.getLineDeliveryTaskId() != null,
                 "该新生产发料缺少强制线边配送任务");
         WmsLineDeliveryTaskEntity task = taskMapper.selectById(bill.getLineDeliveryTaskId());
-        require(task != null && Objects.equals(task.getOutBillId(), bill.getId()), "生产发料与线边配送任务关联异常");
+        require(task != null && tenant.equals(task.getTenantId()) && bill.getFactoryCode().equals(task.getFactoryCode())
+                && Objects.equals(task.getOutBillId(), bill.getId()), "生产发料与线边配送任务关联异常");
         List<WmsOutBillDetailEntity> sourceLines = sourceLines(bill.getId(), false);
         require(sourceFingerprint(bill, sourceLines).equals(task.getSourceFingerprint()), "线边配送来源事实已变化");
-        require(Set.of(ARRIVED, EXCEPTION, CLOSED).contains(task.getState()), "物料尚未完成目的工位到达确认");
         WmsLineDeliveryDetailEntity line = detailMapper.selectOne(new LambdaQueryWrapper<WmsLineDeliveryDetailEntity>()
+                .eq(WmsLineDeliveryDetailEntity::getTenantId, tenant)
                 .eq(WmsLineDeliveryDetailEntity::getTaskId, task.getId())
-                .eq(WmsLineDeliveryDetailEntity::getOutBillDetailId, outBillDetailId), false);
-        require(line != null, "线边配送明细来源缺失");
+                .eq(WmsLineDeliveryDetailEntity::getOutBillDetailId, outBillDetailId));
+        require(line != null && Objects.equals(line.getMatCode(), source.getMatCode())
+                && Objects.equals(line.getMatBatch(), source.getMatBatch()) && Objects.equals(line.getMatUnit(), source.getMatUnit())
+                && line.getPlannedNum() != null && line.getPlannedNum().compareTo(qty(source.getMatNum())) == 0,
+                "线边配送行的物料、批次、单位或数量与原出库行不一致");
+        BigDecimal delivered = nz(line.getDeliveredNum());
         BigDecimal recovered = nz(line.getRecoveredNum());
-        return new WmsLineDeliveryEvidenceDTO().setTaskId(task.getId()).setTaskNo(task.getTaskNo()).setState(task.getState())
+        return new WmsLineDeliveryEvidenceDTO()
+                .setTaskId(task.getId()).setTaskNo(task.getTaskNo()).setState(task.getState())
                 .setOutBillId(bill.getId()).setOutBillDetailId(source.getId()).setFactoryCode(bill.getFactoryCode())
-                .setTargetSiteCode(task.getTargetSiteCode())
-                .setMatCode(source.getMatCode()).setPlannedNum(line.getPlannedNum()).setDeliveredNum(nz(line.getDeliveredNum()))
-                .setRecoveredNum(recovered).setReceivableNum(nz(line.getDeliveredNum()).add(recovered))
-                .setSourceFingerprint(task.getSourceFingerprint());
+                .setTargetSiteCode(task.getTargetSiteCode()).setMatCode(source.getMatCode())
+                .setPlannedNum(line.getPlannedNum()).setDeliveredNum(delivered).setRecoveredNum(recovered)
+                .setReceivableNum(delivered.add(recovered)).setSourceFingerprint(task.getSourceFingerprint());
     }
 
     private void markRequired(WmsOutBillEntity bill, Long taskId) {

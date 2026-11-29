@@ -49,8 +49,13 @@ public class MesWrapRecordController {
     @PreAuthorize("@pms.hasPermission('mesWrap:show')")
     public R<IPage<MesWrapRecordEntity>> page(Page<MesWrapRecordEntity> pageParam, MesWrapRecordEntity query) {
         QueryWrapper<MesWrapRecordEntity> autoQueryWrapper = QueryGenerator.initQueryWrapper(query);
-        autoQueryWrapper.lambda().orderByDesc(MesWrapRecordEntity::getCreateTime);
-        return R.ok(service.page(pageParam, autoQueryWrapper));
+        String factory = access.require("read");
+        autoQueryWrapper.lambda().eq(MesWrapRecordEntity::getTenantId, TenantContextHolder.getTenantId())
+                .eq(MesWrapRecordEntity::getFactoryCode, factory)
+                .orderByDesc(MesWrapRecordEntity::getCreateTime, MesWrapRecordEntity::getId);
+        IPage<MesWrapRecordEntity> page = service.page(pageParam, autoQueryWrapper);
+        service.loadBoxReportSources(page.getRecords(), factory);
+        return R.ok(page);
     }
 
     /**
@@ -64,7 +69,8 @@ public class MesWrapRecordController {
     @PreAuthorize("@pms.hasPermission('mesWrap:show')")
     public R<Long> getCount(MesWrapRecordEntity query) {
         QueryWrapper<MesWrapRecordEntity> autoQueryWrapper = QueryGenerator.initQueryWrapper(query);
-        autoQueryWrapper.lambda().orderByDesc(MesWrapRecordEntity::getCreateTime);
+        autoQueryWrapper.lambda().eq(MesWrapRecordEntity::getTenantId, TenantContextHolder.getTenantId())
+                .eq(MesWrapRecordEntity::getFactoryCode, access.require("read"));
         return R.ok(service.count(autoQueryWrapper));
     }
 

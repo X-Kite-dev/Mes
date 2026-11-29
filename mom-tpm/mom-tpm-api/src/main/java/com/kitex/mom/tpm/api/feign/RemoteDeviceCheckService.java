@@ -1,5 +1,8 @@
 package com.kitex.mom.tpm.api.feign;
 
+import com.kitex.common.feign.annotation.InternalCall;
+import com.kitex.mom.tpm.dto.TpmStationPowerObservation;
+import com.kitex.mom.tpm.dto.TpmStationPowerOriginal;
 import com.kitex.common.core.util.R;
 import com.kitex.mom.tpm.Constants;
 import com.kitex.mom.tpm.dto.DeviceChangeMoldDto;
@@ -24,6 +27,21 @@ public interface RemoteDeviceCheckService {
     @GetMapping("/tpmCheckTask/add")
     R<Boolean> addTask(@RequestParam("deviceCode") String deviceCode);
 
+
+    /** 工站原号开机，旧服务不支持本入口时不会退回旧写接口。 */
+    @InternalCall(userTokenRequired = true)
+    @PostMapping("/tpmCheckTask/internal/station-power")
+    R<Map<String, Object>> startStation(@RequestBody DeviceCheckTaskStartDto dto);
+
+    /** MES 补记工站历史时，只读原账号在原工厂已办结的设备、模具点检。 */
+    @InternalCall(userTokenRequired = true)
+    @GetMapping("/tpmCheckTask/internal/station-power/original")
+    R<TpmStationPowerOriginal> stationPowerOriginal(@RequestParam("requestId") String requestId);
+
+    /** 携带原用户令牌，仅读取原开机请求在 MDM 与 TPM 的提交情况。 */
+    @InternalCall(userTokenRequired = true)
+    @GetMapping("/tpmCheckTask/internal/station-power")
+    R<TpmStationPowerObservation> observeStationPower(@RequestParam("requestId") String requestId);
 
     /**
      * 设备点检任务保存 - 开机

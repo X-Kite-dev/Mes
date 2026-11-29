@@ -17,6 +17,8 @@ import com.kitex.common.log.annotation.SysLog;
 import com.kitex.common.query.utils.QueryGenerator;
 import com.kitex.mom.mes.dto.MesWarehouseFeedBirthDTO;
 import com.kitex.mom.mes.dto.MesWarehouseFeedLeftDTO;
+import com.kitex.mom.mes.dto.MesWarehouseFeedUsageDTO;
+import com.kitex.mom.mes.dto.MesWorkOrderFeedDTO;
 import com.kitex.mom.mes.entity.MesWarehouseFeedEntity;
 import com.kitex.mom.mes.service.MesWarehouseFeedBirthService;
 import com.kitex.mom.mes.service.MesWarehouseFeedService;
@@ -52,12 +54,22 @@ public class MesWarehouseFeedController {
     private final MesWarehouseFeedBirthService feedBirths;
     private final MesStartPreparationDrilldownService preparationDrilldown;
 
+	/** 移动端按物料、工单或派工查投料使用进度，支持筛选数量待核的历史记录。 */
+	@Operation(summary = "查询投料使用情况")
+	@GetMapping("/usage/page")
+	@PreAuthorize("@pms.hasPermission('mes_mesWarehouseFeed_view')")
+	public R<IPage<MesWarehouseFeedUsageDTO>> usagePage(@RequestParam(defaultValue = "1") long current,
+			@RequestParam(defaultValue = "10") long size, @RequestParam(defaultValue = "") String keyword,
+			@RequestParam(defaultValue = "") String usageState) {
+		return R.ok(mesWarehouseFeedService.usagePage(new Page<>(current, size), keyword, usageState));
+	}
+
     /** 从工单物料页核对投料原件，物料消耗和退库申请分别按各自的原记录查阅。 */
     @Operation(summary = "按准确生产工单分页读取投料批次")
     @GetMapping("/work-order/page")
     @PreAuthorize("@pms.hasPermission('mes_mesWarehouseFeed_view') && @pms.hasPermission('mesTask:show')")
-    public R<IPage<MesWarehouseFeedEntity>> workOrderPage(Page<MesWarehouseFeedEntity> page, @RequestParam String taskCode) {
-        return R.ok(mesWarehouseFeedService.pageForWorkOrder(page, taskCode));
+    public R<IPage<MesWorkOrderFeedDTO>> workOrderPage(Page<MesWarehouseFeedEntity> page, @RequestParam String taskCode) {
+        return R.ok(mesWarehouseFeedService.workOrderBalances(page, taskCode));
     }
 
     /**
@@ -67,7 +79,7 @@ public class MesWarehouseFeedController {
     @GetMapping("/{id}/birth")
     @PreAuthorize("@pms.hasPermission('mes_mesWarehouseFeed_view')")
     public R<MesWarehouseFeedBirthDTO> birth(@PathVariable("id") Long id) {
-        return R.ok(feedBirths.evidence(id));
+        return R.ok(feedBirths.evidenceWithBalance(id));
     }
 
     /**
@@ -94,8 +106,6 @@ public class MesWarehouseFeedController {
         wrapper.eq(StrUtil.isNotBlank(mesWarehouseFeed.getMatCode()), MesWarehouseFeedEntity::getMatCode, mesWarehouseFeed.getMatCode());
         wrapper.eq(StrUtil.isNotBlank(mesWarehouseFeed.getMatName()), MesWarehouseFeedEntity::getMatName, mesWarehouseFeed.getMatName());
         wrapper.eq(StrUtil.isNotBlank(mesWarehouseFeed.getMatSpec()), MesWarehouseFeedEntity::getMatSpec, mesWarehouseFeed.getMatSpec());
-        // todo 类型 已使用 未使用 部分使用。根据使用投料数量和使用数量计算
-
 
         wrapper.orderByDesc(BaseCore::getCreateTime);
         return R.ok(mesWarehouseFeedService.page(page.toMpPage(), wrapper));

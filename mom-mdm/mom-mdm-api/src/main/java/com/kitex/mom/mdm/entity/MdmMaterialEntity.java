@@ -67,6 +67,10 @@ public class MdmMaterialEntity extends BaseEntity<MdmMaterialEntity> {
     @Schema(description = "基本单位")
     private String basicUnit;
 
+    /** 当前租户工厂物料的成品入库分摊方式，新 APS 工单接单时冻结。 */
+    @Schema(description = "成品入库分摊方式 PROPORTIONAL/WHOLE_IN_ORDER")
+    private String inboundAllocationMode;
+
     /**
      * 分组编码 - 物料所属分组的编码
      */

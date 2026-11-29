@@ -6,21 +6,22 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.util.R;
+import com.kitex.common.data.orgFilter.FactoryContextHolder;
+import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.mom.mes.dto.MesFinishedGoodsReceiptReverseEvent;
 import com.kitex.mom.mes.entity.*;
 import com.kitex.mom.mes.mapper.*;
 import com.kitex.mom.mes.service.MesFinishedGoodsReceiptReverseInboxService;
 import com.kitex.mom.mes.service.MesInboundAllocationService;
-import com.kitex.mom.oms.dto.OmsOrderLifeCycleDTO;
-import com.kitex.mom.oms.enums.OrderLongStateEnum;
 import com.kitex.mom.plan.feign.RemotePlnIssueService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
-import java.util.ArrayList;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
 
@@ -40,35 +41,42 @@ public class MesFinishedGoodsReceiptReverseInboxServiceImpl
     private final MesTaskInWmsReceiptDetailMapper receiptDetailMapper;
     private final MesTaskInWmsReceiptReverseDetailMapper reverseDetailMapper;
     private final MesTaskMapper taskMapper;
-    private final MesApsBatchAllocationMapper allocationMapper;
+    private final MesInboundPlanRelease planRelease;
     private final MesInboundAllocationService allocationLedger;
     private final RemotePlnIssueService planService;
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public MesFinishedGoodsReceiptReverseEvent.Receipt receive(MesFinishedGoodsReceiptReverseEvent event) {
         require(event != null && Objects.equals(event.getFingerprint(), event.calculateFingerprint()),
                 "WMS成品实物红冲事件指纹不一致");
-        MesFinishedGoodsReceiptReverseInboxEntity existing = getOne(
-                new LambdaQueryWrapper<MesFinishedGoodsReceiptReverseInboxEntity>()
-                        .eq(MesFinishedGoodsReceiptReverseInboxEntity::getEventId, event.getEventId()), false);
+        require(Objects.equals(event.getFactoryCode(), currentFactory()), "红冲事件与当前调用工厂不一致");
+        // 两个投递者可能同时没查到回执。取得与正向入库共同的原号锁后再读，后到者返回已提交的原件。
+        receiptMapper.lockRequest(event.getSourceMesInboundRequestId());
+        var existing = receipt(event.getEventId());
         if (existing != null) {
-            require(Objects.equals(existing.getFingerprint(), event.getFingerprint()),
+            require(existing.matches(event),
                     "同一成品实物红冲事件不能覆盖不同事实");
-            return receipt(event.getEventId());
+            return existing;
         }
 
-        receiptMapper.lockRequest(event.getSourceMesInboundRequestId());
         MesTaskInWmsReceiptEntity source = receiptMapper.selectOne(
                 new LambdaQueryWrapper<MesTaskInWmsReceiptEntity>()
+                        .eq(MesTaskInWmsReceiptEntity::getTenantId, TenantContextHolder.getTenantId())
                         .eq(MesTaskInWmsReceiptEntity::getRequestId, event.getSourceMesInboundRequestId())
                         .eq(MesTaskInWmsReceiptEntity::getFactoryCode, event.getFactoryCode())
                         .last("FOR UPDATE"), false);
         require(source != null, "WMS红冲没有对应的MES成品入库永久回执");
         require(Objects.equals(source.getRequestFingerprint(), event.getSourceRequestFingerprint()),
                 "WMS通知冻结的MES入库命令指纹与原回执不一致");
+        require(source.getVoidNoticeId() == null, "未收货已作废的通知不能办理实物红冲");
         BigDecimal receiptQuantity = zero(source.getInStockQuantity());
         BigDecimal alreadyReversed = zero(source.getReversedQuantity());
+        // 原通知的前件未到或尚待 PLAN 确认时，后件留在 WMS 原投递箱续投。
+        if (event.getVersion() >= 3) {
+            require(alreadyReversed.compareTo(event.getPreviousReversedQuantity()) == 0,
+                    "原通知前序红冲尚未核平，请先恢复上一笔 MES 回执");
+        }
         BigDecimal remainingReceipt = receiptQuantity.subtract(alreadyReversed);
         require(receiptQuantity.signum() > 0 && alreadyReversed.signum() >= 0
                         && remainingReceipt.signum() >= 0,
@@ -81,18 +89,8 @@ public class MesFinishedGoodsReceiptReverseInboxServiceImpl
                 .eq(MesTaskEntity::getFactoryCode, event.getFactoryCode()).last("FOR UPDATE"), false);
         require(task != null && Objects.equals(task.getCode(), source.getMesTaskCode()),
                 "MES成品入库回执对应生产工单不存在或归属漂移");
-        List<MesTaskInWmsReceiptDetailEntity> active = allocationLedger.activeByTask(
-                task.getCode(), task.getFactoryCode(), true);
-        List<MesTaskInWmsReceiptDetailEntity> sourceDetails = active.stream()
-                .filter(item -> Objects.equals(item.getReceiptId(), source.getId())).toList();
-        BigDecimal allocated = sourceDetails.stream()
-                .map(MesTaskInWmsReceiptDetailEntity::getAllocatedQuantity)
-                .filter(Objects::nonNull).reduce(BigDecimal.ZERO, BigDecimal::add);
-        require(!sourceDetails.isEmpty() && allocated.compareTo(remainingReceipt) == 0
-                        && allocated.compareTo(event.getReverseQuantity()) >= 0,
-                "原MES成品入库剩余报工来源与回执净额不守恒，禁止形成伪红冲链路");
-        List<ReverseAllocation> reverseAllocations = allocateReverseSource(
-                sourceDetails, event.getReverseQuantity());
+        MesBatchInboundAllocation.mode(task).checkQuantity(event.getReverseQuantity());
+        var reverseAllocations = releases(source, event.getReverseQuantity(), event.getStockLines(), true);
 
         BigDecimal inStock = zero(task.getInStockNum());
         require(inStock.compareTo(event.getReverseQuantity()) >= 0, "生产工单当前已入库量不足以红冲");
@@ -101,7 +99,8 @@ public class MesFinishedGoodsReceiptReverseInboxServiceImpl
         task.setUnInStockNum(zero(task.getUnInStockNum()).add(event.getReverseQuantity()));
         require(taskMapper.updateById(task) == 1, "MES生产工单成品入库数量回冲失败");
 
-        LocalDateTime accepted = LocalDateTime.now();
+        // 永久回执的 JSON 保存到毫秒，首次确认与重复投递返回同一受理时刻。
+        LocalDateTime accepted = LocalDateTime.now().truncatedTo(ChronoUnit.MILLIS);
         MesFinishedGoodsReceiptReverseEvent.Receipt response = new MesFinishedGoodsReceiptReverseEvent.Receipt()
                 .setEventId(event.getEventId()).setFingerprint(event.getFingerprint())
                 .setCorrectionId(event.getCorrectionId()).setWmsNoticeId(event.getWmsNoticeId())
@@ -118,7 +117,7 @@ public class MesFinishedGoodsReceiptReverseInboxServiceImpl
                 .setReceiptJson(JSONUtil.toJsonStr(response)).setAcceptedTime(accepted)
                 .setFactoryCode(event.getFactoryCode());
         require(save(inbox), "MES成品实物红冲永久回执保存失败");
-        for (ReverseAllocation allocation : reverseAllocations) {
+        for (var allocation : reverseAllocations) {
             MesTaskInWmsReceiptDetailEntity detail = allocation.detail();
             require(reverseDetailMapper.insert(new MesTaskInWmsReceiptReverseDetailEntity()
                     .setInboxId(inbox.getId()).setReceiptId(source.getId()).setReceiptDetailId(detail.getId())
@@ -134,78 +133,63 @@ public class MesFinishedGoodsReceiptReverseInboxServiceImpl
         return response;
     }
 
-    /**
-     * 按原报工来源稳定FIFO释放剩余净额，不根据物料或时间猜测新的来源。
-     */
-    private List<ReverseAllocation> allocateReverseSource(
-            List<MesTaskInWmsReceiptDetailEntity> sourceDetails, BigDecimal quantity) {
-        BigDecimal remaining = quantity;
-        List<ReverseAllocation> result = new ArrayList<>();
-        for (MesTaskInWmsReceiptDetailEntity detail : sourceDetails) {
-            if (remaining.signum() == 0) break;
-            BigDecimal available = zero(detail.getAllocatedQuantity());
-            BigDecimal reversed = available.min(remaining);
-            if (reversed.signum() > 0) {
-                result.add(new ReverseAllocation(detail, reversed));
-                remaining = remaining.subtract(reversed);
-            }
-        }
-        require(remaining.signum() == 0, "MES原报工来源剩余数量不足以承接本次红冲");
-        return result;
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public void checkSources(MesFinishedGoodsReceiptReverseEvent.SourceCheck check) {
+        require(check != null && Objects.equals(currentFactory(), check.getFactoryCode())
+                        && StrUtil.isNotBlank(check.getRequestId()) && StrUtil.isNotBlank(check.getFingerprint()),
+                "请按当前工厂和 MES 原入库申请核对红冲");
+        MesFinishedGoodsReceiptReverseEvent.validateStockLines(check.getStockLines(), check.getQuantity());
+        var receipt = receiptMapper.selectOne(new LambdaQueryWrapper<MesTaskInWmsReceiptEntity>()
+                .eq(MesTaskInWmsReceiptEntity::getTenantId, TenantContextHolder.getTenantId())
+                .eq(MesTaskInWmsReceiptEntity::getFactoryCode, check.getFactoryCode())
+                .eq(MesTaskInWmsReceiptEntity::getRequestId, check.getRequestId()));
+        require(receipt != null && receipt.getVoidNoticeId() == null
+                        && Objects.equals(receipt.getRequestFingerprint(), check.getFingerprint()),
+                "红冲未能核对原工厂的有效 MES 成品入库回执");
+        require(check.getPreviousQuantity() != null
+                        && zero(receipt.getReversedQuantity()).compareTo(check.getPreviousQuantity()) == 0,
+                "原通知前序红冲尚未核平，请先恢复上一笔 MES 回执");
+        var task = taskMapper.selectOne(new LambdaQueryWrapper<MesTaskEntity>()
+                .eq(MesTaskEntity::getId, receipt.getMesTaskId())
+                .eq(MesTaskEntity::getTenantId, receipt.getTenantId())
+                .eq(MesTaskEntity::getFactoryCode, receipt.getFactoryCode())
+                .eq(MesTaskEntity::getCode, receipt.getMesTaskCode()));
+        require(task != null, "红冲未能核对原工单的入库分摊方式");
+        MesBatchInboundAllocation.mode(task).checkQuantity(check.getQuantity());
+        releases(receipt, check.getQuantity(), check.getStockLines(), false);
     }
 
-    private void reversePlan(MesTaskEntity task, MesTaskInWmsReceiptEntity source,
-                             MesFinishedGoodsReceiptReverseEvent event) {
-        if (StrUtil.isBlank(task.getPlanNo())) return;
-        List<MesApsBatchAllocationEntity> allocations = StrUtil.isBlank(task.getApsBatchNo()) ? List.of()
-                : allocationMapper.selectList(new LambdaQueryWrapper<MesApsBatchAllocationEntity>()
-                .eq(MesApsBatchAllocationEntity::getMesTaskId, task.getId())
-                .orderByAsc(MesApsBatchAllocationEntity::getAllocationSeq).last("FOR UPDATE"));
-        List<OmsOrderLifeCycleDTO> callbacks = new ArrayList<>();
-        if (allocations.isEmpty()) {
-            callbacks.add(callback(task, task.getPlanNo(), null, event,
-                    event.getReverseQuantity().negate()));
-        } else {
-            BigDecimal oldTotal = allocations.stream().map(item -> zero(item.getInStockQuantity()))
-                    .reduce(BigDecimal.ZERO, BigDecimal::add);
-            require(oldTotal.compareTo(event.getReverseQuantity()) >= 0,
-                    "APS批次累计入库量不足以执行成品实物红冲");
-            BigDecimal remaining = event.getReverseQuantity();
-            for (int index = allocations.size() - 1; index >= 0 && remaining.signum() > 0; index--) {
-                MesApsBatchAllocationEntity allocation = allocations.get(index);
-                BigDecimal old = zero(allocation.getInStockQuantity());
-                BigDecimal reversed = old.min(remaining);
-                if (reversed.signum() == 0) continue;
-                BigDecimal target = old.subtract(reversed);
-                BigDecimal delta = reversed.negate();
-                allocation.setInStockQuantity(target);
-                require(allocationMapper.updateById(allocation) == 1, "APS批次入库分摊回冲失败");
-                callbacks.add(callback(task, allocation.getIssueNo(), allocation.getIssueId(), event, delta));
-                remaining = remaining.subtract(reversed);
-            }
-            require(remaining.signum() == 0, "APS批次累计入库量分配不足以执行本次红冲");
+    /** 提交前只读检查与收件事务使用相同分配规则；正式收件在原工单锁内重查净余额。 */
+    private List<MesReceiptReverseAllocation.Release> releases(MesTaskInWmsReceiptEntity receipt,
+            BigDecimal quantity, List<MesFinishedGoodsReceiptReverseEvent.StockLine> lines, boolean lock) {
+        var active = allocationLedger.activeByTask(receipt.getMesTaskCode(), receipt.getFactoryCode(), lock).stream()
+                .filter(item -> Objects.equals(item.getReceiptId(), receipt.getId()))
+                .toList();
+        BigDecimal occupied = active.stream().map(MesTaskInWmsReceiptDetailEntity::getAllocatedQuantity)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal remaining = zero(receipt.getInStockQuantity()).subtract(zero(receipt.getReversedQuantity()));
+        require(!active.isEmpty() && occupied.compareTo(remaining) == 0 && occupied.compareTo(quantity) >= 0,
+                "原 MES 成品入库剩余报工来源与回执净额不守恒或可红冲数量不足");
+        // 整笔剩余量全部退清且仓库没有条码时，各报工必须释放全部余额，历史缺码也能唯一核算。
+        if (lines == null || (occupied.compareTo(quantity) == 0
+                && lines.stream().allMatch(line -> line.getBarcode() == null))) {
+            return MesReceiptReverseAllocation.byQuantity(active, quantity);
         }
+        var origins = receiptDetailMapper.reverseOrigins(TenantContextHolder.getTenantId(), receipt.getFactoryCode(),
+                receipt.getId(), receipt.getMesTaskCode());
+        return MesReceiptReverseAllocation.byStock(origins, active, lines, quantity);
+    }
+
+    /** 普通单按原计划回冲，APS 批次仅从本次入库回执的冻结份额回冲，回调按事件与计划永久防重。 */
+    private void reversePlan(MesTaskEntity task, MesTaskInWmsReceiptEntity receipt,
+            MesFinishedGoodsReceiptReverseEvent event) {
+        var source = new MesInboundPlanRelease.Origin("MES:IN_WMS_REVERSE:", event.getEventId(),
+                event.getSourceMesInboundRequestId(), "WMS成品实物红冲已批准", event.getReason());
+        var callbacks = planRelease.allocate(task, receipt, event.getReverseQuantity(), source);
         R<Boolean> result = callbacks.isEmpty() ? R.ok(Boolean.TRUE) : planService.edit(callbacks);
         require(result != null && result.isOk() && Boolean.TRUE.equals(result.getData()),
                 "PLAN未确认成品入库负向回写");
-    }
-
-    private OmsOrderLifeCycleDTO callback(MesTaskEntity task, String issueNo, Long issueId,
-                                          MesFinishedGoodsReceiptReverseEvent event, BigDecimal delta) {
-        OmsOrderLifeCycleDTO result = new OmsOrderLifeCycleDTO();
-        String requestId = "MES:IN_WMS_REVERSE:" + event.getEventId() + ":"
-                + Objects.requireNonNullElse(issueId, issueNo);
-        require(requestId.length() <= 200, "PLAN红冲回调永久请求号长度超过200");
-        result.setRequestId(requestId);
-        result.setNo(issueNo);
-        result.setProductCode(task.getMatCode());
-        result.setType("mes");
-        result.setStatus(OrderLongStateEnum.WAREHOUSE.getCode());
-        result.setFinishNum(delta);
-        result.setContent("WMS成品实物红冲已批准，MES入库回执=" + event.getSourceMesInboundRequestId()
-                + "，本次来源计划回冲=" + delta.abs().stripTrailingZeros().toPlainString()
-                + "，原因=" + event.getReason());
-        return result;
     }
 
     @Override
@@ -214,13 +198,22 @@ public class MesFinishedGoodsReceiptReverseInboxServiceImpl
         require(StrUtil.isNotBlank(eventId) && eventId.length() <= 100, "成品实物红冲事件号为空或过长");
         MesFinishedGoodsReceiptReverseInboxEntity row = getOne(
                 new LambdaQueryWrapper<MesFinishedGoodsReceiptReverseInboxEntity>()
+                        .eq(MesFinishedGoodsReceiptReverseInboxEntity::getTenantId, TenantContextHolder.getTenantId())
+                        .eq(MesFinishedGoodsReceiptReverseInboxEntity::getFactoryCode, currentFactory())
                         .eq(MesFinishedGoodsReceiptReverseInboxEntity::getEventId, eventId), false);
-        if (row == null) return null;
+        if (row == null) {
+            return null;
+        }
         MesFinishedGoodsReceiptReverseEvent.Receipt result = JSONUtil.toBean(
                 row.getReceiptJson(), MesFinishedGoodsReceiptReverseEvent.Receipt.class);
         require(result != null && Objects.equals(result.getEventId(), row.getEventId())
                         && Objects.equals(result.getFingerprint(), row.getFingerprint())
                         && Objects.equals(result.getCorrectionId(), row.getCorrectionId())
+                        && Objects.equals(result.getWmsNoticeId(), row.getWmsNoticeId())
+                        && Objects.equals(result.getFactoryCode(), row.getFactoryCode())
+                        && Objects.equals(result.getMesTaskId(), row.getMesTaskId())
+                        && result.getReversedQuantity() != null && row.getReversedQuantity() != null
+                        && result.getReversedQuantity().compareTo(row.getReversedQuantity()) == 0
                         && Objects.equals(result.getSourceMesInboundRequestId(), row.getSourceMesInboundRequestId())
                         && Objects.equals(result.getMesReceiptId(), row.getMesReceiptId())
                         && result.getAcceptedTime() != null,
@@ -228,14 +221,23 @@ public class MesFinishedGoodsReceiptReverseInboxServiceImpl
         return result;
     }
 
+    /** 后台投递继承原仓库事件的租户和工厂，按同一组织读写永久回执。 */
+    private String currentFactory() {
+        Long tenant = TenantContextHolder.getTenantId();
+        String factory = FactoryContextHolder.getFactoryCode();
+        require(tenant != null && tenant > 0 && !Boolean.TRUE.equals(TenantContextHolder.getTenantSkip())
+                && StrUtil.isNotBlank(factory), "红冲回写缺少实际租户或工厂");
+        return factory;
+    }
+
     private BigDecimal zero(BigDecimal value) {
         return value == null ? BigDecimal.ZERO : value;
     }
 
     private void require(boolean value, String message) {
-        if (!value) throw new CheckedException(message);
+        if (!value) {
+            throw new CheckedException(message);
+        }
     }
 
-    private record ReverseAllocation(MesTaskInWmsReceiptDetailEntity detail, BigDecimal quantity) {
-    }
 }

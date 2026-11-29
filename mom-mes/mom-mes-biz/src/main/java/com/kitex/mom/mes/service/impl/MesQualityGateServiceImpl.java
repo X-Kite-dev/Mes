@@ -10,6 +10,7 @@ import com.kitex.common.core.util.R;
 import com.kitex.common.data.orgFilter.FactoryContextHolder;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.mom.mdm.feign.RemoteClassesService;
+import com.kitex.mom.mes.support.MesInspectionLotQuantity;
 import com.kitex.mom.mes.batch.BatchGenerator;
 import com.kitex.mom.mes.batch.BatchGeneratorService;
 import com.kitex.mom.mes.dto.MesQualityGateDecision;
@@ -1048,7 +1049,7 @@ public class MesQualityGateServiceImpl implements MesQualityGateService {
                         .setSourceTaskCode(produceTask.getCode())
                         .setSourceRequestId(requestId)
                         .setLabelType(labelType)
-                        .setNum(Math.max(1, produceTask.getNoticeNum().intValue()))
+                        .setNum(MesInspectionLotQuantity.exact(produceTask.getNoticeNum()))
                         .setBatchNo(batchNo)
                         .setMatCode(produceTask.getMatCode())
                         .setMatName(produceTask.getMatName())

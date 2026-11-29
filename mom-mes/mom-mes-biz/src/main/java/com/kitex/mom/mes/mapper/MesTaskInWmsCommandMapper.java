@@ -24,6 +24,25 @@ public interface MesTaskInWmsCommandMapper extends MomBaseMapper<MesTaskInWmsCom
     @Select("SELECT * FROM \"mom_mes\".mes_task_in_wms_command WHERE tenant_id=#{tenant} AND request_id=#{request}")
     MesTaskInWmsCommandEntity original(@Param("tenant") Long tenant, @Param("request") String request);
 
+    /** 原工单已开始发送但尚无 MES 成功回执。此时仓库可能已建单，不能按零占用拆箱。 */
+    @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+    @Select("""
+            SELECT EXISTS (
+                SELECT 1 FROM mom_mes.mes_task_in_wms_command c
+                WHERE c.tenant_id = #{tenant} AND c.factory_code = #{factory}
+                  AND c.status = 'OUTBOUND_STARTED'
+                  AND CAST(c.command_snapshot AS jsonb) ->> 'id' = CAST(#{taskId} AS text)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM mom_mes.mes_task_in_wms_receipt r
+                      WHERE r.tenant_id = c.tenant_id AND r.factory_code = c.factory_code
+                        AND r.request_id = c.request_id AND r.mes_task_id = #{taskId}
+                        AND r.del_flag = '0'
+                  )
+            )
+            """)
+    boolean hasUnconfirmedOutbound(@Param("tenant") Long tenant, @Param("factory") String factory,
+            @Param("taskId") Long taskId);
+
     /**
      * 与原inWms业务共用锁域；登记/取消不等待正在执行的业务事务。
      */

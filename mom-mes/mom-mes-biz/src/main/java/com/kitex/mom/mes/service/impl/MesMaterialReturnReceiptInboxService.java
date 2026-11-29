@@ -63,6 +63,14 @@ public class MesMaterialReturnReceiptInboxService {
         require(request != null && "V2".equals(request.getWorkflowVersion()) && "APPROVED".equals(request.getStatus()),
                 "WMS实收事件没有对应的已批准生产退料申请");
         require(Objects.equals(request.getFactoryCode(), event.getFactoryCode()), "WMS实收事件与MES退料申请工厂不一致");
+        require(Boolean.TRUE.equals(request.getWholePiece()) == Integer.valueOf(2).equals(event.getVersion())
+                        && (!Boolean.TRUE.equals(request.getWholePiece())
+                        || Objects.equals(request.getReturnBarcode(), event.getExpectedPieceBarcode())),
+                "仓库回执与原单件退料合同不一致");
+        require(request.getReceivedPieceFlowId() == null
+                        || Objects.equals(request.getReceivedPieceFlowId(), event.getReceivedPieceFlowId()),
+                "同一原件不能更换已记账的仓储实收流水");
+        request.setReceivedPieceBarcode(event.getReceivedPieceBarcode()).setReceivedPieceFlowId(event.getReceivedPieceFlowId());
         require(request.getWmsNoticeId() == null || Objects.equals(request.getWmsNoticeId(), event.getWmsNoticeId()),
                 "MES退料申请不能切换原WMS实收通知");
         require(request.getNum() != null && request.getNum().compareTo(event.getExpectedQuantity()) == 0,
@@ -105,7 +113,8 @@ public class MesMaterialReturnReceiptInboxService {
                 .setCumulativeReceivedQuantity(event.getCumulativeReceivedQuantity())
                 .setShortageQuantity(event.getShortageQuantity()).setOverageQuantity(event.getOverageQuantity())
                 .setReceiptStatus(event.getReceiptStatus()).setReadinessFeedbackStatus(readiness)
-                .setAcceptedTime(acceptedTime);
+                .setAcceptedTime(acceptedTime).setReceivedPieceBarcode(event.getReceivedPieceBarcode())
+                .setReceivedPieceFlowId(event.getReceivedPieceFlowId());
         require(inboxMapper.insert(new MesMaterialReturnReceiptInboxEntity()
                 .setEventId(event.getEventId()).setReturnRequestId(request.getId())
                 .setWmsNoticeId(event.getWmsNoticeId()).setWmsInBillId(event.getWmsInBillId())

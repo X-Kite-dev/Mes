@@ -216,6 +216,22 @@ public class MesTaskController {
         return R.ok(service.previewInWmsSource(mesTaskInWmsDTO));
     }
 
+    /** 为完工入库表单计算可填数量。提交时仍按原来源指纹核对。 */
+    @Operation(summary = "按末序报工可用余额预览成品入库")
+    @GetMapping("/inWms/available-preview/{taskId}")
+    @PreAuthorize("@pms.hasPermission('mesTask:update')")
+    public R<MesTaskInWmsSourceDTO> previewAvailableInWms(@PathVariable("taskId") Long taskId) {
+        return R.ok(service.previewAvailableInWms(taskId));
+    }
+
+    /** 报工查看岗位只核对本笔原件的数量，仓库原通知和入库提交分别沿用各自权限。 */
+    @Operation(summary = "查询单笔末序报工的可入库余额")
+    @GetMapping("/inWms/report-balance/{reportId}")
+    @PreAuthorize("@pms.hasPermission('mesTaskReport:show')")
+    public R<MesReportInboundBalance> reportInboundBalance(@PathVariable Long reportId) {
+        return R.ok(service.reportInboundBalance(reportId));
+    }
+
     /**
      * 根据生产订单号查询生产工单最后一道工序的报工记录
      *

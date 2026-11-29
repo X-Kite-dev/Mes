@@ -1,6 +1,7 @@
 package com.kitex.mom.wms.api.feign;
 
 import com.kitex.common.core.util.R;
+import com.kitex.common.feign.annotation.InternalCall;
 import com.kitex.mom.wms.Constants;
 import com.kitex.mom.wms.entity.WmsInNoticeEntity;
 import org.springframework.cloud.openfeign.FeignClient;
@@ -16,7 +17,13 @@ public interface RemoteProductInNoticeService {
     /**
      * 新增入库通知单
      */
-    @PostMapping("/product/inNotice/addInNotice")
+    @InternalCall
+    @PostMapping("/product/inNotice/internal/fromMes")
     R<Boolean> save(@RequestBody WmsInNoticeEntity wmsInNotice);
+
+    /** 按原 MES 请求号和完整通知明细核对仓库收件，返回 false 表示未找到原件。 */
+    @InternalCall
+    @PostMapping("/product/inNotice/internal/fromMes/confirm-original")
+    R<Boolean> confirmOriginal(@RequestBody WmsInNoticeEntity notice);
 
 }

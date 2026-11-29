@@ -5,6 +5,7 @@ import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.mom.mes.entity.MesTaskEntity;
 import com.kitex.mom.mes.mapper.MesManualTaskMapper;
 import com.kitex.mom.mes.mapper.MesTaskCommandMapper;
+import com.kitex.mom.mes.mapper.MesTaskInWmsCommandMapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
@@ -30,6 +31,7 @@ public class MesTaskCommandGuard {
 	private final MesInspectionRevisionHold hold;
 	private final MesTaskCommandMapper mapper;
 	private final MesManualTaskMapper manual;
+	private final MesTaskInWmsCommandMapper inboundCommands;
 
 	/**
 	 * 详情核对只使用当前实名读取工厂、租户和准确ID，不把列表对象当成授权。
@@ -40,6 +42,25 @@ public class MesTaskCommandGuard {
 		MesTaskEntity task = mapper.observe(TenantContextHolder.getTenantId(), factory, id);
 		require(task != null, "当前租户工厂未找到生产工单");
 		return task;
+	}
+
+	/**
+	 * 入库预览在只读快照内检查原工单的质量保全。提交仍须取得根锁并重新核验。
+	 * @param task 已按当前租户和有权读取的实际工厂查出的原工单
+	 */
+	public void requireInboundPreviewOpen(MesTaskEntity task) {
+		String reason = inboundPreviewRestriction(task);
+		if (reason != null) {
+			throw new CheckedException(reason);
+		}
+	}
+
+	/** 保全或出站结果未知时仍可核对已入账的数量，可申请量等待原回执。 */
+	public String inboundPreviewRestriction(MesTaskEntity task) {
+		if (inboundCommands.hasUnconfirmedOutbound(task.getTenantId(), task.getFactoryCode(), task.getId())) {
+			return "工单有已发仓但尚未确认的入库申请，请先按原申请号核账";
+		}
+		return hold.held(task.getCode()) ? "生产工单正在进行质检修订或放行退回保全，暂不能申请成品入库" : null;
 	}
 
 	/**

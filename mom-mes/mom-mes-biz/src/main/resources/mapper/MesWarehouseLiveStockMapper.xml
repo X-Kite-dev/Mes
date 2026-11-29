@@ -6,12 +6,11 @@
     <select id="getPageFeedBack" resultType="com.kitex.mom.mes.dto.MesWarehouseFeedDTO">
         SELECT
         stock.bill_no,
-        (SELECT MAX(picking.task_code)
-        FROM mes_warehouse_picking_bill picking
-        WHERE picking.bill_no = stock.bill_no
-        AND picking.factory_code = stock.factory_code
-        AND picking.tenant_id IS NOT DISTINCT FROM stock.tenant_id
-        AND picking.del_flag = '0') AS task_code,
+        CASE WHEN COUNT(picking.id) = COUNT(*) AND MIN(picking.id) = MAX(picking.id)
+            THEN MAX(picking.task_code) END AS task_code,
+        <if test="query.taskCode != null and query.taskCode != ''">
+            stock.id AS source_stock_id, stock.mat_barcode AS return_barcode,
+        </if>
         stock.mat_code,
         stock.reservation_no,
         stock.requirement_mat_code,
@@ -31,25 +30,30 @@
         SUM(stock.num) AS num,
         MAX(stock.judge_status) AS judge_status,
         MAX(stock.factory_code) AS factory_code
-        FROM
-        mes_warehouse_live_stock stock
+        FROM mes_warehouse_live_stock stock
+        LEFT JOIN mes_material_receipt receipt
+            ON receipt.id = stock.material_receipt_id AND receipt.tenant_id = stock.tenant_id
+            AND receipt.factory_code = stock.factory_code AND receipt.operation_type = 'RECEIVE' AND receipt.del_flag = '0'
+        LEFT JOIN (
+            SELECT tenant_id, factory_code, bill_no, MIN(id) AS id
+            FROM mes_warehouse_picking_bill
+            WHERE tenant_id = #{tenant} AND factory_code = #{query.factoryCode} AND del_flag = '0'
+            GROUP BY tenant_id, factory_code, bill_no HAVING COUNT(*) = 1
+        ) legacy ON stock.material_receipt_id IS NULL AND legacy.bill_no = stock.bill_no
+            AND legacy.tenant_id = stock.tenant_id AND legacy.factory_code = stock.factory_code
+        LEFT JOIN mes_warehouse_picking_bill picking
+            ON picking.id = COALESCE(receipt.picking_bill_id, legacy.id) AND picking.bill_no = stock.bill_no
+            AND picking.tenant_id = stock.tenant_id AND picking.factory_code = stock.factory_code AND picking.del_flag = '0'
         <where>
             stock.mat_detail_type = 'RAW'
             AND stock.del_flag = '0'
+            AND stock.tenant_id = #{tenant}
             AND stock.factory_code = #{query.factoryCode}
             <if test="query.billNo != '' and query.billNo != null ">
                 AND stock.bill_no LIKE CONCAT('%', #{query.billNo}, '%')
             </if>
             <if test="query.taskCode != '' and query.taskCode != null ">
-                AND EXISTS (
-                SELECT 1
-                FROM mes_warehouse_picking_bill picking
-                WHERE picking.bill_no = stock.bill_no
-                AND picking.factory_code = stock.factory_code
-                AND picking.tenant_id IS NOT DISTINCT FROM stock.tenant_id
                 AND picking.task_code = #{query.taskCode}
-                AND picking.del_flag = '0'
-                )
             </if>
             <if test="query.matName != '' and query.matName != null ">
                 AND stock.mat_name LIKE CONCAT('%', #{query.matName}, '%')
@@ -77,8 +81,13 @@
         stock.warehouse_code,
         stock.site_code,
         stock.mat_batch
+        <!-- 按工单筛选时可直接申请所选原库存行，预览不会再并入同号领料的其他工单。 -->
+        <if test="query.taskCode != null and query.taskCode != ''">
+            , stock.id, stock.mat_barcode
+        </if>
         HAVING
         SUM(stock.num) > 0
+        ORDER BY MIN(stock.id)
     </select>
     <select id="getWmsLiveStockPageByMatRaw"
             resultType="com.kitex.mom.mes.vo.MesWarehouseLiveStockVO">

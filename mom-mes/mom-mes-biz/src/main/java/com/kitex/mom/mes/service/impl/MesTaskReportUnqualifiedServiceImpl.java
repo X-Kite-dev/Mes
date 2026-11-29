@@ -75,7 +75,7 @@ public class MesTaskReportUnqualifiedServiceImpl
                 && Objects.equals(factory, arrange.getFactoryCode())
                 && Objects.equals(TenantContextHolder.getTenantId(), arrange.getTenantId()), "只能采集当前工厂真实新不良来源");
         // 不良也是实际生产事实：不能借NG入口跳过原节点或逐标识前序；原号恢复在调用前处理。
-        var node = reportNodeGate.validate(arrange, mode, report.getTransferCode(), false);
+        var node = reportNodeGate.validate(arrange, mode, report.getTransferCode(), false, report.getUnqualifiedNum());
         if (mode == ReportModeEnum.TRANSFER_CARD) {
             travelerQuantities.requireAvailable(arrange, node.predecessors(), report.getTransferCode(),
                     report.getUnqualifiedNum());

@@ -7,6 +7,8 @@ import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.jackson.MomJavaTimeModule;
 import com.kitex.common.data.orgFilter.FactoryContextHolder;
 import com.kitex.common.data.tenant.TenantContextHolder;
+import com.kitex.mom.qms.dto.inspection.QmsProcedureReturnContract;
+import com.kitex.mom.mes.dto.MesQualityGateDecision;
 import com.kitex.mom.mes.entity.MesInspectionEventApplicationEntity;
 import com.kitex.mom.mes.entity.MesInspectionEventInboxEntity;
 import com.kitex.mom.mes.entity.MesInspectionEventStateEntity;
@@ -76,7 +78,12 @@ public class MesInspectionEventApplicationWorker {
             return false;
         var process = sources.parent(observed.getProduceTaskCode());
         var root = sources.root(process);
-        taskLock.lock(root.getCode());
+        Long heldRequest = null;
+        if (appliedTime == null) {
+            heldRequest = taskLock.lockForInspectionApplication(root.getCode(), recordId);
+        } else {
+            taskLock.lock(root.getCode());
+        }
         require(
                 states.lockRoot(tenant, factory, root.getCode()).equals(List.of(root.getId())),
                 "正式应用根工单已变化");
@@ -153,15 +160,36 @@ public class MesInspectionEventApplicationWorker {
         require(
                 appCount == state.getLastSequence() && appBytes >= 0 && appBytes <= 33554432L,
                 "应用账完整范围或容量不一致");
-        var decision = quantities.reconcileEvent(process.getCode(), recordId, event.getId(), time);
+        boolean returning = QmsProcedureReturnContract.ACTION.equals(event.getEventType());
+        require(returning ? event.getId().equals(heldRequest) : heldRequest == null,
+                "保全期间只能确认本申请已入账的实物退回");
+        MesQualityGateDecision decision;
+        if (returning) {
+            // 实物与原报工已在 433 同事务减量。此处只登记质检新余额，普通数量协调会重复处理下游。
+            projection.attach(record, candidate);
+            decision = new MesQualityGateDecision().setAllowed(false).setPassed(false).setGateMode("BLOCK")
+                    .setPhase("DISP_RETURN").setMessage("已核对实物退回，工单等待解除保全")
+                    .setItems(List.of(projection.item(record, candidate.task())));
+        } else {
+            decision = quantities.reconcileEvent(process.getCode(), recordId, event.getId(), time);
+        }
+        long stockEffects = states.stockEffectCount(tenant, factory, event.getId());
+        require(!returning || stockEffects == 0, "退回确认不能新增库存转换");
         Map<String, Object> envelope = new TreeMap<>();
         envelope.put("schemaVersion", 1);
         envelope.put("eventId", event.getId().toString());
         envelope.put("genRecordId", recordId.toString());
         envelope.put("eventFingerprint", event.getFingerprint());
         envelope.put("decision", decision);
+        // 与实际报工、库存转换及应用回执同事务提交。零表示核过无转换，历史缺项表示未知。
+        envelope.put("stockEffectCount", stockEffects);
         String raw;
         try {
+            if (returning) {
+                var packet = JSON.readTree(event.getPayload());
+                envelope.put("mesPostingFingerprint", packet.get("mesPostingFingerprint").textValue());
+                envelope.put("receiptId", packet.get("receiptId").textValue());
+            }
             raw = JSON.writeValueAsString(envelope);
         } catch (Exception bad) {
             throw new CheckedException("应用决策原件无法生成", bad);
@@ -185,7 +213,7 @@ public class MesInspectionEventApplicationWorker {
                         .setDecisionFingerprint(MesInspectionEventProjection.hash(raw))
                         .setAppliedAt(time);
         require(states.append(receipt) == 1, "正式应用回执未保存，已整体回滚");
-        var evidence = projection.resolve(record, true, recordId, event.getId(), time);
+        var evidence = returning ? candidate : projection.resolve(record, true, recordId, event.getId(), time);
         projection.attach(record, evidence);
         require(
                 states.project(tenant, factory, projection.item(record, evidence.task())) == 1,

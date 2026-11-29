@@ -39,6 +39,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.stream.Collectors;
 
 /**
  * 线边余料受控退库。
@@ -250,8 +251,7 @@ public class MesWarehouseStockFeedJudgeServiceImpl
         MesWarehouseStockFeedJudgeEntity request = request(id, factory, false);
         MesWarehouseFeedDTO.Evidence current = null;
         if ("V2".equals(request.getWorkflowVersion())) {
-            EvidenceSnapshot snapshot = evidence(sourceOf(request), factory,
-                    "SUBMITTED".equals(request.getStatus()) ? request.getCode() : null, false);
+            EvidenceSnapshot snapshot = evidence(sourceOf(request), factory, request, false);
             current = toEvidence(snapshot, activeRequest(snapshot.source(), factory, false), snapshot.blockers());
         }
         List<MesMaterialReturnOperationEntity> operations = operationMapper.selectList(
@@ -264,6 +264,18 @@ public class MesWarehouseStockFeedJudgeServiceImpl
                 .setOperations(operations);
     }
 
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public IPage<MesWarehouseFeedDTO.OutboundLine> outboundLines(Long requestId, long current, long size) {
+        String factory = factoryAccess.require("read");
+        require(current >= 1 && size >= 1 && size <= 100 && current <= Integer.MAX_VALUE,
+                "请选择有效页码，每页可核对 1 至 100 条退料流水");
+        MesWarehouseStockFeedJudgeEntity request = request(requestId, factory, false);
+        return inoutMapper.pageReturnOutbounds(new Page<>(current, size), request.getTenantId(), factory,
+                request.getId(), request.getCode(), InOutEnum.OUT.getCode(), WarehouseOutBizTypeEnum.PRODUCE_RETURN.getCode());
+    }
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public MesWarehouseStockFeedJudgeEntity submitReturnMaterial(MesWarehouseFeedDTO command) {
@@ -271,7 +283,7 @@ public class MesWarehouseStockFeedJudgeServiceImpl
         validateSubmit(command);
         MomUser user = actor();
         String requestId = command.getRequestId().trim();
-        String commandFingerprint = hash(Arrays.asList(sourceKey(command), decimal(command.getBackNum()),
+        String commandFingerprint = hash(Arrays.asList(commandSourceKey(command), decimal(command.getBackNum()),
                 command.getExpectedEvidenceFingerprint(), command.getReason().trim(), user.getUsername()));
         baseMapper.lockKey("COMMAND:" + requestId);
         MesWarehouseStockFeedJudgeEntity replay = getOne(new LambdaQueryWrapper<MesWarehouseStockFeedJudgeEntity>()
@@ -286,6 +298,8 @@ public class MesWarehouseStockFeedJudgeServiceImpl
         baseMapper.lockKey("GROUP:" + scopedSourceKey(factory, command));
         EvidenceSnapshot snapshot = evidence(command, factory, null, true);
         require(snapshot.blockers().isEmpty(), String.join("；", snapshot.blockers()));
+        require(!Boolean.TRUE.equals(snapshot.source().getWholePiece()) || BigDecimal.ONE.compareTo(command.getBackNum()) == 0,
+                "原签收单件须整件退回，申请数量应为 1");
         require(command.getBackNum().compareTo(snapshot.available()) <= 0,
                 "退料数量超过当前可退数量" + decimal(snapshot.available()));
         require(Objects.equals(command.getExpectedEvidenceFingerprint().trim(), snapshot.fingerprint()),
@@ -342,12 +356,12 @@ public class MesWarehouseStockFeedJudgeServiceImpl
                 "审批页面证据与原申请不一致，请刷新");
 
         baseMapper.lockKey("GROUP:" + scopedSourceKey(factory, sourceOf(request)));
-        EvidenceSnapshot current = evidence(sourceOf(request), factory, request.getCode(), true);
+        EvidenceSnapshot current = evidence(sourceOf(request), factory, request, true);
         LocalDateTime now = LocalDateTime.now();
         if (!current.blockers().isEmpty() || !Objects.equals(request.getEvidenceFingerprint(), current.fingerprint())
                 || request.getNum().compareTo(current.available()) > 0) {
             String message = current.blockers().isEmpty()
-                    ? "来源库存数量或属性已变化，原退料申请失效" : String.join("；", current.blockers());
+                    ? "领料来源或库存事实已变化，原退料申请失效" : String.join("；", current.blockers());
             finishReview(request, operationRequestId, operationFingerprint, false, command.getOpinion(), user,
                     now, "STALE", message);
             unlockStocks(sourceOf(request), request.getCode());
@@ -366,7 +380,9 @@ public class MesWarehouseStockFeedJudgeServiceImpl
         }
 
         String wmsRequestId = "MES-MATERIAL-RETURN:" + request.getId();
-        R<Boolean> result = inNoticeService.produceReturn(buildInNotice(request, wmsRequestId));
+        WmsInNoticeEntity notice = buildInNotice(request, wmsRequestId);
+        R<Boolean> result = Boolean.TRUE.equals(request.getWholePiece())
+                ? inNoticeService.produceReturnPiece(notice) : inNoticeService.produceReturn(notice);
         require(result != null && result.isOk() && Boolean.TRUE.equals(result.getData()),
                 "WMS未确认生产退料通知；请保留原审核操作核对并同号重试，WMS来源号保持不变");
         request.setWmsRequestId(wmsRequestId).setWmsStatus("ACCEPTED")
@@ -413,8 +429,11 @@ public class MesWarehouseStockFeedJudgeServiceImpl
         return request;
     }
 
-    private EvidenceSnapshot evidence(MesWarehouseFeedDTO key, String factory, String ownLockCode, boolean lock) {
+    /** 对预览、提交和复核使用同一组库存与签收事实；已提交的申请按其冻结版本核对。 */
+    private EvidenceSnapshot evidence(MesWarehouseFeedDTO key, String factory,
+                                      MesWarehouseStockFeedJudgeEntity original, boolean lock) {
         Long tenantId = TenantContextHolder.getTenantId();
+        String ownLockCode = original != null && "SUBMITTED".equals(original.getStatus()) ? original.getCode() : null;
         LambdaQueryWrapper<MesWarehouseLiveStockEntity> wrapper = stockGroup(key)
                 .eq(MesWarehouseLiveStockEntity::getTenantId, tenantId)
                 .eq(MesWarehouseLiveStockEntity::getFactoryCode, factory)
@@ -451,17 +470,150 @@ public class MesWarehouseStockFeedJudgeServiceImpl
             }
         }
         MesWarehouseFeedDTO canonical = canonicalSource(key, rows, available);
+        Map<Long, MesMaterialReceiptEntity> receipts = sourceReceipts(rows, tenantId, factory);
+        List<MesWarehouseFeedDTO.StockOption> options = returnOptions(rows, receipts, blockers);
+        PickingOrigin origin = pickingOrigin(rows, receipts, tenantId, factory, lock, blockers);
+        canonical.setTaskCode(origin.taskCode());
+        if (original != null && !Objects.equals(original.getTaskCode(), origin.taskCode())) {
+            blockers.add("原申请的生产工单与当前领料来源不一致");
+        }
+        canonical.setFactoryCode(factory);
+        canonical.setSourceStockId(key.getSourceStockId());
+        canonical.setReturnBarcode(key.getReturnBarcode());
+        if (key.getSourceStockId() != null && !options.isEmpty()) {
+            var selected = options.get(0);
+            canonical.setReturnBarcode(selected.barcode());
+            canonical.setWholePiece(selected.wholePiece());
+            if (!Objects.equals(selected.barcode(), key.getReturnBarcode())) {
+                blockers.add("所选线边库存条码已变化，请重新选择实物");
+            }
+        }
+        boolean separate = origin.selectStock() || options.stream().anyMatch(MesWarehouseFeedDTO.StockOption::wholePiece)
+                || rows.stream().map(MesWarehouseLiveStockEntity::getMatUnit).distinct().count() > 1;
+        if (key.getSourceStockId() == null && separate) {
+            blockers.add("请选择本次实际退回的库存行");
+        }
         Map<String, Object> facts = new LinkedHashMap<>();
         facts.put("version", "MES_MATERIAL_RETURN_V2");
         facts.put("tenantId", tenantId);
         facts.put("factoryCode", factory);
         facts.put("group", sourceKey(canonical));
         facts.put("available", decimal(available));
+        // 新申请冻结领料单主键和工单。旧申请保留原指纹算法，再独立核对原申请上的工单。
+        if (original == null || MesReturnPickingEvidence.read(original.getEvidenceSnapshot()) != null) {
+            facts.put(MesReturnPickingEvidence.FIELD,
+                    MesReturnPickingEvidence.snapshot(origin.pickingId(), origin.taskCode()));
+        } else if ("SUBMITTED".equals(original.getStatus()) && StrUtil.isNotBlank(original.getTaskCode())
+                && origin.pickingId() != null) {
+            // 旧申请的 WMS 实收只能按单号核根。先核其回写条件，避免批准后仓库无法入账。
+            List<MesWarehousePickingBillEntity> candidates = scopedPickings(tenantId, factory,
+                    canonical.getBillNo(), null, lock);
+            if (candidates.size() != 1 || !Objects.equals(candidates.get(0).getId(), origin.pickingId())) {
+                blockers.add("旧退料申请未冻结领料主键且原单号已无法唯一定位，请按原签收重新申请");
+            }
+        }
+        if (key.getSourceStockId() != null && !rows.isEmpty()) {
+            // 精确申请冻结库存、签收、实物码及原计量。历史按组申请保留原指纹。
+            var row = rows.get(0);
+            facts.put("selectedStock", Arrays.asList(row.getId(), row.getMaterialReceiptId(), row.getMatBarcode(),
+                    row.getMatUnit(), canonical.getWholePiece()));
+        }
         facts.put("rows", rows.stream().map(row -> Arrays.asList(row.getId(), decimal(row.getNum()),
                 row.getStatus(), row.getQualityCaseId(), row.getQualityOriginCaseId(), row.getInspectionStatus(),
                 value(row.getInTime()))).toList());
         String json = JSONUtil.toJsonStr(facts);
-        return new EvidenceSnapshot(canonical, rows, available, blockers, hash(json), json);
+        return new EvidenceSnapshot(canonical, rows, available, blockers, hash(json), json,
+                separate && key.getSourceStockId() == null ? options : List.of());
+    }
+
+    /** 同批实物及工单归属共用本组织的原 RECEIVE，按签收主键一次读取。 */
+    private Map<Long, MesMaterialReceiptEntity> sourceReceipts(List<MesWarehouseLiveStockEntity> rows,
+                                                              Long tenant, String factory) {
+        Set<Long> receiptIds = rows.stream().map(MesWarehouseLiveStockEntity::getMaterialReceiptId)
+                .filter(Objects::nonNull).collect(Collectors.toSet());
+        Map<Long, MesMaterialReceiptEntity> receipts = new HashMap<>();
+        if (!receiptIds.isEmpty()) {
+            liveStockMapper.receiptSources(tenant, factory, receiptIds).forEach(row -> receipts.put(row.getId(), row));
+        }
+        return receipts;
+    }
+
+    /** 签收明确无领料来源时保留空归属；只有未记录签收的旧库存才按本组织唯一单号回查。 */
+    private PickingOrigin pickingOrigin(List<MesWarehouseLiveStockEntity> rows,
+                                        Map<Long, MesMaterialReceiptEntity> receipts, Long tenant, String factory,
+                                        boolean lock, List<String> blockers) {
+        if (rows.isEmpty()) {
+            return PickingOrigin.UNASSIGNED;
+        }
+        Set<Long> pickingIds = new HashSet<>();
+        boolean legacy = false;
+        for (MesWarehouseLiveStockEntity row : rows) {
+            if (row.getMaterialReceiptId() == null) {
+                legacy = true;
+            } else {
+                MesMaterialReceiptEntity receipt = receipts.get(row.getMaterialReceiptId());
+                if (receipt == null) {
+                    // 实物核验会报告缺失的原签收，不退回按相同单号认领。
+                    return PickingOrigin.UNASSIGNED;
+                }
+                pickingIds.add(receipt.getPickingBillId());
+            }
+        }
+        if (pickingIds.size() > 1) {
+            return new PickingOrigin(null, null, true);
+        }
+        if (!legacy && pickingIds.contains(null)) {
+            return PickingOrigin.UNASSIGNED;
+        }
+        Long pickingId = pickingIds.isEmpty() ? null : pickingIds.iterator().next();
+        List<MesWarehousePickingBillEntity> matches = scopedPickings(tenant, factory,
+                rows.get(0).getBillNo(), legacy ? null : pickingId, lock);
+        // 同组旧库存只能按单号查。两种依据指向同一张单时仍可整组退散料。
+        if (legacy && !pickingIds.isEmpty()) {
+            Long legacyId = matches.size() == 1 ? matches.get(0).getId() : null;
+            if (matches.size() > 1 || !Objects.equals(pickingId, legacyId)) {
+                return new PickingOrigin(null, null, true);
+            }
+        }
+        if (matches.size() == 1) {
+            MesWarehousePickingBillEntity bill = matches.get(0);
+            return new PickingOrigin(bill.getId(), bill.getTaskCode(), false);
+        }
+        if (pickingId != null) {
+            blockers.add("原签收关联的领料单与当前组织或单号不一致");
+        } else if (matches.size() > 1) {
+            blockers.add("历史库存的领料单号在当前工厂重复，请核实原始领料来源");
+        }
+        return PickingOrigin.UNASSIGNED;
+    }
+
+    /** 主键缺失时读取至多两行供调用方判断重号；提交和审批保护已读取的父单直到事务结束。 */
+    private List<MesWarehousePickingBillEntity> scopedPickings(Long tenant, String factory, String billNo,
+                                                              Long pickingId, boolean lock) {
+        return pickingBillMapper.selectList(new LambdaQueryWrapper<MesWarehousePickingBillEntity>()
+                .select(MesWarehousePickingBillEntity::getId, MesWarehousePickingBillEntity::getTaskCode)
+                .eq(MesWarehousePickingBillEntity::getTenantId, tenant)
+                .eq(MesWarehousePickingBillEntity::getFactoryCode, factory)
+                .eq(MesWarehousePickingBillEntity::getBillNo, billNo)
+                .eq(pickingId != null, MesWarehousePickingBillEntity::getId, pickingId)
+                .last(lock ? "LIMIT 2 FOR SHARE" : "LIMIT 2"));
+    }
+
+    /** 逐行核对原码、单位与整件数量，返回本次可选的原库存行。 */
+    private List<MesWarehouseFeedDTO.StockOption> returnOptions(List<MesWarehouseLiveStockEntity> rows,
+            Map<Long, MesMaterialReceiptEntity> receipts, List<String> blockers) {
+        List<MesWarehouseFeedDTO.StockOption> options = new ArrayList<>(rows.size());
+        for (var row : rows) {
+            try {
+                boolean piece = row.getMaterialReceiptId() != null
+                        && MesIssuedPieceEvidence.wholePiece(row, receipts.get(row.getMaterialReceiptId()));
+                options.add(new MesWarehouseFeedDTO.StockOption(row.getId(), row.getMatBarcode(),
+                        row.getMatUnit(), row.getNum(), piece));
+            } catch (CheckedException ex) {
+                blockers.add(ex.getMessage());
+            }
+        }
+        return options;
     }
 
     private MesWarehouseFeedDTO canonicalSource(MesWarehouseFeedDTO requested,
@@ -498,18 +650,13 @@ public class MesWarehouseStockFeedJudgeServiceImpl
         result.setSiteCode(row.getSiteCode());
         result.setSiteName(row.getSiteName());
         result.setNum(available);
-        MesWarehousePickingBillEntity pickingBill = pickingBillMapper.selectOne(
-                new LambdaQueryWrapper<MesWarehousePickingBillEntity>()
-                        .eq(MesWarehousePickingBillEntity::getBillNo, row.getBillNo())
-                        .eq(MesWarehousePickingBillEntity::getFactoryCode, row.getFactoryCode())
-                        .last("LIMIT 1"));
-        result.setTaskCode(pickingBill == null ? null : pickingBill.getTaskCode());
         result.setFactoryCode(row.getFactoryCode());
         return result;
     }
 
     private LambdaQueryWrapper<MesWarehouseLiveStockEntity> stockGroup(MesWarehouseFeedDTO key) {
         LambdaQueryWrapper<MesWarehouseLiveStockEntity> wrapper = new LambdaQueryWrapper<MesWarehouseLiveStockEntity>()
+                .eq(key.getSourceStockId() != null, MesWarehouseLiveStockEntity::getId, key.getSourceStockId())
                 .eq(MesWarehouseLiveStockEntity::getBillNo, key.getBillNo().trim())
                 .eq(MesWarehouseLiveStockEntity::getMatCode, key.getMatCode().trim())
                 .eq(MesWarehouseLiveStockEntity::getWarehouseCode, key.getWarehouseCode().trim())
@@ -536,6 +683,7 @@ public class MesWarehouseStockFeedJudgeServiceImpl
                 .eq(MesWarehouseLiveStockEntity::getMatDetailType, "RAW")
                 .and(q -> q.isNull(MesWarehouseLiveStockEntity::getJudgeStatus)
                         .or().eq(MesWarehouseLiveStockEntity::getJudgeStatus, ""))
+                .eq(source.getSourceStockId() != null, MesWarehouseLiveStockEntity::getId, source.getSourceStockId())
                 .apply(groupSql(source)).set(MesWarehouseLiveStockEntity::getJudgeStatus, code));
     }
 
@@ -544,6 +692,7 @@ public class MesWarehouseStockFeedJudgeServiceImpl
                 .eq(MesWarehouseLiveStockEntity::getTenantId, TenantContextHolder.getTenantId())
                 .eq(MesWarehouseLiveStockEntity::getFactoryCode, source.getFactoryCode())
                 .eq(MesWarehouseLiveStockEntity::getJudgeStatus, code)
+                .eq(source.getSourceStockId() != null, MesWarehouseLiveStockEntity::getId, source.getSourceStockId())
                 .apply(groupSql(source)).set(MesWarehouseLiveStockEntity::getJudgeStatus, null));
     }
 
@@ -601,7 +750,8 @@ public class MesWarehouseStockFeedJudgeServiceImpl
             inout.setAllocationPolicy(JSONUtil.toJsonStr(Map.of(
                     "returnRequestId", request.getId(), "returnRequestNo", request.getCode(),
                     "wmsRequestId", Objects.toString(request.getWmsRequestId(), ""),
-                    "evidenceFingerprint", request.getEvidenceFingerprint(), "allocation", "FIFO_IN_TIME_ID")));
+                    "evidenceFingerprint", request.getEvidenceFingerprint(),
+                    "allocation", request.getSourceStockId() == null ? "FIFO_IN_TIME_ID" : "EXACT_STOCK_ID")));
             inout.setTenantId(row.getTenantId());
             inout.setFactoryCode(row.getFactoryCode());
             require(inoutMapper.insert(inout) == 1, "生产退料线边出库流水保存失败");
@@ -624,6 +774,9 @@ public class MesWarehouseStockFeedJudgeServiceImpl
         detail.setSubstituteRatio(request.getSubstituteRatio());
         detail.setMatName(request.getMatName());
         detail.setMatBatch(request.getMatBatch());
+        if (Boolean.TRUE.equals(request.getWholePiece())) {
+            detail.setReturnPieceBarcode(request.getReturnBarcode());
+        }
         detail.setMatUnit(request.getMatUnit());
         detail.setWorkshop(request.getSiteCode());
         detail.setNoticeInNum(noticeQuantity);
@@ -657,6 +810,8 @@ public class MesWarehouseStockFeedJudgeServiceImpl
     }
 
     private void copySource(MesWarehouseFeedDTO source, MesWarehouseStockFeedJudgeEntity target) {
+        target.setSourceStockId(source.getSourceStockId()).setReturnBarcode(source.getReturnBarcode())
+                .setWholePiece(Boolean.TRUE.equals(source.getWholePiece()));
         target.setBillNo(source.getBillNo()).setTaskCode(source.getTaskCode()).setMatCode(source.getMatCode())
                 .setReservationNo(source.getReservationNo()).setRequirementMatCode(source.getRequirementMatCode())
                 .setRequirementMatName(source.getRequirementMatName()).setSubstituteFlag(source.getSubstituteFlag())
@@ -668,6 +823,8 @@ public class MesWarehouseStockFeedJudgeServiceImpl
 
     private MesWarehouseFeedDTO sourceOf(MesWarehouseStockFeedJudgeEntity request) {
         MesWarehouseFeedDTO source = new MesWarehouseFeedDTO();
+        source.setSourceStockId(request.getSourceStockId());
+        source.setReturnBarcode(request.getReturnBarcode());
         source.setBillNo(request.getBillNo());
         source.setMatCode(request.getMatCode());
         source.setReservationNo(request.getReservationNo());
@@ -683,6 +840,7 @@ public class MesWarehouseStockFeedJudgeServiceImpl
         require(id != null, "请选择退料申请");
         MesWarehouseStockFeedJudgeEntity request = getOne(new LambdaQueryWrapper<MesWarehouseStockFeedJudgeEntity>()
                 .eq(MesWarehouseStockFeedJudgeEntity::getId, id)
+                .eq(MesWarehouseStockFeedJudgeEntity::getTenantId, TenantContextHolder.getTenantId())
                 .eq(MesWarehouseStockFeedJudgeEntity::getFactoryCode, factory)
                 .last(lock ? "FOR UPDATE" : ""), false);
         require(request != null, "当前租户和工厂下不存在该退料申请");
@@ -699,6 +857,11 @@ public class MesWarehouseStockFeedJudgeServiceImpl
                 .eq(MesWarehouseStockFeedJudgeEntity::getWarehouseCode, source.getWarehouseCode())
                 .eq(MesWarehouseStockFeedJudgeEntity::getSiteCode, source.getSiteCode())
                 .eq(MesWarehouseStockFeedJudgeEntity::getMatBatch, source.getMatBatch());
+        if (source.getSourceStockId() != null) {
+            // 按组的旧申请与组内所有实物互斥；两个精确申请只在同一库存行上互斥。
+            wrapper.and(q -> q.isNull(MesWarehouseStockFeedJudgeEntity::getSourceStockId)
+                    .or().eq(MesWarehouseStockFeedJudgeEntity::getSourceStockId, source.getSourceStockId()));
+        }
         nullableRequestText(wrapper, MesWarehouseStockFeedJudgeEntity::getReservationNo, source.getReservationNo());
         nullableRequestText(wrapper, MesWarehouseStockFeedJudgeEntity::getRequirementMatCode, source.getRequirementMatCode());
         return getOne(wrapper.orderByDesc(MesWarehouseStockFeedJudgeEntity::getId)
@@ -720,7 +883,7 @@ public class MesWarehouseStockFeedJudgeServiceImpl
         return new MesWarehouseFeedDTO.Evidence().setSource(snapshot.source())
                 .setEvidenceFingerprint(snapshot.fingerprint()).setEvidenceSnapshot(snapshot.json())
                 .setAvailableQuantity(snapshot.available()).setEligible(blockers.isEmpty())
-                .setBlockers(blockers).setActiveRequest(active);
+                .setBlockers(blockers).setActiveRequest(active).setStockOptions(snapshot.options());
     }
 
     private void saveOperation(MesWarehouseStockFeedJudgeEntity request, String requestId,
@@ -739,6 +902,9 @@ public class MesWarehouseStockFeedJudgeServiceImpl
                         && StrUtil.isNotBlank(source.getWarehouseCode()) && StrUtil.isNotBlank(source.getSiteCode())
                         && StrUtil.isNotBlank(source.getMatBatch()),
                 "退料必须选择精确派工、物料、仓库、线边库位和批次");
+        require(source.getSourceStockId() == null ? source.getReturnBarcode() == null : source.getSourceStockId() > 0,
+                "原库存行和实物码不匹配");
+        require(source.getReturnBarcode() == null || source.getReturnBarcode().length() <= 200, "退料实物码过长");
     }
 
     private void validateSubmit(MesWarehouseFeedDTO command) {
@@ -760,6 +926,12 @@ public class MesWarehouseStockFeedJudgeServiceImpl
         return String.join("|", norm(source.getBillNo()), norm(source.getMatCode()), norm(source.getReservationNo()),
                 norm(source.getRequirementMatCode()), norm(source.getWarehouseCode()), norm(source.getSiteCode()),
                 norm(source.getMatBatch()));
+    }
+
+    /** 仅精确申请扩展同号正文；组互斥键继续由原单与批次决定。 */
+    private String commandSourceKey(MesWarehouseFeedDTO source) {
+        return source.getSourceStockId() == null ? sourceKey(source)
+                : hash(Arrays.asList("EXACT_STOCK", sourceKey(source), source.getSourceStockId(), source.getReturnBarcode()));
     }
 
     private String scopedSourceKey(String factory, MesWarehouseFeedDTO source) {
@@ -813,8 +985,13 @@ public class MesWarehouseStockFeedJudgeServiceImpl
         }
     }
 
+    /** 退料归属；混合来源需选定库存后重新取证。 */
+    private record PickingOrigin(Long pickingId, String taskCode, boolean selectStock) {
+        private static final PickingOrigin UNASSIGNED = new PickingOrigin(null, null, false);
+    }
+
     private record EvidenceSnapshot(MesWarehouseFeedDTO source, List<MesWarehouseLiveStockEntity> rows,
                                     BigDecimal available, List<String> blockers,
-                                    String fingerprint, String json) {
+                                    String fingerprint, String json, List<MesWarehouseFeedDTO.StockOption> options) {
     }
 }

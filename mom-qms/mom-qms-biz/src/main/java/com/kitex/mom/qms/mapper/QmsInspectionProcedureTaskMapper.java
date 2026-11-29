@@ -11,6 +11,15 @@ import java.util.List;
 @Mapper
 public interface QmsInspectionProcedureTaskMapper
         extends BaseMapper<QmsInspectionProcedureTaskEntity> {
+	/** 滚动部署时兼容尚未安装实物交接账的库。 */
+	@Select("SELECT to_regclass('mom_qms.qms_report_handover') IS NOT NULL")
+	boolean hasHandoverLedger();
+
+	/** 预览和执行来源任务作废前，在同一原检验任务锁下核对未撤回的实际交件。 */
+	@Select("SELECT COALESCE(sum(CASE WHEN original_version IS NULL THEN quantity ELSE -quantity END),0) "
+			+ "FROM mom_qms.qms_report_handover WHERE tenant_id=#{tenant} AND factory_code=#{factory} AND task_id=#{task}")
+	long held(@Param("tenant") long tenant, @Param("factory") String factory, @Param("task") long task);
+
     @Select(
             "SELECT * FROM mom_qms.qms_inspection_procedure_task WHERE id=#{id} AND"
                 + " tenant_id=#{tenant} AND factory_code=#{factory} AND del_flag='0' FOR UPDATE")

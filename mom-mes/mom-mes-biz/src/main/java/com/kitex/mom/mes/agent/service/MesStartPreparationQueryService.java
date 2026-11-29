@@ -16,6 +16,8 @@ import com.kitex.mom.mes.entity.*;
 import com.kitex.mom.mes.mapper.*;
 import com.kitex.mom.mes.service.MesChangePointHandleService;
 import com.kitex.mom.mes.service.MesDeviceGateService;
+import com.kitex.mom.mes.service.MesTaskArrangeService;
+import com.kitex.mom.mes.vo.MesDispatchAllocationVO.Worksite;
 import com.kitex.mom.mes.service.impl.*;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -52,6 +54,7 @@ public class MesStartPreparationQueryService {
     private final MesDeviceGateService devices;
     private final MesMaterialStartGateService materials;
     private final MesStartContractGuard startContractGuard;
+    private final MesTaskArrangeService dispatches;
 
     // 同一派工重采后，只按本人的最近快照筛选。计数、分页和页内摘要共享一次数据库读视图。
     private static final String LAST_CHECK_FILTER = """
@@ -362,20 +365,24 @@ public class MesStartPreparationQueryService {
     }
 
     private Map<String, Object> workstation(MesTaskArrangeEntity task) {
-        String worksite = StrUtil.blankToDefault(task.getActualWorksiteCode(), task.getWorksiteCodes());
-        require(StrUtil.isNotBlank(worksite), "未确定实际工位，无法核验占用");
-        var rows = arranges.selectList(new LambdaQueryWrapper<MesTaskArrangeEntity>()
-                .eq(MesTaskArrangeEntity::getTenantId, tenant()).eq(MesTaskArrangeEntity::getFactoryCode, task.getFactoryCode())
-                .apply("(',' || worker_code || ',') LIKE {0}", "%," + SecurityUtils.getUser().getUsername() + ",%")
-                .ne(MesTaskArrangeEntity::getId, task.getId()).eq(MesTaskArrangeEntity::getShiftCode, task.getShiftCode())
-                .and(item -> item.eq(MesTaskArrangeEntity::getActualWorksiteCode, worksite)
-                        .or(nested -> nested.isNull(MesTaskArrangeEntity::getActualWorksiteCode)
-                                .apply("(',' || worksite_codes || ',') LIKE {0}", "%," + worksite + ",%")))
-                .in(MesTaskArrangeEntity::getStatus, "RECEIVE", "PRODUCT")
-                .orderByAsc(MesTaskArrangeEntity::getId).last("LIMIT 1001"));
+        if (!Set.of("UN_RECEIVE", "RECEIVE", "PAUSE").contains(task.getStatus())) {
+            return notApplicable("当前状态无需接收、开工或复工");
+        }
+        var positions = dispatches.executionWorksites(task);
+        if (positions.isEmpty()) {
+            return decision(false, "原派工没有符合当前执行条件的工位", Map.of("arrangeCode", task.getCode()));
+        }
+        String worksite = task.getActualWorksiteCode();
+        if (StrUtil.isBlank(worksite)) {
+            // 接收时才选定实际站，不能把整串候选编码作为一个空闲的工位。
+            return unknown("待接收选定实际工位后核验占用",
+                    Map.of("eligibleWorksites", positions.stream().map(Worksite::code).toList()));
+        }
+        var rows = arranges.stationConflicts(tenant(), task.getFactoryCode(), task.getShiftCode(),
+                worksite, SecurityUtils.getUser().getUsername(), task.getId(), false, 1001);
         require(rows.size() <= 1000, "工位占用超过1000项，不能截断");
         return decision(rows.isEmpty(), rows.isEmpty() ? "原开工规则的当前作业者/班次工位占用门未发现冲突" : "原开工规则发现同一工位占用任务",
-                Map.of("worksite", worksite, "shiftCode", text(task.getShiftCode()), "conflictArranges", rows.stream().map(MesTaskArrangeEntity::getCode).toList()));
+                Map.of("worksite", worksite, "shiftCode", text(task.getShiftCode()), "conflictArranges", rows));
     }
 
     private Map<String, Object> material(MesTaskArrangeEntity task) {

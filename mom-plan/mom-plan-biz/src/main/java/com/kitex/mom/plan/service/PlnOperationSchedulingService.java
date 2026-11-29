@@ -3,6 +3,7 @@ package com.kitex.mom.plan.service;
 import com.kitex.mom.plan.dto.PlnOperationScheduleEvaluationDTO;
 import com.kitex.mom.plan.dto.PlnSchedulingBatchLedgerDTO;
 import com.kitex.mom.plan.entity.PlnIssueEntity;
+import com.kitex.mom.plan.entity.PlnSchedulingBatchEntity;
 import com.kitex.mom.plan.entity.PlnSchedulingOperationEntity;
 import com.kitex.mom.plan.entity.PlnSchedulingTaskDetailEntity;
 
@@ -10,6 +11,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public interface PlnOperationSchedulingService {
     List<PlnIssueEntity> optimizeGlobalSequence(List<PlnIssueEntity> issues, String strategy, Integer window, LocalDate start, String solverCode);
@@ -33,6 +35,18 @@ public interface PlnOperationSchedulingService {
     PlnOperationScheduleEvaluationDTO previewLocalReplan(Long proposalTaskId, Long originalTaskId,
                                                          PlnIssueEntity issue, LocalDateTime startTime,
                                                          String candidateStrategy);
+
+    /** 以正式执行批的数量和全部来源物料预演，仅释放本批占用。 */
+    PlnOperationScheduleEvaluationDTO previewLocalReplan(Long proposalTaskId, Long originalTaskId,
+            PlnIssueEntity issue, LocalDateTime startTime, String strategy, PlnSchedulingBatchEntity batch);
+
+    /** 复核整个执行批；全部工序按当前工厂日历核时。传入空批次时沿用普通计划的复核规则。 */
+    void validateLocalReplan(PlnIssueEntity issue, List<PlnSchedulingOperationEntity> operations,
+            Long originalTaskId, Long issueId, PlnSchedulingBatchEntity batch);
+
+    /** 校验原执行批的完整工序与其他批次的占用，并按当前工厂日历复核本轮移入或恢复的冻结节点。 */
+    void validateLocalReplan(PlnIssueEntity issue, List<PlnSchedulingOperationEntity> operations,
+            Long originalTaskId, Long issueId, PlnSchedulingBatchEntity batch, Set<String> movedNodes);
 
     /**
      * 紧急插单与受影响正式计划按调用顺序共同预演。excludedFormalTasks记录各既有计划的正式任务，

@@ -83,6 +83,7 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
     private final MesStartMaterialBindingReader materialBindings;
     private final MesProcessTimingGuard processTimingGuard;
     private final MesErpPostingOutboxService erpPostingOutbox;
+    private final MesDeviceSamplingWindow samplingWindow;
 	private final MesPackagingExecutionService packagingExecution;
 
 
@@ -146,6 +147,15 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         if (deviceRule != null && !MesWorksiteTriggerProjection.allowsDeviceRule(arrange, deviceRule)) {
             throw new CheckedException("实际开工工位与设备报工规则不符，请核实原派工");
         }
+        if (automatic) {
+            // 锁定后的原单决定归属，成功原号已在取锁前回读。拒绝迟到事件不改变计数边界。
+            LocalDateTime previous = deviceRule != null && "CUMULATIVE".equals(deviceRule.getQuantityMode())
+                    ? deviceRule.getLastEventTime() : null;
+            samplingWindow.require(arrange, params.getSourceEventTime(), previous, false);
+            if (!Objects.equals(params.getDeviceCode(), arrange.getPlannedDeviceCode())) {
+                throw new CheckedException("采集设备与当前派工设备不一致，请核实原事件和派工");
+            }
+        }
         terminalExecutionGuard.assertUnoccupied(arrange);
         MesTaskEntity task = taskService.getOne(new LambdaQueryWrapper<MesTaskEntity>()
                 .eq(MesTaskEntity::getTenantId, TenantContextHolder.getTenantId())
@@ -168,14 +178,14 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         }
 		new MesPieceMaterialSelectionCodec().scope(params, arrange, task, binding != null || reworkIdentifier != null);
         boolean routeReturn = MesIdentifierRouteReturnCoordinator.ROUTE_RETURN.equals(params.getExecutionKind());
-        if ((!routeReturn && !MesProduceTaskStatusEnum.PRODUCT.name().equals(arrange.getStatus()))
-                || (routeReturn && !java.util.Set.of(MesProduceTaskStatusEnum.PRODUCT.name(),
-                MesProduceTaskStatusEnum.FINISH.name()).contains(arrange.getStatus()))) {
-            throw new CheckedException(routeReturn
-                    ? "退回路线仅允许使用生产中或已完成的原派工任务，暂停/关闭任务须先受控恢复"
-                    : "生产任务未在进行中，请先对任务开工");
-        }
+        MesReportParentStateGuard.validateDispatch(arrange, routeReturn);
         MesProduceTaskEntity reportParent = requireReportParents(arrange, task, routeReturn);
+        // 成功原号已在取锁前回放。原码回流重过站不形成新的成品产出。
+        if (!routeReturn && MesFinalOutputQuantity.wholeRequired(task, reportParent.getLastRoute(), arrange.getLastRoute())
+                && params.getPassNum() != null && params.getPassNum().stripTrailingZeros().scale() > 0) {
+            throw new CheckedException("工单 " + task.getCode() + " 末道报工须按整件录入，本次数量 "
+                    + params.getPassNum().stripTrailingZeros().toPlainString());
+        }
         executionTemplateService.validateReport(arrange, params, channel);
         reworkMaterialPlans.assertReady(task);
         prepareReportContext(params, arrange, task, reportParent, reportMode, channel);
@@ -218,7 +228,7 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         } else {
             gate = qualityGateService.checkReport(arrange.getProduceTaskCode());
             // 每次报工自然触发上一次待判数量同步，避免依赖人工进入台账点“同步”。
-            gate = qualityQuantityService.reconcile(arrange.getProduceTaskCode(), gate);
+            gate = qualityQuantityService.reconcileForExecution(arrange.getProduceTaskCode(), gate);
         }
         if (!Boolean.TRUE.equals(gate.getAllowed())) {
             throw new CheckedException("质量门阻断报工：" + gate.getMessage());
@@ -330,12 +340,29 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         routeReturnCoordinator.completeIfResume(params, arrange, report);
         // ERP不可用不能回滚已提交报工；同一本地事务只写MES Outbox，网络转交由后台工作器完成。
         if (!routeReturn) erpPostingOutbox.captureCompletion(task, report);
-        // 永久回执最后追加，任一台账/计数/库存/过站步骤失败时连同原正文一起回滚。
+        // 过站成功后登记原命令回执，与标识绑定、质量分配在同一事务提交。
         reportCommands.accept(captured, report);
         // 动态实例、节点操作、成功回执仍在同一本地事务；任一步失败全部回滚。
         identifierBindings.complete(binding, report, captured);
         reworkIdentifiers.complete(reworkIdentifier, report);
+        if (hasPriorDispositionForPendingOutput(report, gate)) {
+            // 原报工、库存出生和命令回执已登记。沿同一工单锁按工序剩余额度分配，
+            // 使先到的质检结果也能用于本笔产出；历史已分配量由质量台账扣除。
+            qualityQuantityService.reconcileForExecution(arrange.getProduceTaskCode(), gate);
+        }
         params.setReportId(report.getId());
+    }
+
+    /**
+     * 本笔产出以待判状态入账，且质量门已有累计可用量或处置量时才需要再次分配。
+     * 返工等待独立复检，退回路线没有新增待判产出。实际可分配量由各必需检验阶段共同决定。
+     */
+    private boolean hasPriorDispositionForPendingOutput(MesTaskReportEntity report, MesQualityGateDecision gate) {
+        return QualityQuantityStatusEnum.PENDING.name().equals(report.getQualityQuantityStatus())
+                && gate.getItems() != null
+                && gate.getItems().stream().anyMatch(item ->
+                        Objects.requireNonNullElse(item.getQmsUsableNum(), 0) > 0
+                                || Objects.requireNonNullElse(item.getQmsHandleNum(), 0) > 0);
     }
 
     /**
@@ -575,6 +602,9 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
                 throw new CheckedException("人工接管原因长度不能超过500位");
             }
             params.setManualOverrideReason(params.getManualOverrideReason().trim());
+            if (!MesIdentifierRouteReturnCoordinator.ROUTE_RETURN.equals(params.getExecutionKind())) {
+                samplingWindow.requireCounterStoppedForTakeover(arrange);
+            }
         }
         params.setType(switch (channel) {
             case DEVICE -> WorksiteTypeEnum.AUTO.name();

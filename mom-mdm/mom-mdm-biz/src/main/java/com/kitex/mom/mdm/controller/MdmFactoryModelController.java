@@ -1,5 +1,6 @@
 package com.kitex.mom.mdm.controller;
 
+import com.kitex.mom.mdm.dto.MdmReportRuleOption;
 import cn.hutool.core.util.ObjUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
@@ -139,6 +140,23 @@ public class MdmFactoryModelController {
     public R<List<MdmFactoryModelTreeVO>> getScopedNodesByType(@RequestParam("type") String type,
                                                               @RequestParam("factoryCode") String factoryCode) {
         return R.ok(factoryModelService.getScopedNodesByType(type, factoryCode));
+    }
+
+    /** 为派工选择和提交校验提供当前授权工厂的完整启用位置。 */
+    @Operation(summary = "查询派工工位及所属产线和车间")
+    @GetMapping("/dispatch-stations")
+    public R<List<MdmFactoryModelAncestorVO>> dispatchStations(
+            @RequestParam("factoryCode") String factoryCode,
+            @RequestParam(value = "stationCode", required = false) String stationCode) {
+        return R.ok(factoryModelService.dispatchStations(factoryCode, stationCode));
+    }
+
+    /** 报工实施员可用 MES 规则维护权限选择实际主档，工厂读权由服务校验。 */
+    @GetMapping("/report-rule-options")
+    @PreAuthorize("@pms.hasPermission('mesAutoReport:edit')")
+    public R<List<MdmReportRuleOption>> reportRuleOptions(@RequestParam String factoryCode, @RequestParam String kind,
+            @RequestParam(defaultValue = "") String keyword, @RequestParam(defaultValue = "false") boolean exact) {
+        return R.ok(factoryModelService.reportRuleOptions(factoryCode, kind, keyword, exact));
     }
 
     @Operation(summary = "根据类型获取节点列表（带缓存）")

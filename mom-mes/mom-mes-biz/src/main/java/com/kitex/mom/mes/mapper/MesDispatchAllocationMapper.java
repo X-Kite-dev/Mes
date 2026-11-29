@@ -64,6 +64,15 @@ public interface MesDispatchAllocationMapper {
 	List<MesTaskArrangeEntity> arrangements(@Param("tenant") Long tenant, @Param("factory") String factory,
 			@Param("taskCode") String taskCode);
 
+	/** 固定工装原单只在同一实际工序的各班之间核对，保留旧退派身份供 MDM 核历史原号。 */
+	@Select("SELECT id, tenant_id, factory_code, task_code, produce_task_code, code, notice_num, status, "
+			+ "planned_tooling_codes, tooling_allocation_snapshot, tooling_life_usage_snapshot, start_time, finish_time "
+			+ "FROM mom_mes.mes_task_arrange WHERE tenant_id=#{tenant} AND factory_code=#{factory} "
+			+ "AND task_code=#{task} AND produce_task_code=#{operation} ORDER BY id")
+	@Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+	List<MesTaskArrangeEntity> toolingPeers(@Param("tenant") Long tenant, @Param("factory") String factory,
+			@Param("task") String task, @Param("operation") String operation);
+
 	/** 读取完整不可删除的配额原件，包含已结算原件。 */
 	@Select("SELECT * FROM mom_mes.mes_dispatch_allocation WHERE tenant_id=#{tenant} "
 			+ "AND factory_code=#{factory} AND task_code=#{taskCode} ORDER BY id")

@@ -22,9 +22,64 @@ public final class PlanShortageLocalReplanDTO {
     private PlanShortageLocalReplanDTO() {
     }
 
+    /** 原缺料行选项，主键及数量均按原文传给管理端。 */
+    public record MaterialSource(
+            @Schema(description = "原 MRP 行主键") String id,
+            @Schema(description = "来源需求号") String demandNo,
+            @Schema(description = "需求物料编码") String materialCode,
+            @Schema(description = "需求物料名称") String materialName,
+            @Schema(description = "需求仓库编码") String warehouseCode,
+            @Schema(description = "MRP 运算批号") String runNo,
+            @Schema(description = "MPS 跨期桶序号，直达需求为空") Integer bucketNo,
+            @Schema(description = "需求物料的剩余缺口") String remaining,
+            @Schema(description = "需求物料单位") String unit,
+            @Schema(description = "当前 MRP 行仍有可重排缺口") boolean eligible) {
+    }
+
+    /** 当前 MRP 行的正式供应依据，时刻以工厂本地时间显示。 */
+    public record SupplySource(
+            @Schema(description = "原 MRP 行主键") String mrpId,
+            @Schema(description = "唯一产品需求主键") String demandId,
+            @Schema(description = "有据可核的预计齐料时刻") LocalDateTime expectedSupplyTime,
+            @Schema(description = "时刻精度，MINUTE 为分钟，DATE_END 为供应日期的日末") String timePrecision,
+            @Schema(description = "当前证据可用于缺料延期预演") boolean usable,
+            @Schema(description = "当前供应分析建议") String advice) {
+    }
+
+    /** 可承接本缺口的正式锁定生产计划。 */
+    public record IssueSource(
+            @Schema(description = "正式生产计划主键") String id,
+            @Schema(description = "生产计划单号") String issueNo,
+            @Schema(description = "计划产品编码") String productCode,
+            @Schema(description = "计划产品名称") String productName) {
+    }
+
+    /** 正式锁定执行批的原始分配。主键和数量使用十进制文本供 Web 原样回传。 */
+    public record BatchChoice(
+            @Schema(description = "正式任务主键") String taskId,
+            @Schema(description = "执行批次主键") String batchId,
+            @Schema(description = "执行批号") String batchNo,
+            @Schema(description = "SPLIT 拆批或 MERGED 合批") String batchType,
+            @Schema(description = "工单主来源计划") String primaryIssueNo,
+            @Schema(description = "APS 发布时的来源分配指纹") String sourceFingerprint,
+            @Schema(description = "本批产品数量，按产品基本单位") String quantity,
+            @Schema(description = "按原接单顺序排列的全部来源份额") List<BatchShare> sources) {
+    }
+
+    /** 单一来源对本批的数量贡献，允许从合批的任一来源打开同一物理工单。 */
+    public record BatchShare(@Schema(description = "正式计划主键") String issueId,
+            @Schema(description = "生产计划号") String issueNo,
+            @Schema(description = "分配的产品基本单位数量") String quantity) {
+    }
+
     @Data
     @Schema(description = "缺料局部重排候选生成命令")
     public static class ProposeCommand {
+        /** 选定执行批及全部原来源份额；普通单计划和历史命令为空。 */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        @Schema(description = "选定的正式执行批")
+        private BatchChoice batch;
+
         @Schema(description = "业务幂等号，同一编号只能用于完全相同的请求", requiredMode = Schema.RequiredMode.REQUIRED,
                 maxLength = 48)
         private String requestId;
@@ -78,6 +133,11 @@ public final class PlanShortageLocalReplanDTO {
     @EqualsAndHashCode(callSuper = true)
     @Schema(description = "缺料局部重排候选方案详情")
     public static class Proposal extends PlnShortageReplanCaseEntity {
+        /** 选定执行批及全部原来源份额；普通单计划和历史命令为空。 */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        @Schema(description = "选定的正式执行批")
+        private BatchChoice batch;
+
         @Schema(description = "工序级排程差异明细")
         private List<PlnShortageReplanLineEntity> lines;
     }
@@ -166,10 +226,28 @@ public final class PlanShortageLocalReplanDTO {
         private String reason;
     }
 
+    /** 原请求在 PLAN 与 MES 的登记状态，供复核人决定是否按原命令续办。 */
+    public record DecisionStatus(
+            @Schema(description = "原方案主键") String caseId,
+            @Schema(description = "复核人保留的原业务请求号") String requestId,
+            @Schema(description = "原方案所在工厂") String factoryCode,
+            @Schema(description = "PLAN_COMMITTED 已登记，MES_APPLIED 车间已执行，MES_COMPENSATED 已补偿且执行指纹复原，MES_COMPENSATION_REVIEW 补偿结果待核，NOT_OBSERVED 两端未见")
+            String state,
+            @Schema(description = "原操作的计划回执，PLAN 尚未登记时为空") PublishReceipt receipt) {
+    }
+
     @Data
     @Accessors(chain = true)
     @Schema(description = "缺料局部重排发布或回退回执")
     public static class PublishReceipt {
+        /** 本次发布或回退的原请求号，与当前方案状态分别核对。 */
+        @Schema(description = "本次操作的永久请求号")
+        private String requestId;
+
+        /** 操作所属的实际工厂编码。 */
+        @Schema(description = "原操作所属工厂")
+        private String factoryCode;
+
         @Schema(description = "方案主键")
         private Long caseId;
 

@@ -526,11 +526,23 @@ public class PlanMatMrpServiceImpl extends ServiceImpl<PlanMatMrpMapper, PlanMat
 
     @Override
     public PlnProductDemandEntity requireExactMrpDemand(Long demandId, String demandNo) {
+        if (demandId == null || demandId <= 0) {
+            throw new CheckedException("精确MRP定位需要原产品需求主键");
+        }
+        PlnProductDemandEntity demand = requireUniqueMrpDemand(demandNo);
+        if (!Objects.equals(demand.getId(), demandId)) {
+            throw new CheckedException("产品需求主键、需求号或当前工厂不一致，请返回原需求重新打开");
+        }
+        return demand;
+    }
+
+    /** 从原 MRP 需求号回查当前工厂唯一产品需求。 */
+    private PlnProductDemandEntity requireUniqueMrpDemand(String demandNo) {
         Long tenantId = TenantContextHolder.getTenantId();
         String factoryCode = FactoryContextHolder.getFactoryCode();
         if (tenantId == null || tenantId <= 0 || TenantContextHolder.getTenantSkip()
                 || StrUtil.isBlank(factoryCode) || Boolean.TRUE.equals(FactoryContextHolder.getFactorySkip())
-                || demandId == null || demandId <= 0 || StrUtil.isBlank(demandNo)) {
+                || StrUtil.isBlank(demandNo)) {
             throw new CheckedException("精确MRP定位需要当前实际租户、工厂、需求主键和需求号");
         }
         List<PlnProductDemandEntity> matches = plnProductDemandMapper.selectList(new LambdaQueryWrapper<PlnProductDemandEntity>()
@@ -541,10 +553,33 @@ public class PlanMatMrpServiceImpl extends ServiceImpl<PlanMatMrpMapper, PlanMat
         if (matches.size() > 1) {
             throw new CheckedException("当前工厂存在重复需求号，MRP无法唯一归属该需求");
         }
-        if (matches.isEmpty() || !Objects.equals(matches.get(0).getId(), demandId)) {
+        if (matches.isEmpty()) {
             throw new CheckedException("产品需求主键、需求号或当前工厂不一致，请返回原需求重新打开");
         }
         return matches.get(0);
+    }
+
+    @Override
+    public PlanMrpShortageLineDTO shortageSupplyForReplan(PlanMatMrpEntity mrp) {
+        if (mrp == null || mrp.getId() == null || !Objects.equals(mrp.getTenantId(), TenantContextHolder.getTenantId())
+                || !Objects.equals(mrp.getFactoryCode(), FactoryContextHolder.getFactoryCode())) {
+            throw new CheckedException("缺料行不属于当前租户或工厂");
+        }
+        PlanMrpShortageQueryDTO query = new PlanMrpShortageQueryDTO();
+        query.setFactoryCode(mrp.getFactoryCode());
+        query.setPlanDemandNo(mrp.getPlanDemandNo());
+        // MRP 持久化的是需求号。先在原组织核对唯一需求，再按其主键读取完整供应证据。
+        var demand = requireUniqueMrpDemand(mrp.getPlanDemandNo());
+        query.setPlanDemandId(demand.getId());
+        query.setSupplyEvidenceVersion(9);
+        PlanMrpShortageAnalysisDTO analysis = shortageAnalysis(query);
+        PlanMrpShortageLineDTO line = Optional.ofNullable(analysis).map(PlanMrpShortageAnalysisDTO::getLines)
+                .orElse(List.of()).stream().filter(item -> Objects.equals(item.getMrpId(), mrp.getId()))
+                .findFirst().orElseThrow(() -> new CheckedException("当前齐套分析不包含目标MRP记录"));
+        if (!Objects.equals(line.getPlanDemandId(), demand.getId()) || !Objects.equals(line.getPlanDemandNo(), mrp.getPlanDemandNo())) {
+            throw new CheckedException("供应分析未对应原产品需求，请重新核实缺料行");
+        }
+        return line;
     }
 
     @Override
@@ -1996,11 +2031,22 @@ public class PlanMatMrpServiceImpl extends ServiceImpl<PlanMatMrpMapper, PlanMat
         if (command.getRequestId().length() > 64) {
             throw new CheckedException("替代决策请求唯一号不能超过64位");
         }
+        // 原号回读也必须在当前实际组织内定位，不能在核对工厂前返回旧决定。
+        Long tenant = TenantContextHolder.getTenantId();
+        String factory = FactoryContextHolder.getFactoryCode();
+        if (tenant == null || tenant <= 0 || StrUtil.isBlank(factory)
+                || Boolean.TRUE.equals(TenantContextHolder.getTenantSkip())
+                || Boolean.TRUE.equals(FactoryContextHolder.getFactorySkip())) {
+            throw new CheckedException("替代决策需要当前实际租户及工厂");
+        }
         PlanMatMrpEntity mrp = Optional.ofNullable(getOne(new LambdaQueryWrapper<PlanMatMrpEntity>()
+                        .eq(PlanMatMrpEntity::getTenantId, tenant)
+                        .eq(PlanMatMrpEntity::getFactoryCode, factory)
                         .eq(PlanMatMrpEntity::getId, command.getMrpId()).last("FOR UPDATE")))
-                .orElseThrow(() -> new CheckedException("MRP记录不存在"));
+                .orElseThrow(() -> new CheckedException("当前工厂未找到该MRP记录"));
         if (Objects.equals(command.getRequestId(), mrp.getSubstituteDecisionRequestId())
                 || Objects.equals(command.getRequestId(), mrp.getSubstituteCancelRequestId())) {
+            verifyDecisionReplay(mrp, command);
             return Boolean.TRUE;
         }
         PlanMatMrpEntity duplicatedRequest = getOne(new LambdaQueryWrapper<PlanMatMrpEntity>()
@@ -2057,15 +2103,7 @@ public class PlanMatMrpServiceImpl extends ServiceImpl<PlanMatMrpMapper, PlanMat
         if (CollUtil.isEmpty(command.getAllocations())) {
             throw new CheckedException("批准替代方案时至少选择一种替代料");
         }
-        Map<String, BigDecimal> requested = new LinkedHashMap<>();
-        for (PlanMatSubstituteAllocationDTO allocation : command.getAllocations()) {
-            if (allocation == null || StrUtil.isBlank(allocation.getSubstituteCode())
-                    || allocation.getRequirementNum() == null
-                    || allocation.getRequirementNum().compareTo(BigDecimal.ZERO) <= 0) {
-                throw new CheckedException("替代分配的物料和需求当量必须有效");
-            }
-            requested.merge(allocation.getSubstituteCode(), allocation.getRequirementNum(), BigDecimal::add);
-        }
+        Map<String, BigDecimal> requested = requirementByMaterial(command.getAllocations());
         if (!Boolean.TRUE.equals(mrp.getSubstituteMixAllowed()) && requested.size() > 1) {
             throw new CheckedException("该BOM需求禁止混用，只能批准一种替代料");
         }
@@ -2081,12 +2119,17 @@ public class PlanMatMrpServiceImpl extends ServiceImpl<PlanMatMrpMapper, PlanMat
                 throw new CheckedException("替代料[" + entry.getKey() + "]合规校验未通过："
                         + StrUtil.blankToDefault(candidate.getComplianceMessage(), "不满足冻结授权条件"));
             }
+            if (candidate.getAvailableActualNum() == null || candidate.getAvailableActualNum().signum() < 0) {
+                throw new CheckedException("替代料[" + entry.getKey() + "]缺少有效的运算时可用库存，请重新核对MRP");
+            }
             BigDecimal maxRequirement = candidate.getAvailableActualNum()
                     .divide(candidate.getSubstituteRatio(), 8, RoundingMode.DOWN);
             if (entry.getValue().compareTo(maxRequirement) > 0) {
                 throw new CheckedException("替代料[" + entry.getKey() + "]批准数量超过运算时可用库存");
             }
             BigDecimal actualNum = entry.getValue().multiply(candidate.getSubstituteRatio());
+            requireReservationPrecision(entry.getValue());
+            requireReservationPrecision(actualNum);
             normalized.add(new PlanMatSubstituteAllocationDTO()
                     .setSubstituteCode(candidate.getSubstituteCode())
                     .setSubstituteName(candidate.getSubstituteName())
@@ -2137,6 +2180,55 @@ public class PlanMatMrpServiceImpl extends ServiceImpl<PlanMatMrpMapper, PlanMat
         } catch (RuntimeException ex) {
             compensateReservation(mrp, command, ex);
             throw ex;
+        }
+    }
+
+    /** 同号重试核原决定的业务正文。撤销保留原批准快照，原决定和撤销各有独立的请求号。 */
+    private void verifyDecisionReplay(PlanMatMrpEntity mrp, PlanMatSubstituteDecisionDTO command) {
+        boolean cancel = Objects.equals(command.getRequestId(), mrp.getSubstituteCancelRequestId());
+        boolean hasAllocation = StrUtil.isNotBlank(mrp.getSubstituteAllocation());
+        if (!cancel && !hasAllocation && (MrpSubstituteStatusEnum.APPROVED.getCode().equals(mrp.getSubstituteStatus())
+                || MrpSubstituteStatusEnum.PARTIAL_APPROVED.getCode().equals(mrp.getSubstituteStatus()))) {
+            throw new CheckedException("已批准需求缺少原分配明细，无法核对决策请求");
+        }
+        String action = cancel ? "CANCEL" : (hasAllocation ? "APPROVE" : "REJECT");
+        String reason = cancel ? mrp.getSubstituteCancelReason() : mrp.getSubstituteDecisionReason();
+        if (!action.equalsIgnoreCase(command.getAction()) || !Objects.equals(reason, command.getReason())) {
+            throw new CheckedException("替代决策请求号已用于不同动作或说明，请核对原记录");
+        }
+        if ("APPROVE".equals(action)) {
+            List<PlanMatSubstituteAllocationDTO> original =
+                    JSONUtil.toList(mrp.getSubstituteAllocation(), PlanMatSubstituteAllocationDTO.class);
+            var approved = requirementByMaterial(original);
+            var replay = requirementByMaterial(command.getAllocations());
+            if (approved.isEmpty() || !approved.keySet().equals(replay.keySet())
+                    || approved.entrySet().stream().anyMatch(line ->
+                            line.getValue().compareTo(replay.get(line.getKey())) != 0)) {
+                throw new CheckedException("原批准物料或需求当量与本次重试不一致");
+            }
+        }
+    }
+
+    /** 同一种实物料以合计需求当量批准，等值的小数尾零和行顺序不影响原号回读。 */
+    private Map<String, BigDecimal> requirementByMaterial(List<PlanMatSubstituteAllocationDTO> allocations) {
+        Map<String, BigDecimal> result = new LinkedHashMap<>();
+        if (allocations != null) {
+            for (PlanMatSubstituteAllocationDTO row : allocations) {
+                if (row == null || StrUtil.isBlank(row.getSubstituteCode())
+                        || row.getRequirementNum() == null || row.getRequirementNum().signum() <= 0) {
+                    throw new CheckedException("替代分配的物料和需求当量必须有效");
+                }
+                result.merge(row.getSubstituteCode(), row.getRequirementNum(), BigDecimal::add);
+            }
+        }
+        return result;
+    }
+
+    /** PLAN 剩余缺口与 WMS 预留量以 numeric(20,8) 保存，超出精度时须在创建预留前提示。 */
+    private void requireReservationPrecision(BigDecimal quantity) {
+        BigDecimal normalized = quantity.stripTrailingZeros();
+        if (normalized.scale() > 8 || normalized.precision() - normalized.scale() > 12) {
+            throw new CheckedException("需求当量或换算后的预留实物量超过12位整数或8位小数，请调整批准量");
         }
     }
 
@@ -2900,101 +2992,188 @@ public class PlanMatMrpServiceImpl extends ServiceImpl<PlanMatMrpMapper, PlanMat
         };
     }
 
-    /**
-     * 完成数量处理
-     *
-     * @param omsOrderLifeCycleDtoList 订单生命周期DTO
-     * @return R
-     */
+    /** {@inheritDoc} */
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public Boolean completeNumHandle(List<OmsOrderLifeCycleDTO> omsOrderLifeCycleDtoList) {
-        List<String> issueNos = omsOrderLifeCycleDtoList.stream().map(OmsOrderLifeCycleDTO::getNo)
-                .filter(StrUtil::isNotBlank).distinct().toList();
-        Map<String, PlnIssueEntity> issues = plnIssueMapper.selectList(new LambdaQueryWrapper<PlnIssueEntity>()
-                        .in(PlnIssueEntity::getIssueNo, issueNos)).stream()
-                .collect(Collectors.toMap(entity -> entity.getIssueNo() + "_" + entity.getProductCode(),
-                        Function.identity(), (left, right) -> left));
-        Set<Long> sourceMrpIds = issues.values().stream().map(PlnIssueEntity::getSourceMrpId)
-                .filter(Objects::nonNull).collect(Collectors.toSet());
-        Map<Long, PlanMatMrpEntity> mrpById = sourceMrpIds.isEmpty() ? Map.of()
-                : this.listByIds(sourceMrpIds).stream().collect(Collectors.toMap(
-                PlanMatMrpEntity::getId, Function.identity()));
-        Set<Long> mpsLineIds = issues.values().stream()
-                .filter(issue -> issue.getSourceMrpId() == null)
-                .map(PlnIssueEntity::getMpsLineId).filter(Objects::nonNull).collect(Collectors.toSet());
-        Map<String, PlanMatMrpEntity> mpsRootMrp = mpsLineIds.isEmpty() ? Map.of()
-                : this.list(new LambdaQueryWrapper<PlanMatMrpEntity>()
-                        .in(PlanMatMrpEntity::getMpsLineId, mpsLineIds)).stream()
-                .filter(entity -> entity.getSubitemBomId() != null && entity.getSubitemBomId() == 0)
-                .collect(Collectors.toMap(
-                        entity -> entity.getMpsLineId() + "_" + entity.getMatCode(),
-                        Function.identity(), (left, right) -> left));
-        // 兼容升级前issue_no直接等于需求号的旧生产计划。
-        Map<String, PlanMatMrpEntity> legacyMrp = this.list(new LambdaQueryWrapper<PlanMatMrpEntity>()
-                        .in(PlanMatMrpEntity::getPlanDemandNo, issueNos)).stream()
-                .collect(Collectors.toMap(
-                        entity -> entity.getPlanDemandNo() + "_" + entity.getMatCode(),
-                        Function.identity(),
-                        (v1, v2) -> v1));
-        // mrp 数据处理
-        List<PlanMatMrpEntity> mrpList = new ArrayList<>();
-        // 客户订单完成数量修改
-        List<OmsOrderLifeCycleDTO> plnProductDemandList = new ArrayList<>();
-        for (OmsOrderLifeCycleDTO omsOrderLifeCycleDTO : omsOrderLifeCycleDtoList) {
-            PlnIssueEntity issue = issues.get(omsOrderLifeCycleDTO.getNo() + "_"
-                    + omsOrderLifeCycleDTO.getProductCode());
-            PlanMatMrpEntity matMrp = issue != null && issue.getSourceMrpId() != null
-                    ? mrpById.get(issue.getSourceMrpId())
-                    : issue != null && issue.getMpsLineId() != null
-                    ? mpsRootMrp.get(issue.getMpsLineId() + "_" + omsOrderLifeCycleDTO.getProductCode())
-                    : legacyMrp.get(omsOrderLifeCycleDTO.getNo() + "_" + omsOrderLifeCycleDTO.getProductCode());
-            if (matMrp == null) {
-                throw new CheckedException("生产完成回传缺少精确MRP来源：" + omsOrderLifeCycleDTO.getNo()
-                        + "/" + omsOrderLifeCycleDTO.getProductCode());
-            }
-            if (omsOrderLifeCycleDTO.getFinishNum() != null) {
-                matMrp.setCompleteNum(Optional.ofNullable(matMrp.getCompleteNum()).orElse(BigDecimal.ZERO)
-                        .add(omsOrderLifeCycleDTO.getFinishNum()));
-                mrpList.add(matMrp);
-            }
-            if (matMrp.getSubitemBomId() != null && matMrp.getSubitemBomId() == 0) {
-                OmsOrderLifeCycleDTO demandCallback = new OmsOrderLifeCycleDTO();
-                BeanUtils.copyProperties(omsOrderLifeCycleDTO, demandCallback);
-                demandCallback.setNo(matMrp.getPlanDemandNo());
-                plnProductDemandList.add(demandCallback);
-            }
-        }
-        // 如果有产品数量修改则修改客户订单完成数量
-        if (plnProductDemandList.size() > 0) {
-            customerOrderHandle(plnProductDemandList);
-        }
-
-        if (mrpList.size() > 0) {
-            this.updateBatchById(mrpList);
-        }
-        return Boolean.TRUE;
+    public Boolean completeNumHandle(List<OmsOrderLifeCycleDTO> callbacks) {
+        return postCompletion(callbacks, false);
     }
 
-    /*
-     * 客户订单完成数量处理
-     */
-    private void customerOrderHandle(List<OmsOrderLifeCycleDTO> plnProductDemandList) {
-        Map<String, PlnProductDemandEntity> plnProductDemandMap = plnProductDemandMapper.selectList(new LambdaQueryWrapper<PlnProductDemandEntity>()
-                        .in(PlnProductDemandEntity::getDemandNo, plnProductDemandList.stream()
-                                .map(OmsOrderLifeCycleDTO::getNo).collect(Collectors.toList()))).stream()
-                .collect(Collectors.toMap(PlnProductDemandEntity::getDemandNo, Function.identity()));
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public Boolean completeMonthQuantities(List<OmsOrderLifeCycleDTO> callbacks) {
+        return postCompletion(callbacks, true);
+    }
 
-        for (OmsOrderLifeCycleDTO omsOrderLifeCycleDTO : plnProductDemandList) {
-            PlnProductDemandEntity productDemand = plnProductDemandMap.get(omsOrderLifeCycleDTO.getNo());
-            if (omsOrderLifeCycleDTO.getFinishNum() != null) {
-                BigDecimal num = Optional.ofNullable(productDemand.getCompleteNum()).orElse(BigDecimal.ZERO)
-                        .add(omsOrderLifeCycleDTO.getFinishNum());
-                plnProductDemandMapper.update(new LambdaUpdateWrapper<PlnProductDemandEntity>()
-                        .eq(PlnProductDemandEntity::getDemandNo, omsOrderLifeCycleDTO.getNo())
-                        .set(PlnProductDemandEntity::getCompleteNum, num));
+    /** 同一事务更新 MRP 与根需求。生产下达和采购月计划各自提供原单上的冻结来源。 */
+    private boolean postCompletion(List<OmsOrderLifeCycleDTO> callbacks, boolean monthly) {
+        if (callbacks == null || callbacks.isEmpty()) {
+            return true;
+        }
+        Long tenant = TenantContextHolder.getTenantId();
+        String factory = FactoryContextHolder.getFactoryCode();
+        if (tenant == null || tenant <= 0 || Boolean.TRUE.equals(TenantContextHolder.getTenantSkip())
+                || Boolean.TRUE.equals(FactoryContextHolder.getFactorySkip()) || StrUtil.isBlank(factory)) {
+            throw new CheckedException("MRP完成回传需要当前实际租户及工厂");
+        }
+        Set<CompletionKey> keys = new HashSet<>();
+        for (var callback : callbacks) {
+            if (callback == null || StrUtil.isBlank(callback.getNo()) || StrUtil.isBlank(callback.getProductCode())) {
+                throw new CheckedException("MRP完成回传缺少来源单号或物料");
+            }
+            keys.add(new CompletionKey(callback.getNo(), callback.getProductCode()));
+        }
+        var numbers = keys.stream().map(CompletionKey::number).distinct().toList();
+        List<CompletionOrigin> origins;
+        if (monthly) {
+            origins = plnIssueMonthMapper.selectList(new LambdaQueryWrapper<PlnIssueMonthEntity>()
+                    .eq(PlnIssueMonthEntity::getTenantId, tenant).eq(PlnIssueMonthEntity::getFactoryCode, factory)
+                    .in(PlnIssueMonthEntity::getIssueMonthNo, numbers)).stream()
+                    .map(row -> new CompletionOrigin(new CompletionKey(row.getIssueMonthNo(), row.getProductCode()),
+                            row.getSourceMrpId(), row.getMpsLineId())).toList();
+        } else {
+            origins = plnIssueMapper.selectList(new LambdaQueryWrapper<PlnIssueEntity>()
+                    .eq(PlnIssueEntity::getTenantId, tenant).eq(PlnIssueEntity::getFactoryCode, factory)
+                    .in(PlnIssueEntity::getIssueNo, numbers)).stream()
+                    .map(row -> new CompletionOrigin(new CompletionKey(row.getIssueNo(), row.getProductCode()),
+                            row.getSourceMrpId(), row.getMpsLineId())).toList();
+        }
+        Map<CompletionKey, CompletionOrigin> byIssue = new HashMap<>();
+        for (var origin : origins) {
+            if (keys.contains(origin.key()) && byIssue.putIfAbsent(origin.key(), origin) != null) {
+                throw new CheckedException("完成回传存在重复来源计划：" + origin.key().number());
             }
         }
+        Map<CompletionKey, PlanMatMrpEntity> sources = completionSources(tenant, factory, keys, byIssue);
+
+        // 同一需求可以有多张来源计划或多个 MRP 行。按实际主键归并，数据库在原余额上加本次净变化。
+        Map<Long, BigDecimal> mrpDeltas = new TreeMap<>();
+        Map<CompletionKey, BigDecimal> demandDeltas = new HashMap<>();
+        for (var callback : callbacks) {
+            var key = new CompletionKey(callback.getNo(), callback.getProductCode());
+            var source = sources.get(key);
+            if (source == null || !Objects.equals(source.getMatCode(), key.material())) {
+                throw new CheckedException("完成回传缺少匹配物料的原MRP行：" + key.number() + "/" + key.material());
+            }
+            if (callback.getFinishNum() == null) {
+                continue;
+            }
+            mrpDeltas.merge(source.getId(), callback.getFinishNum(), BigDecimal::add);
+            if (Long.valueOf(0).equals(source.getSubitemBomId())) {
+                demandDeltas.merge(new CompletionKey(source.getPlanDemandNo(), source.getMatCode()),
+                        callback.getFinishNum(), BigDecimal::add);
+            }
+        }
+        var byDemandId = completionDemands(tenant, factory, demandDeltas);
+        for (var entry : mrpDeltas.entrySet()) {
+            int affected = baseMapper.update(null, new LambdaUpdateWrapper<PlanMatMrpEntity>()
+                    .eq(PlanMatMrpEntity::getTenantId, tenant).eq(PlanMatMrpEntity::getFactoryCode, factory)
+                    .eq(PlanMatMrpEntity::getId, entry.getKey())
+                    .apply("COALESCE(complete_num, 0) + {0} >= 0", entry.getValue())
+                    .setSql("complete_num = COALESCE(complete_num, 0) + {0}", entry.getValue()));
+            if (affected != 1) {
+                throw new CheckedException("原MRP行不存在或回冲后完成量为负：" + entry.getKey());
+            }
+        }
+        for (var entry : byDemandId.entrySet()) {
+            int affected = plnProductDemandMapper.update(null, new LambdaUpdateWrapper<PlnProductDemandEntity>()
+                    .eq(PlnProductDemandEntity::getTenantId, tenant).eq(PlnProductDemandEntity::getFactoryCode, factory)
+                    .eq(PlnProductDemandEntity::getId, entry.getKey())
+                    .apply("COALESCE(complete_num, 0) + {0} >= 0", entry.getValue())
+                    .setSql("complete_num = COALESCE(complete_num, 0) + {0}", entry.getValue()));
+            if (affected != 1) {
+                throw new CheckedException("原需求不存在或回冲后完成量为负：" + entry.getKey());
+            }
+        }
+        return true;
+    }
+
+    /** 依次使用冻结的 MRP 主键、MPS 根行或历史需求号定位。每条命令只采用自己的来源协议。 */
+    private Map<CompletionKey, PlanMatMrpEntity> completionSources(Long tenant, String factory,
+            Set<CompletionKey> keys, Map<CompletionKey, CompletionOrigin> issues) {
+        Set<Long> ids = new HashSet<>();
+        Set<Long> lines = new HashSet<>();
+        Set<String> legacy = new HashSet<>();
+        for (var key : keys) {
+            var issue = issues.get(key);
+            if (issue != null && issue.mrpId() != null) {
+                ids.add(issue.mrpId());
+            } else if (issue != null && issue.mpsLineId() != null) {
+                lines.add(issue.mpsLineId());
+            } else {
+                legacy.add(key.number());
+            }
+        }
+        var candidates = baseMapper.selectList(new LambdaQueryWrapper<PlanMatMrpEntity>()
+                .eq(PlanMatMrpEntity::getTenantId, tenant).eq(PlanMatMrpEntity::getFactoryCode, factory)
+                .and(where -> where.in(!ids.isEmpty(), PlanMatMrpEntity::getId, ids)
+                        .or(!lines.isEmpty()).nested(!lines.isEmpty(), root -> root.in(PlanMatMrpEntity::getMpsLineId, lines)
+                                .eq(PlanMatMrpEntity::getSubitemBomId, 0L))
+                        .or(!legacy.isEmpty()).in(!legacy.isEmpty(), PlanMatMrpEntity::getPlanDemandNo, legacy)));
+        Map<Long, PlanMatMrpEntity> byId = new HashMap<>();
+        Map<CompletionKey, List<PlanMatMrpEntity>> byMps = new HashMap<>();
+        Map<CompletionKey, List<PlanMatMrpEntity>> byLegacy = new HashMap<>();
+        for (var row : candidates) {
+            byId.put(row.getId(), row);
+            if (lines.contains(row.getMpsLineId()) && Long.valueOf(0).equals(row.getSubitemBomId())) {
+                var key = new CompletionKey(row.getMpsLineId().toString(), row.getMatCode());
+                byMps.computeIfAbsent(key, unused -> new ArrayList<>()).add(row);
+            }
+            if (legacy.contains(row.getPlanDemandNo())) {
+                var key = new CompletionKey(row.getPlanDemandNo(), row.getMatCode());
+                byLegacy.computeIfAbsent(key, unused -> new ArrayList<>()).add(row);
+            }
+        }
+        Map<CompletionKey, PlanMatMrpEntity> result = new HashMap<>();
+        for (var key : keys) {
+            var issue = issues.get(key);
+            if (issue != null && issue.mrpId() != null) {
+                result.put(key, byId.get(issue.mrpId()));
+                continue;
+            }
+            List<PlanMatMrpEntity> matches = issue != null && issue.mpsLineId() != null
+                    ? byMps.get(new CompletionKey(issue.mpsLineId().toString(), key.material())) : byLegacy.get(key);
+            if (matches == null || matches.size() != 1) {
+                throw new CheckedException("完成回传无法唯一定位原MRP行：" + key.number() + "/" + key.material());
+            }
+            result.put(key, matches.get(0));
+        }
+        return result;
+    }
+
+    /** 只有根物料回写对应产品需求。先核对组织、需求号及产品，再按主键有序更新。 */
+    private Map<Long, BigDecimal> completionDemands(Long tenant, String factory, Map<CompletionKey, BigDecimal> deltas) {
+        Map<Long, BigDecimal> result = new TreeMap<>();
+        if (deltas.isEmpty()) {
+            return result;
+        }
+        var numbers = deltas.keySet().stream().map(CompletionKey::number).distinct().toList();
+        var rows = plnProductDemandMapper.selectList(new LambdaQueryWrapper<PlnProductDemandEntity>()
+                .eq(PlnProductDemandEntity::getTenantId, tenant).eq(PlnProductDemandEntity::getFactoryCode, factory)
+                .in(PlnProductDemandEntity::getDemandNo, numbers));
+        Set<CompletionKey> found = new HashSet<>();
+        for (var row : rows) {
+            var key = new CompletionKey(row.getDemandNo(), row.getProductCode());
+            if (deltas.containsKey(key)) {
+                if (!found.add(key)) {
+                    throw new CheckedException("回传的需求号及产品重复：" + key.number());
+                }
+                result.put(row.getId(), deltas.get(key));
+            }
+        }
+        if (found.size() != deltas.size()) {
+            throw new CheckedException("当前工厂缺少与MRP根物料及需求号匹配的产品需求");
+        }
+        return result;
+    }
+
+    /** 单号与物料共同定位，保留两部分的原始边界。 */
+    private record CompletionKey(String number, String material) {
+    }
+
+    /** 原下达单冻结的物料需求行或主计划行，历史单据可能两者均空。 */
+    private record CompletionOrigin(CompletionKey key, Long mrpId, Long mpsLineId) {
     }
 
     /*

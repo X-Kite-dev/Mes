@@ -92,7 +92,8 @@ public class PlnApsMesDispatchWorker {
         var current = dispatchService.detail(row.getCaseId());
         require(Objects.equals(current.getOutboxId(), outboxId.toString()), "案件的当前下达单已变化，请刷新");
         require(processCore(outboxId), "下达任务尚未到期、已结束或正由其他工作器处理");
-        return dispatchService.detail(row.getCaseId());
+        // 发送期间案件可能推进，回包仍应对应操作人点选的那张下达单。
+        return dispatchService.readOriginal(null, outboxId).dispatch();
     }
 
     /** 在调度器恢复的组织内处理原单；其他实例已领取或已完成时返回 false。 */
@@ -215,7 +216,7 @@ public class PlnApsMesDispatchWorker {
         try {
             newTransaction().executeWithoutResult(status -> {
                 var row = lockOwned(claimed.getId(), lease);
-                var orders = send(row.getSelectedTaskId(), item);
+                var orders = send(row, item);
                 var confirmed = receipt(item, "SUCCEEDED", "MES已幂等接收生产计划和锁定工序快照");
                 checkpoint(row, confirmed.setMesOrders(orders), total);
             });
@@ -259,15 +260,17 @@ public class PlnApsMesDispatchWorker {
     }
 
     /** 核验发布时冻结的下达单元，取得该单元对应的全部 MES 原工单。 */
-    private List<PlnApsMesDispatchDTO.MesOrderReceipt> send(Long selectedTaskId, PlnApsMesDispatchDTO.PlanItem item) {
-        dispatchService.verifyFrozenItem(selectedTaskId, item);
+    private List<PlnApsMesDispatchDTO.MesOrderReceipt> send(PlnApsMesDispatchOutboxEntity row,
+                                                           PlnApsMesDispatchDTO.PlanItem item) {
+        dispatchService.verifyFrozenItem(row.getSelectedTaskId(), item);
         List<Long> issueIds = item.getIssueIds() == null || item.getIssueIds().isEmpty()
                 ? List.of(parseId(item.getIssueId())) : item.getIssueIds().stream().map(PlnApsMesDispatchWorker::parseId).toList();
         PlnIssueModuleDTO command = new PlnIssueModuleDTO();
         command.setIds(issueIds.toArray(Long[]::new));
         command.setWorkshopCode(item.getWorkshopCode());
         command.setWorkshopName(item.getWorkshopName());
-        var orders = schedulingEngineService.issueToMesWithReceipts(command);
+        var orders = row.getAttemptCount() > 1 ? schedulingEngineService.resumeMesDispatch(command)
+                : schedulingEngineService.issueToMesWithReceipts(command);
         require(orders != null && !orders.isEmpty(), "MES未返回任何已确认的生产工单");
         return orders;
     }

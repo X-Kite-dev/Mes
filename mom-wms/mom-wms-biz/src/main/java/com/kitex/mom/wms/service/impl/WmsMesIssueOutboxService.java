@@ -342,7 +342,9 @@ public class WmsMesIssueOutboxService {
 
 	public int processDue(int limit) {
 		int delivered = 0;
-		for (WmsMesIssueOutboxEntity candidate : mapper.dueAcrossTenants(Math.min(100, Math.max(1, limit)))) {
+		int batchSize = Math.min(100, Math.max(1, limit));
+		var candidates = mapper.dueAcrossTenants(LocalDateTime.now(), batchSize);
+		for (WmsMesIssueOutboxEntity candidate : candidates) {
 			String previous = FactoryContextHolder.getFactoryCode();
 			try {
 				FactoryContextHolder.setFactoryCode(candidate.getFactoryCode());

@@ -84,7 +84,11 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 	@Override
 	@Transactional(readOnly = true)
 	public IPage<MesWarehouseFeedEntity> pageForWorkOrder(Page<MesWarehouseFeedEntity> page, String taskCode) {
-		String factory = factoryAccess.require("read");
+		return readWorkOrderFeeds(page, taskCode, factoryAccess.require("read"));
+	}
+
+	private IPage<MesWarehouseFeedEntity> readWorkOrderFeeds(Page<MesWarehouseFeedEntity> page,
+			String taskCode, String factory) {
 		if (StrUtil.isBlank(taskCode)) {
 			throw new CheckedException("请提供投料记录所属的完整生产工单号");
 		}
@@ -93,13 +97,33 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 		return page(page, new LambdaQueryWrapper<MesWarehouseFeedEntity>()
 				.select(MesWarehouseFeedEntity::getId, MesWarehouseFeedEntity::getTenantId, MesWarehouseFeedEntity::getFactoryCode,
 						MesWarehouseFeedEntity::getTaskCode, MesWarehouseFeedEntity::getArrangeCode, MesWarehouseFeedEntity::getProduceTaskCode,
-						MesWarehouseFeedEntity::getRequirementMatCode, MesWarehouseFeedEntity::getMatCode, MesWarehouseFeedEntity::getMatUnit,
-						MesWarehouseFeedEntity::getMatBatch, MesWarehouseFeedEntity::getMatBarcode, MesWarehouseFeedEntity::getFeedNum,
+						MesWarehouseFeedEntity::getRequirementMatCode, MesWarehouseFeedEntity::getReservationNo, MesWarehouseFeedEntity::getSubstituteFlag,
+						MesWarehouseFeedEntity::getSubstituteRatio, MesWarehouseFeedEntity::getMatCode, MesWarehouseFeedEntity::getMatUnit,
+						MesWarehouseFeedEntity::getMatBatch, MesWarehouseFeedEntity::getMatBarcode, MesWarehouseFeedEntity::getFeedNum, MesWarehouseFeedEntity::getWithdrawnNum,
 						MesWarehouseFeedEntity::getUsedNum, MesWarehouseFeedEntity::getFeedTime)
 				.eq(MesWarehouseFeedEntity::getTenantId, TenantContextHolder.getTenantId())
 				.eq(MesWarehouseFeedEntity::getFactoryCode, factory)
 				.eq(MesWarehouseFeedEntity::getTaskCode, taskCode)
 				.orderByDesc(MesWarehouseFeedEntity::getId));
+	}
+
+	/** {@inheritDoc} */
+	@Override
+	@Transactional(readOnly = true)
+	public IPage<MesWorkOrderFeedDTO> workOrderBalances(Page<MesWarehouseFeedEntity> page, String taskCode) {
+		String factory = factoryAccess.require("read");
+		var feeds = readWorkOrderFeeds(page, taskCode, factory);
+		var rows = feeds.getRecords();
+		if (rows.isEmpty()) {
+			return feeds.convert(MesWorkOrderFeedDTO::new);
+		}
+		var orders = rows.stream()
+				.filter(f -> MesFeedDemandBalances.relevant(f.getRequirementMatCode(), f.getMatCode(), f.getSubstituteFlag()))
+				.map(MesWarehouseFeedEntity::getTaskCode).collect(Collectors.toSet());
+		var balances = new MesFeedDemandBalances(mesTaskMapper, TenantContextHolder.getTenantId(), factory, orders);
+		return feeds.convert(f -> new MesWorkOrderFeedDTO(f, balances.read(taskCode, f.getRequirementMatCode(),
+				f.getMatCode(), f.getSubstituteFlag(), f.getSubstituteRatio(), f.getMatUnit(),
+				f.getUsedNum(), f.getWithdrawnNum(), f.remainingQuantity())));
 	}
 
 	/**
@@ -164,18 +188,11 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 		feed.setProduceTaskCode(arrange.getProduceTaskCode());
 		feed.setFactoryCode(factory);
 		feed.setTenantId(tenant);
-		String bomSnapshot = mesTask.getBomSnapshot();
 		reworkMaterialPlans.assertReady(mesTask);
-		MesMaterialSubstituteResolver.Binding binding = MesMaterialSubstituteResolver.resolveFeedBinding(
-				bomSnapshot, feed.getMatCode(), feed.getRequirementMatCode());
-		if (consumptionMode == MesMaterialConsumptionModeResolver.Mode.MIXED) {
-			var demand = com.kitex.mom.mes.util.MesTaskUtils.getCurrentProcess(mesTask.getProcessRouteSnapshot(),
-					arrange.getRouteCode(), arrange.getSourceRouteNodeCode()).getMdmProcessProcedureMatList();
-			require(MesMaterialConsumptionModeResolver.partition(consumptionMode, demand,
-									MesMaterialConsumptionModeResolver.Mode.FEED).stream()
-							.anyMatch(row -> binding.requirementMatCode().equals(row.getMaterialCode())),
-					"本需求冻结为倒冲方式，不能手工投料再次扣库");
-		}
+		var bindings = MesMaterialConsumptionModeResolver.manualFeedBindings(mesTask, arrange, consumptionMode,
+				feed.getMatCode(), feed.getRequirementMatCode());
+		require(bindings.size() == 1, "当前工序有多个可用需求，请选择本次投料对应的需求物料");
+		var binding = bindings.get(0);
 		feed.setRequirementMatCode(binding.requirementMatCode());
 		feed.setSubstituteFlag(binding.substitute());
 		feed.setSubstituteRatio(binding.ratio());
@@ -358,7 +375,7 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 					row.getSubstituteRatio().signum() <= 0) {
 				throw new CheckedException("返工历史投料量或替代比例不明，须先核对实物");
 			}
-			used = used.add(row.getFeedNum().divide(row.getSubstituteRatio(), 8, java.math.RoundingMode.UNNECESSARY));
+			used = used.add(row.effectiveFeedQuantity().divide(row.getSubstituteRatio(), 8, java.math.RoundingMode.UNNECESSARY));
 		}
 		if (used.compareTo(requirement.getQuantity().multiply(task.getNoticeNum())) > 0) {
 			throw new CheckedException("返工累计投料超过批准补料总量，不得以重复投料绕过额度");
@@ -575,11 +592,7 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 					.eq(MesWarehouseFeedEntity::getFeedNum, consumption.feedQuantity())
 					.eq(MesWarehouseFeedEntity::getMatUnit, consumption.matUnit())
 					.eq(MesWarehouseFeedEntity::getIsLock, Boolean.FALSE);
-			if (feed.getUsedNum() == null) {
-				update.isNull(MesWarehouseFeedEntity::getUsedNum);
-			} else {
-				update.eq(MesWarehouseFeedEntity::getUsedNum, consumption.usedBefore());
-			}
+			update.eq(MesWarehouseFeedEntity::getUsedNum, consumption.usedBefore());
 			require(baseMapper.update(null, update.set(MesWarehouseFeedEntity::getUsedNum, consumption.usedAfter())) ==
 							1,
 					"实际GOOD投料耗用更新失败，整次报工回滚");
@@ -664,7 +677,22 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 	@Override
 	public List<MesWarehouseFeedLeftDTO> queryTaskFeedList(MesWarehouseFeedLeftDTO query) {
 		query.setFactoryCode(factoryAccess.require("read"));
-		return baseMapper.queryTaskFeedList(query);
+		Long tenant = TenantContextHolder.getTenantId();
+		var rows = baseMapper.queryTaskFeedList(query, tenant);
+		fillGroupDemandBalances(rows, tenant, query.getFactoryCode());
+		return rows;
+	}
+
+	/** 工站与管理端共用按原比例分组的未耗量，整组余额不能归属到其中某一笔投料。 */
+	private void fillGroupDemandBalances(List<MesWarehouseFeedLeftDTO> rows, Long tenant, String factory) {
+		var orders = rows.stream()
+				.filter(f -> MesFeedDemandBalances.relevant(f.getRequirementMatCode(), f.getMatCode(), f.getSubstituteFlag()))
+				.map(MesWarehouseFeedLeftDTO::getTaskCode).collect(Collectors.toSet());
+		var balances = new MesFeedDemandBalances(mesTaskMapper, tenant, factory, orders);
+		for (var row : rows) {
+			row.setDemandBalance(balances.read(row.getTaskCode(), row.getRequirementMatCode(), row.getMatCode(),
+					row.getSubstituteFlag(), row.getSubstituteRatio(), row.getMatUnit(), null, null, row.getLeftNum()));
+		}
 	}
 
 	/**
@@ -678,7 +706,38 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 	public IPage<MesWarehouseFeedLeftDTO> queryLeftPage(Page<MesWarehouseFeedLeftDTO> pageParam,
 	                                                    MesWarehouseFeedLeftDTO query) {
 		query.setFactoryCode(factoryAccess.require("read"));
-		return baseMapper.queryLeftPage(pageParam, query);
+		Long tenant = TenantContextHolder.getTenantId();
+		var result = baseMapper.queryLeftPage(pageParam, query, tenant);
+		fillGroupDemandBalances(result.getRecords(), tenant, query.getFactoryCode());
+		return result;
+	}
+
+	/** {@inheritDoc} */
+	@Override
+	public IPage<MesWarehouseFeedUsageDTO> usagePage(Page<MesWarehouseFeedUsageDTO> page, String keyword, String usageState) {
+		String factory = factoryAccess.require("read");
+		String filter = StrUtil.trimToEmpty(usageState);
+		if (!filter.isEmpty() && !Set.of("UNUSED", "PARTIAL", "USED", "WITHDRAWN", "HAS_WITHDRAWAL", "UNKNOWN").contains(filter)) {
+			throw new CheckedException("无法识别投料使用状态");
+		}
+		page.setCurrent(Math.max(1, page.getCurrent()));
+		page.setSize(Math.max(1, Math.min(100, page.getSize())));
+		Long tenant = TenantContextHolder.getTenantId();
+		var result = baseMapper.usagePage(page, tenant, factory, StrUtil.trimToEmpty(keyword), filter);
+		var orders = result.getRecords().stream()
+				.filter(f -> MesFeedDemandBalances.relevant(f.getRequirementMatCode(), f.getMatCode(), f.getSubstituteFlag()))
+				.map(MesWarehouseFeedUsageDTO::getTaskCode).collect(Collectors.toSet());
+		var balances = new MesFeedDemandBalances(mesTaskMapper, tenant, factory, orders);
+		for (var row : result.getRecords()) {
+			// remaining 只在 SQL 已确认原行单位、实耗及撤料守恒时返回。
+			boolean known = row.getRemaining() != null;
+			row.setDemandBalance(balances.read(row.getTaskCode(), row.getRequirementMatCode(), row.getMatCode(),
+					row.getSubstituteFlag(), row.getSubstituteRatio(), row.getMatUnit(),
+					known ? new BigDecimal(row.getUsedNum()) : null,
+					known ? new BigDecimal(row.getWithdrawnNum()) : null,
+					known ? new BigDecimal(row.getRemaining()) : null));
+		}
+		return result;
 	}
 
 }

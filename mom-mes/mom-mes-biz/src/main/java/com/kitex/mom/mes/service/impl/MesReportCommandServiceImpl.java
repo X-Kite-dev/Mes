@@ -8,9 +8,11 @@ import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.mes.dto.MesReportCommandReceiptDTO;
 import com.kitex.mom.mes.dto.MesReportOperatorContextDTO;
+import com.kitex.mom.mes.dto.MesReportRecoveryDTO;
 import com.kitex.mom.mes.dto.MesTaskReportVO;
 import com.kitex.mom.mes.entity.MesReportCommandEntity;
 import com.kitex.mom.mes.entity.MesReportRequestCloseEntity;
+import com.kitex.mom.mes.entity.MesTimingExceptionEntity;
 import com.kitex.mom.mes.entity.MesTaskReportEntity;
 import com.kitex.mom.mes.enums.MesReportChannelEnum;
 import com.kitex.mom.mes.mapper.MesReportCommandMapper;
@@ -20,6 +22,7 @@ import com.kitex.mom.mes.service.MesReportRequestCloseService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -248,12 +251,66 @@ public class MesReportCommandServiceImpl extends ServiceImpl<MesReportCommandMap
 	@Transactional(readOnly = true)
 	public MesReportCommandReceiptDTO receipt(String requestId) {
 		String factory = factoryAccess.require("read");
-		MesReportCommandEntity old = baseMapper.findPermanent(TenantContextHolder.getTenantId(), requestId(requestId));
+		var receipt = findReceipt(factory, requestId(requestId));
+		require(receipt != null, "当前工厂下未找到本人原号回执；这不证明未执行，请保留原号原正文");
+		return receipt;
+	}
+
+	/** {@inheritDoc} 同一快照避免并发报工提交后，前一次读不到回执而后一次已读到消费记录。 */
+	@Override
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesReportRecoveryDTO recovery(String requestId) {
+		String factory = factoryAccess.require("read");
+		String original = requestId(requestId);
+		var receipt = findReceipt(factory, original);
+		if (receipt != null) {
+			return new MesReportRecoveryDTO(original, "FINAL", receipt, null);
+		}
+		var actor = SecurityUtils.getUser();
+		var timing = reportMapper.findOperatorTiming(TenantContextHolder.getTenantId(), factory,
+				actor.getId(), actor.getUsername(), original);
+		if (timing == null) {
+			return new MesReportRecoveryDTO(original, "UNCONFIRMED", null, null);
+		}
+		require(!"CONSUMED".equals(timing.getStatus()), "原时间许可已消费但缺少正式报工回执，请核对原单");
+		var progress = new MesReportRecoveryDTO.Timing(timing.getId().toString(),
+				timingStatus(timing, reportMapper.timingClock()), timing.getLimitUntil(),
+				timing.getApprovedUntil(), timing.getContextJson());
+		return new MesReportRecoveryDTO(original, "TIMING", null, progress);
+	}
+
+	/** 批准截止的最后一刻仍可报工；新申请的截止必须严格晚于数据库当前时间。 */
+	private String timingStatus(MesTimingExceptionEntity timing, LocalDateTime now) {
+		if (timing.getLimitUntil() == null) {
+			return "NO_EXTENSION";
+		}
+		if ("APPROVED".equals(timing.getStatus())) {
+			LocalDateTime approved = timing.getApprovedUntil();
+			require(approved != null && !approved.isAfter(timing.getLimitUntil()), "原延期批准时限与工艺上限不一致");
+			return now.isAfter(approved) ? "EXPIRED" : "APPROVED";
+		}
+		if (!now.isBefore(timing.getLimitUntil())) {
+			return "EXPIRED";
+		}
+		if ("SUBMITTED".equals(timing.getStatus())) {
+			require(timing.getProposedUntil() != null, "原延期申请缺少截止时间");
+			if (!now.isBefore(timing.getProposedUntil())) {
+				return "PROPOSAL_EXPIRED";
+			}
+		}
+		return timing.getStatus();
+	}
+
+	/** 返回本人成功或封存的永久回执。仅两份账均查无时返回空，身份不符仍按原合同拒绝。 */
+	private MesReportCommandReceiptDTO findReceipt(String factory, String requestId) {
+		MesReportCommandEntity old = baseMapper.findPermanent(TenantContextHolder.getTenantId(), requestId);
 		if (old == null) {
-			MesReportRequestCloseEntity closed = requestCloses.findOwn(requestId(requestId));
-			require(closed != null, "当前工厂下未找到本人原号回执；这不证明未执行，请保留原号原正文");
+			MesReportRequestCloseEntity closed = requestCloses.findOwn(requestId);
+			if (closed == null) {
+				return null;
+			}
 			return new MesReportCommandReceiptDTO().setRequestId(closed.getRequestId())
-					.setAcceptedStatus(closed.getStatus()).setCurrentReportStatus("NOT_EXECUTED")
+					.setAcceptedStatus(closed.getStatus()).setCurrentReportStatus("NOT_EXECUTED").setCurrentEffectiveQuantity("0")
 					.setCommandVersion(closed.getCommandVersion()).setCommandSnapshot(closed.getCommandSnapshot())
 					.setRequestFingerprint(closed.getRequestFingerprint()).setCloseReason(closed.getReason());
 		}
@@ -266,6 +323,7 @@ public class MesReportCommandServiceImpl extends ServiceImpl<MesReportCommandMap
 		return new MesReportCommandReceiptDTO().setRequestId(old.getRequestId())
 				.setReportId(old.getReportId().toString()).setAcceptedStatus(old.getStatus())
 				.setCurrentReportStatus(report == null ? "UNAVAILABLE" : report.getStatus())
+				.setCurrentEffectiveQuantity(report == null ? null : decimal(report.getEffectiveReportNum()))
 				.setResultSnapshot(old.getResultSnapshot()).setCommandVersion(old.getCommandVersion())
 				.setCommandSnapshot(old.getCommandSnapshot()).setRequestFingerprint(old.getRequestFingerprint());
 	}

@@ -121,7 +121,7 @@ public class WmsPurchaseInNoticeController {
     @GetMapping("/voidObj")
     public R voidObj(@RequestParam Long id) {
         WmsInNoticeHandler handler = WmsInNoticeFactory.getHandler(billType);
-        handler.voidObjs(id);
+        handler.voidObjs(id, billType);
         return R.ok();
     }
 

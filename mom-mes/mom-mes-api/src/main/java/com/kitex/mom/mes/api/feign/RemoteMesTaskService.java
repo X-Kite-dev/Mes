@@ -12,6 +12,7 @@ import com.kitex.mom.mes.vo.MesTaskReportOmsVO;
 import org.springframework.cloud.openfeign.FeignClient;
 import org.springframework.cloud.openfeign.SpringQueryMap;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -70,6 +71,26 @@ public interface RemoteMesTaskService {
     @NoToken
     @PostMapping("/mesTask/internal/inspection-revision-execution")
     R<MesInspectionRevisionExecutionReceiptDTO> executeInspectionRevision(@RequestBody MesInspectionRevisionExecutionDTO command);
+
+    /** 收样岗位用当前用户令牌查询原派工报工，按生产、派工和报检查看权限同时核对。 */
+    @GetMapping("/mesDispatchHistory/{arrangeId}/report-output/{reportId}/handover-source")
+    R<MesDispatchReportOutputDTO.HandoverSource> handoverSource(@PathVariable("arrangeId") String arrangeId,
+            @PathVariable("reportId") String reportId);
+
+    /** 实名质量人员通过 QMS 的已复核原申请保全或解除指定库存。 */
+    @InternalCall(userTokenRequired = true)
+    @PostMapping("/mesTask/internal/disposition-return-preparation")
+    R<MesDispositionPreparation.Receipt> prepareDispositionReturn(@RequestBody MesInspectionRevisionExecutionDTO command);
+
+    /** 由 QMS 按明确的入账动作签发，回执未知时沿同一申请号续投。 */
+    @InternalCall(userTokenRequired = true)
+    @PostMapping("/mesTask/internal/disposition-return-posting")
+    R<MesDispositionPreparation.Posting> postDispositionReturn(@RequestBody MesInspectionRevisionExecutionDTO command);
+
+    /** 按 QMS 已入账事件签发办结，MES 核对本地应用后解保，同号可回读。 */
+    @InternalCall(userTokenRequired = true)
+    @PostMapping("/mesTask/internal/disposition-return-completion")
+    R<MesDispositionPreparation.Completion> completeDispositionReturn(@RequestBody MesInspectionRevisionExecutionDTO command);
 
     @PostMapping("/mesTask/quality-disposition")
     R<Void> recordQualityDisposition(@RequestBody MesQualityDispositionDTO command);
@@ -131,6 +152,25 @@ public interface RemoteMesTaskService {
     @PostMapping("/mesApsSchedule/internal/apply")
     R<MesApsLocalScheduleDTO.ApplyReceipt> applyApsLocalSchedule(
             @RequestBody MesApsLocalScheduleDTO.ApplyCommand command);
+
+    /** 以来源计划和实际工厂核缺料重排范围，合批次来源也须查到已接单事实。 */
+    @InternalCall(userTokenRequired = true)
+    @GetMapping("/mesApsSchedule/internal/shortage-states")
+    R<MesApsLocalScheduleDTO.StateBundle> shortageStates(
+            @RequestParam("planNo") String planNo, @RequestParam("factoryCode") String factoryCode);
+
+    /** 核对一张 APS 执行批的实际工单、来源份额与逐工序执行状态。 */
+    @InternalCall(userTokenRequired = true)
+    @PostMapping("/mesApsSchedule/internal/shortage-batch-states")
+    R<MesApsLocalScheduleDTO.StateBundle> shortageBatchStates(
+            @RequestParam("planNo") String planNo, @RequestParam("factoryCode") String factoryCode,
+            @RequestBody MesShortageBatchDTO batch);
+
+    /** 缺料发布或回退沿原复核人办理。仅核回执时，MES 查无记录也不得发起新排程。 */
+    @InternalCall(userTokenRequired = true)
+    @PostMapping("/mesApsSchedule/internal/shortage-decision")
+    R<MesApsLocalScheduleDTO.ApplyReceipt> applyShortageDecision(
+            @RequestBody MesApsLocalScheduleDTO.ApplyCommand command, @RequestParam("receiptOnly") boolean receiptOnly);
 
     /**
      * 必须转发当前实名令牌，读取原应用账及当前精确计划，不能匿名核销。

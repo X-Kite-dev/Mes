@@ -16,8 +16,9 @@ import org.apache.ibatis.annotations.Select;
 public interface MesWarehouseStockFeedJudgeMapper extends MomBaseMapper<MesWarehouseStockFeedJudgeEntity> {
 
     /**
-     * 对业务键和永久请求号加事务级串行锁。
+     * 对业务键和永久请求号加事务级串行锁，持有到本次提交或回滚。
+     * @return 取得锁后返回 1，供 MyBatis 映射查询结果
      */
-    @Select("SELECT pg_advisory_xact_lock(hashtextextended(CONCAT('MES_MATERIAL_RETURN:', #{key}), 0))")
-    void lockKey(@Param("key") String key);
+    @Select("SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(CONCAT('MES_MATERIAL_RETURN:', #{key}), 0))")
+    Integer lockKey(@Param("key") String key);
 }

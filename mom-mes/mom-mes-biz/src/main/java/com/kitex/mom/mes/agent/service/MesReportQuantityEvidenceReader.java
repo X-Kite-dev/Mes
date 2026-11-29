@@ -185,7 +185,8 @@ public class MesReportQuantityEvidenceReader {
                     || header.getInStockQuantity().compareTo(reverse) < 0 || !Objects.equals(header.getMesTaskCode(), taskCode)) {
                 gaps.add("入库回执" + header.getId() + "的原数量、红冲量或工单身份不完整");
             } else {
-                BigDecimal expected = header.getInStockQuantity().subtract(reverse);
+                BigDecimal expected = header.getVoidNoticeId() == null
+                        ? header.getInStockQuantity().subtract(reverse) : BigDecimal.ZERO;
                 headerNet = headerNet.add(expected);
                 if (expected.compareTo(allocatedByReceipt.getOrDefault(header.getId(), BigDecimal.ZERO)) != 0) {
                     gaps.add("入库回执" + header.getId() + "与其原报工净来源不等额，不能由其他回执差额抵消");
@@ -196,7 +197,7 @@ public class MesReportQuantityEvidenceReader {
                 && netTotal.compareTo(headerNet) == 0;
         checks.add(new MesReportQuantityConsistencyDTO.Check().setCode("INBOUND_SOURCE").setName("入库申请净来源")
                 .setState(inboundMatches ? "PASS" : "UNKNOWN")
-                .setSummary(inboundMatches ? "逐回执及工单总量均与红冲后净来源等额；不代表仓库实收" : "工单、入库申请回执与净来源未核平，历史缺来源不能补造"));
+                .setSummary(inboundMatches ? "逐回执及工单总量均与红冲、作废后的净来源等额；不代表仓库实收" : "工单、入库申请回执与净来源未核平，历史缺来源不能补造"));
         if (rows.isEmpty()) {
             gaps.add("尚无报工记录，不能证明数量链已形成");
         }

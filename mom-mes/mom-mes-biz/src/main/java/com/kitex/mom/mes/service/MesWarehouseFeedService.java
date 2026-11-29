@@ -4,6 +4,8 @@ import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.IService;
 import com.kitex.mom.mes.dto.MesWarehouseFeedLeftDTO;
+import com.kitex.mom.mes.dto.MesWarehouseFeedUsageDTO;
+import com.kitex.mom.mes.dto.MesWorkOrderFeedDTO;
 import com.kitex.mom.mes.dto.MesWarehouseUseDTO;
 import com.kitex.mom.mes.entity.MesWarehouseFeedEntity;
 
@@ -14,8 +16,21 @@ import java.util.List;
  */
 public interface MesWarehouseFeedService extends IService<MesWarehouseFeedEntity> {
 
+	/**
+	 * 分页读取当前实际工厂的投料与使用状态，按原单位精确计算未耗量。
+	 * @param page 原行页码、每页行数
+	 * @param keyword 可选物料、批次或业务单号片段
+	 * @param usageState 可选 UNUSED、PARTIAL、USED、HAS_WITHDRAWAL、WITHDRAWN 或 UNKNOWN
+	 * @return 同组织且满足使用状态的投料原行
+	 */
+	IPage<MesWarehouseFeedUsageDTO> usagePage(Page<MesWarehouseFeedUsageDTO> page, String keyword, String usageState);
+
+
     /** 按准确工单号读取当前租户、工厂的投料批次，保留实际物料、单位及原投料主键。 */
     IPage<MesWarehouseFeedEntity> pageForWorkOrder(Page<MesWarehouseFeedEntity> page, String taskCode);
+
+	/** 在同一工单的投料页回读原绑定与工位余额，替代投料同时按冻结需求单位核账。 */
+	IPage<MesWorkOrderFeedDTO> workOrderBalances(Page<MesWarehouseFeedEntity> page, String taskCode);
 
     /**
      * pad投料接口

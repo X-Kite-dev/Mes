@@ -71,8 +71,7 @@ final class MesExecutionQuantityCompatibility {
 			}
 		}
 		// 沿原contract的初始remaining公式，不把允许超报上限改成另一套历史报工语义。
-		BigDecimal requiredQuantity = Boolean.TRUE.equals(overReportAllowed)
-				? dispatchQuantity.multiply(BigDecimal.ONE.add(overReportRate)) : dispatchQuantity;
+		BigDecimal requiredQuantity = initialReportLimit(dispatchQuantity, overReportAllowed, overReportRate);
 		if (!Boolean.TRUE.equals(partialReportAllowed)) {
 			if (exactOne(mode) && requiredQuantity.compareTo(BigDecimal.ONE) != 0) {
 				throw new CheckedException("单件模式一次报完的实际必报量须为1；请允许分批或关闭超报");
@@ -81,6 +80,12 @@ final class MesExecutionQuantityCompatibility {
 				throw new CheckedException("关闭分批后，单次报工上限不能小于含允许超报量的本行一次必报量");
 			}
 		}
+	}
+
+	/** 新派工的初始可报上限。一次报完时须用同一含超报量口径核单次上限与箱容量。 */
+	static BigDecimal initialReportLimit(BigDecimal dispatchQuantity, Boolean overReportAllowed, BigDecimal overReportRate) {
+		return Boolean.TRUE.equals(overReportAllowed)
+				? dispatchQuantity.multiply(BigDecimal.ONE.add(overReportRate)) : dispatchQuantity;
 	}
 
 	/**

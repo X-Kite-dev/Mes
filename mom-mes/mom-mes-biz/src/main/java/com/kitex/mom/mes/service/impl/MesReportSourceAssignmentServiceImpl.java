@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.util.SecurityUtils;
+import com.kitex.mom.mdm.enums.MaterialInboundAllocationMode;
 import com.kitex.mom.mes.dto.MesReportSourceAssignmentDTO;
 import com.kitex.mom.mes.entity.*;
 import com.kitex.mom.mes.enums.ReportModeEnum;
@@ -158,9 +159,10 @@ public class MesReportSourceAssignmentServiceImpl
                                                               List<MesReportSourceAssignmentDTO.Allocation> chosen, String requestFingerprint,
                                                               MesTaskReportEntity target, MesTaskEntity task, String factory) {
         Facts facts = facts(task, target.getId(), factory);
-        require(Boolean.TRUE.equals(facts.view().getEligible())
-                        && Objects.equals(facts.view().getFingerprint(), command.getExpectedFingerprint()),
+        require(Objects.equals(facts.view().getFingerprint(), command.getExpectedFingerprint()),
                 "当前报工/来源/数量或其他核定已变化，须重采后核清，不覆盖旧事实");
+        require(Boolean.TRUE.equals(facts.view().getEligible()),
+                StrUtil.blankToDefault(facts.view().getEligibilityReason(), String.join("；", facts.view().getGaps())));
         BigDecimal effective = effective(target);
         ReportModeEnum mode;
         try {
@@ -174,8 +176,9 @@ public class MesReportSourceAssignmentServiceImpl
         BigDecimal sum = chosen.stream().map(row -> quantity(row.getQuantity())).reduce(BigDecimal.ZERO, BigDecimal::add);
         require(effective != null && effective.signum() > 0 && sum.compareTo(effective) == 0,
                 "本次全部来源份额必须严格等于当前有效报工量，不允许缺量或比例猜量");
-        Map<String, BigDecimal> capacities = new HashMap<>();
-        facts.view().getSources().forEach(row -> capacities.put(row.getAllocationId(), quantity(row.getAllocatedQuantity())));
+        var sources = facts.view().getSources().stream().collect(Collectors.toMap(
+                MesReportSourceAssignmentDTO.Source::getAllocationId, source -> source));
+        boolean wholePieces = MaterialInboundAllocationMode.WHOLE_IN_ORDER.name().equals(facts.view().getInboundAllocationMode());
         Map<String, BigDecimal> assigned = new HashMap<>(facts.assigned());
         // 重新核清以本报工的新版本替换其当前有效贡献，不重复累加旧版本。
         var prior = facts.validByReport().get(target.getId());
@@ -184,9 +187,13 @@ public class MesReportSourceAssignmentServiceImpl
                     quantity(row.getQuantity()).negate(), BigDecimal::add));
         }
         for (var row : chosen) {
-            require(capacities.containsKey(row.getAllocationId()), "只能选择原物理工单完整APS来源，不允许自造或跨工厂来源");
-            BigDecimal after = assigned.getOrDefault(row.getAllocationId(), BigDecimal.ZERO).add(quantity(row.getQuantity()));
-            require(after.compareTo(capacities.get(row.getAllocationId())) <= 0, "来源已核定有效量超过原来源分配量");
+            var source = sources.get(row.getAllocationId());
+            require(source != null, "只能选择原物理工单完整APS来源，不允许自造或跨工厂来源");
+            BigDecimal share = quantity(row.getQuantity());
+            require(!wholePieces || !hasFraction(share), "工单 " + task.getCode() + " 按整件核定，来源计划 "
+                    + source.getIssueNo() + " 的份额 " + row.getQuantity() + " 须为整数");
+            BigDecimal after = assigned.getOrDefault(row.getAllocationId(), BigDecimal.ZERO).add(share);
+            require(after.compareTo(quantity(source.getAllocatedQuantity())) <= 0, "来源已核定有效量超过原来源分配量");
         }
         int version = facts.latestByReport().containsKey(target.getId())
                 ? facts.latestByReport().get(target.getId()).getAssignmentVersion() + 1 : 1;
@@ -262,6 +269,12 @@ public class MesReportSourceAssignmentServiceImpl
                 .setTaskCode(task.getCode()).setTargetReportId(targetReportId == null ? null : targetReportId.toString())
                 .setPlannedQuantity(decimal(task.getNoticeNum())).setSettledQuantity(decimal(task.getCompleteNum()))
                 .setEligible(false).setSourceComplete(false);
+        try {
+            view.setInboundAllocationMode(MesBatchInboundAllocation.mode(task).name());
+        } catch (CheckedException exception) {
+            view.getGaps().add("工单 " + task.getCode() + " 的冻结物料口径缺失或无效，请核对接单记录");
+        }
+        boolean wholePieces = MaterialInboundAllocationMode.WHOLE_IN_ORDER.name().equals(view.getInboundAllocationMode());
         if (terminals.size() != 1) {
             view.getGaps().add("必须有唯一完整末序；多末序/拆装输出不能跨工序累计或取首条猜量");
             return emptyFacts(view);
@@ -278,6 +291,9 @@ public class MesReportSourceAssignmentServiceImpl
                     || StrUtil.isBlank(row.getIssueNo()) || !issueIds.add(row.getIssueId())
                     || row.getAllocatedQuantity() == null || row.getAllocatedQuantity().signum() <= 0) {
                 view.getGaps().add("原APS来源身份、唯一性或数量不可核验");
+            }
+            if (wholePieces && hasFraction(row.getAllocatedQuantity())) {
+                view.getGaps().add("来源计划 " + row.getIssueNo() + " 的原分配量含小数，请核对整件工单下达记录");
             }
             allocated = allocated.add(row.getAllocatedQuantity() == null ? BigDecimal.ZERO : row.getAllocatedQuantity());
             sourceRows.add(Arrays.asList(row.getId().toString(), Objects.toString(row.getIssueId(), null), row.getIssueNo(),
@@ -338,21 +354,31 @@ public class MesReportSourceAssignmentServiceImpl
                 current.setAssignmentState("REVERSED");
                 continue;
             }
-            BigDecimal quantity = effective(report);
-            if (!"EFFECTIVE".equals(report.getStatus()) || quantity == null || quantity.signum() < 0
-                    || StrUtil.isNotBlank(report.getExecutionKind()) && !"NORMAL".equals(report.getExecutionKind())
-                    || !Objects.equals(report.getMatCode(), task.getMatCode())
-                    || report.getReportNum() == null || quantity.compareTo(report.getReportNum()) > 0) {
+            // 来源分摊与末序报工列表采用同一产出口径，原报工减去纠正量必须等于当前有效量。
+            BigDecimal quantity = MesReportOutputBalance.read(report).effective();
+            if (!"EFFECTIVE".equals(report.getStatus()) || quantity == null
+                    || !Objects.equals(report.getMatCode(), task.getMatCode())) {
                 view.getGaps().add("报工" + report.getId() + "状态、产品或当前有效量不可核验");
                 current.setAssignmentState("STALE");
                 sourceComplete = false;
                 continue;
             }
             live = live.add(quantity);
+            if (wholePieces && hasFraction(quantity)) {
+                // 物理产出仍保留实际值。该份额无法按整件确认，须先按原报工纠正数量。
+                current.setAssignmentState("STALE").setAssignmentReason("整件工单的有效报工量为 "
+                        + decimal(quantity) + "，请先核对并纠正原报工");
+                if (Objects.equals(targetReportId, report.getId())) {
+                    view.setEligibilityReason(current.getAssignmentReason());
+                }
+                sourceComplete = false;
+                continue;
+            }
             if (allocations.size() <= 1) {
                 current.setAssignmentState("DIRECT");
-                if (allocations.size() == 1)
+                if (allocations.size() == 1) {
                     assigned.merge(allocations.get(0).getId().toString(), quantity, BigDecimal::add);
+                }
             } else {
                 var record = latest.get(report.getId());
                 if (record == null) {
@@ -371,6 +397,11 @@ public class MesReportSourceAssignmentServiceImpl
                     boolean matches = Objects.equals(record.getReportFingerprint(), reportFingerprint(report))
                             && Objects.equals(record.getSourceFingerprint(), sourceFingerprint)
                             && quantity.compareTo(record.getEffectiveQuantity()) == 0;
+                    if (wholePieces && shares.stream().anyMatch(row -> hasFraction(quantity(row.getQuantity())))) {
+                        // 旧份额保留在原版履历。允许另立整件版本，已失效的份额不占用来源余额。
+                        matches = false;
+                        current.setAssignmentReason("原核定含小数份额，请按实际来源重新核定整件");
+                    }
                     current.setAssignmentState(matches ? "ASSIGNED" : "STALE");
                     sourceComplete &= matches;
                     if (matches) {
@@ -378,7 +409,9 @@ public class MesReportSourceAssignmentServiceImpl
                         current.getAllocations().forEach(row -> assigned.merge(row.getAllocationId(), quantity(row.getQuantity()), BigDecimal::add));
                     }
                 }
-                if (Objects.equals(targetReportId, report.getId()) && quantity.signum() > 0) targetEligible = true;
+                if (Objects.equals(targetReportId, report.getId()) && quantity.signum() > 0) {
+                    targetEligible = true;
+                }
             }
         }
         if (terminal.getCompleteNum() == null || live.compareTo(terminal.getCompleteNum()) != 0
@@ -398,7 +431,7 @@ public class MesReportSourceAssignmentServiceImpl
                         : allocations.size() <= 1 ? "DIRECT" : "EXPLICIT")
                 .setLiveReportedQuantity(view.getGaps().isEmpty() ? decimal(live) : null)
                 .setSourceComplete(sourceComplete && view.getGaps().isEmpty()).setEligible(targetEligible && view.getGaps().isEmpty());
-        if (targetReportId != null) {
+        if (targetReportId != null && view.getEligibilityReason() == null) {
             if (allocations.size() <= 1) {
                 view.setEligibilityReason("直接或独占来源按完整末序自动归属，无须重复人工核定");
             } else if (!targetEligible) {
@@ -425,6 +458,11 @@ public class MesReportSourceAssignmentServiceImpl
     private Facts emptyFacts(MesReportSourceAssignmentDTO.Preview view) {
         view.setFingerprint(hash(JSONUtil.toJsonStr(view)));
         return new Facts(view, null, JSONUtil.toJsonStr(view), Map.of(), Map.of(), Map.of());
+    }
+
+    /** 1.00 与 1 属同一整件量；缺量由来源完整性检查单独处理。 */
+    private boolean hasFraction(BigDecimal quantity) {
+        return quantity != null && quantity.stripTrailingZeros().scale() > 0;
     }
 
     private List<MesReportSourceAssignmentDTO.Allocation> normalize(List<MesReportSourceAssignmentDTO.Allocation> allocations) {

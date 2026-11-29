@@ -28,6 +28,13 @@ import java.time.LocalDateTime;
 @EqualsAndHashCode(callSuper = true)
 @Schema(description = "线边库实时库存")
 public class MesWarehouseLiveStockEntity extends BaseEntity<MesWarehouseLiveStockEntity> {
+
+    /** 放行退回的实物保全申请号，由数据库随现场回执维护，普通仓储命令不得写入。 */
+    @Schema(description = "当前放行退回实物保全申请号")
+    @TableField(select = false, insertStrategy = FieldStrategy.NEVER, updateStrategy = FieldStrategy.NEVER)
+    @com.fasterxml.jackson.databind.annotation.JsonSerialize(using = com.fasterxml.jackson.databind.ser.std.ToStringSerializer.class)
+    private Long dispositionHoldId;
+
     /**
      * 独立实物质量案件；原报工放行不能解除此隔离。
      */

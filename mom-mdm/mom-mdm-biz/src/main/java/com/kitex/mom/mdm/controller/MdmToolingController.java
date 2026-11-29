@@ -6,6 +6,7 @@ import com.kitex.mom.mdm.dto.*;
 import com.kitex.mom.mdm.entity.MdmProcedureToolingRequirementEntity;
 import com.kitex.mom.mdm.entity.MdmToolingEntity;
 import com.kitex.mom.mdm.service.MdmToolingService;
+import com.kitex.mom.mdm.service.impl.MdmSplitToolingSettlementService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -23,6 +24,7 @@ import java.util.List;
 @SecurityRequirement(name = HttpHeaders.AUTHORIZATION)
 public class MdmToolingController {
     private final MdmToolingService service;
+    private final MdmSplitToolingSettlementService splitSettlement;
 
     @GetMapping
     public R<List<MdmToolingEntity>> list(@RequestParam(required = false) String toolingType,
@@ -90,5 +92,21 @@ public class MdmToolingController {
     @PostMapping("/life/consume")
     public R<List<MdmToolingUsageResultDTO>> consumeLife(@RequestBody MdmToolingUsageRequestDTO request) {
         return R.ok(service.consumeLife(request));
+    }
+
+    /** 同一工序的固定扣减由首个成功结算的派工承担，其他派工可追溯该原单。 */
+    @Operation(summary = "结算拆派工装并核回固定扣减原单")
+    @Inner
+    @PostMapping("/life/settle-split")
+    public R<MdmSplitToolingUsageDTO.Receipt> settleSplit(@RequestBody MdmSplitToolingUsageDTO request) {
+        return R.ok(splitSettlement.settle(request));
+    }
+
+    /** 扫码余寿不足时核实同一实物的固定用量是否已在原工序结算。 */
+    @Operation(summary = "核对工序固定工装原扣减")
+    @Inner
+    @PostMapping("/life/split-fixed-paid")
+    public R<Boolean> splitFixedPaid(@RequestBody MdmSplitToolingUsageDTO request) {
+        return R.ok(splitSettlement.alreadyCharged(request));
     }
 }

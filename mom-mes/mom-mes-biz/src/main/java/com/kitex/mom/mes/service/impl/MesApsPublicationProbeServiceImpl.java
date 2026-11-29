@@ -49,7 +49,7 @@ public class MesApsPublicationProbeServiceImpl
         var ids = query.getRequestIds();
         require(ids != null && !ids.isEmpty() && ids.size() <= 11
                         && new HashSet<>(ids).size() == ids.size()
-                        && ids.stream().allMatch(id -> StrUtil.isNotBlank(id) && id.length() <= 100),
+                        && ids.stream().allMatch(id -> StrUtil.isNotBlank(id) && id.length() <= 128),
                 "须提供1至11个唯一精确原应用号");
         String expected = query.getExpectedAfterFingerprint();
         require(expected == null || expected.matches("[a-f0-9]{64}"), "原应用后指纹格式不正确");

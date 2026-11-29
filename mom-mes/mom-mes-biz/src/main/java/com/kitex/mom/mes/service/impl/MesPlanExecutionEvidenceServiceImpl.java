@@ -8,15 +8,21 @@ import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.mom.mes.dto.MesDispatchedOrderProgressDTO;
 import com.kitex.mom.mes.dto.MesPlanExecutionEvidenceDTO;
+import com.kitex.mom.mes.dto.MesReportInboundLedger;
+import com.kitex.mom.mes.dto.MesReportTravelerDTO;
 import com.kitex.mom.mes.dto.MesReportSourceAssignmentDTO;
+import com.kitex.mom.mes.dto.MesSourcePlanOrdersDTO;
 import com.kitex.mom.mes.entity.MesApsBatchAllocationEntity;
 import com.kitex.mom.mes.entity.MesProduceTaskEntity;
 import com.kitex.mom.mes.entity.MesTaskArrangeEntity;
 import com.kitex.mom.mes.entity.MesTaskEntity;
+import com.kitex.mom.mes.entity.MesTaskReportEntity;
 import com.kitex.mom.mes.mapper.MesApsBatchAllocationMapper;
+import com.kitex.mom.mes.mapper.MesDispatchHistoryMapper;
 import com.kitex.mom.mes.mapper.MesProduceTaskMapper;
 import com.kitex.mom.mes.mapper.MesTaskArrangeMapper;
 import com.kitex.mom.mes.mapper.MesTaskMapper;
+import com.kitex.mom.mes.mapper.MesTaskReportMapper;
 import com.kitex.mom.mes.service.MesPlanExecutionEvidenceService;
 import com.kitex.mom.mes.service.MesReportSourceAssignmentService;
 import lombok.RequiredArgsConstructor;
@@ -48,6 +54,88 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
     private final MesTaskArrangeMapper arrangeMapper;
     private final MesReportSourceAssignmentService reportSourceService;
     private final MesPlanProductionEventReader productionEventReader;
+    private final MesTaskReportMapper reportMapper;
+    private final MesReportInboundLedgerReader ledgerReader;
+    private final MesDispatchHistoryMapper dispatchHistoryMapper;
+    private final MesReportPackagingReader packagingReader;
+    private final MesTravelerPassHistoryService travelerHistory;
+
+    private static final int FINAL_REPORT_PAGE_SIZE = 20;
+
+    private static final int SOURCE_ORDER_PAGE_SIZE = 20;
+
+    /** {@inheritDoc} 工单身份和完整分配账在同一快照中核对。每页多读一个主键判断是否还有下一页。 */
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MesSourcePlanOrdersDTO.Page sourceOrders(Long issueId, String issueNo, String factoryCode, Long afterTaskId) {
+        String factory = factoryAccess.require("read");
+        Long tenant = TenantContextHolder.getTenantId();
+        require(tenant != null && tenant > 0 && Objects.equals(factory, factoryCode)
+                        && issueId != null && issueId > 0 && StrUtil.isNotBlank(issueNo)
+                        && (afterTaskId == null || afterTaskId > 0),
+                "请从当前工厂的生产计划详情读取关联工单");
+        String directRequest = "PLAN_ISSUE:" + issueId;
+        var ids = allocationMapper.findSourceOrderIds(tenant, factory, directRequest, issueId,
+                afterTaskId == null ? 0L : afterTaskId, SOURCE_ORDER_PAGE_SIZE + 1);
+        var page = ids.subList(0, Math.min(ids.size(), SOURCE_ORDER_PAGE_SIZE));
+        List<MesSourcePlanOrdersDTO.Order> orders = new ArrayList<>();
+        List<MesSourcePlanOrdersDTO.Gap> gaps = new ArrayList<>();
+        if (!page.isEmpty()) {
+            var tasks = baseMapper.selectList(new LambdaQueryWrapper<MesTaskEntity>()
+                    .eq(MesTaskEntity::getTenantId, tenant).eq(MesTaskEntity::getFactoryCode, factory)
+                    .in(MesTaskEntity::getId, page)).stream().collect(Collectors.toMap(MesTaskEntity::getId, task -> task));
+            var allocations = allocationMapper.selectList(new LambdaQueryWrapper<MesApsBatchAllocationEntity>()
+                    .eq(MesApsBatchAllocationEntity::getTenantId, tenant).eq(MesApsBatchAllocationEntity::getFactoryCode, factory)
+                    .in(MesApsBatchAllocationEntity::getMesTaskId, page)).stream()
+                    .collect(Collectors.groupingBy(MesApsBatchAllocationEntity::getMesTaskId));
+            for (Long id : page) {
+                var task = tasks.get(id);
+                if (task == null) {
+                    gaps.add(new MesSourcePlanOrdersDTO.Gap(id.toString(), "分配行所指工单缺失或已删除"));
+                    continue;
+                }
+                try {
+                    orders.add(sourceOrder(task, allocations.getOrDefault(id, List.of()), issueId, issueNo));
+                } catch (CheckedException mismatch) {
+                    // 只隔离这一行的归属冲突。数据库或权限错误仍由整页读取向上返回。
+                    gaps.add(new MesSourcePlanOrdersDTO.Gap(id.toString(), mismatch.getMessage()));
+                }
+            }
+        }
+        String next = ids.size() > page.size() ? page.get(page.size() - 1).toString() : null;
+        return new MesSourcePlanOrdersDTO.Page(tenant.toString(), factory, issueId.toString(), issueNo, orders, gaps, next);
+    }
+
+    /** 普通下达按原号独占工单。拆合批须先核全单守恒，再返回所选计划的份额。已关闭工单仍可回查。 */
+    private MesSourcePlanOrdersDTO.Order sourceOrder(MesTaskEntity task, List<MesApsBatchAllocationEntity> rows,
+            Long issueId, String issueNo) {
+        String mismatch = "工单 " + task.getId() + " 与来源计划的接单或分配记录不一致，请核对原单";
+        require(StrUtil.isNotBlank(task.getCode()) && StrUtil.isNotBlank(task.getSourceRequestFingerprint())
+                        && task.getCreateTime() != null && positive(task.getNoticeNum()), mismatch);
+        BigDecimal allocated;
+        BigDecimal inboundNet;
+        if (("PLAN_ISSUE:" + issueId).equals(task.getSourceRequestId())) {
+            require(task.getApsBatchId() == null && StrUtil.isBlank(task.getApsBatchNo())
+                    && rows.isEmpty() && issueNo.equals(task.getPlanNo()), mismatch);
+            allocated = task.getNoticeNum();
+            inboundNet = directInboundNet(task);
+        } else {
+            require(task.getApsBatchId() != null && task.getApsBatchId() > 0 && StrUtil.isNotBlank(task.getApsBatchNo())
+                    && ("PLAN_APS_BATCH:" + task.getApsBatchId()).equals(task.getSourceRequestId()), mismatch);
+            String gap = batchSourceGap(task, rows);
+            if (gap != null) {
+                throw new CheckedException(gap);
+            }
+            var source = rows.stream()
+                    .filter(row -> issueId.equals(row.getIssueId()) && issueNo.equals(row.getIssueNo()))
+                    .findFirst().orElseThrow(() -> new CheckedException(mismatch));
+            allocated = source.getAllocatedQuantity();
+            inboundNet = inboundSharesBalance(task, rows) ? source.getInStockQuantity() : null;
+        }
+        return new MesSourcePlanOrdersDTO.Order(task.getId().toString(), task.getCode(), task.getSourceRequestId(),
+                task.getApsBatchNo(), time(task.getCreateTime()), decimal(task.getNoticeNum()), decimal(allocated),
+                decimal(inboundNet));
+    }
 
     /** {@inheritDoc} */
     @Override
@@ -55,6 +143,40 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
     public MesDispatchedOrderProgressDTO.View orderProgress(MesDispatchedOrderProgressDTO.Query query) {
         String factory = factoryAccess.require("read");
         Long tenant = TenantContextHolder.getTenantId();
+        var task = receivedOrder(query, tenant, factory);
+        boolean batchOrder = task.getApsBatchId() != null;
+
+        // 批量取证入口同时核工单编码在本组织唯一，防止同码工序串到另一张工单。
+        var proof = reportSourceService.taskEvidenceBatch(List.of(task.getId())).get(task.getId());
+        require(proof != null && Objects.equals(proof.getTenantId(), tenant.toString())
+                        && Objects.equals(proof.getFactoryCode(), factory) && Objects.equals(proof.getTaskCode(), task.getCode())
+                        && Objects.equals(proof.getTaskId(), task.getId().toString()),
+                "末序报工证据与原工单身份不一致");
+        List<MesProduceTaskEntity> operations = operationMapper.selectList(orderOperations(task)
+                .orderByAsc(MesProduceTaskEntity::getRouteOrder).orderByAsc(MesProduceTaskEntity::getId));
+        List<MesDispatchedOrderProgressDTO.Operation> rows = operations.stream().map(op ->
+                new MesDispatchedOrderProgressDTO.Operation(op.getId().toString(), op.getCode(), op.getRouteOrder(),
+                        op.getRouteCode(), op.getRouteName(), op.getSourceRouteNodeCode(), op.getStatus(),
+                        decimal(op.getNoticeNum()), decimal(op.getCompleteNum()), decimal(op.getQualityReleasedNum())))
+                .toList();
+        List<String> gaps = new ArrayList<>(proof.getGaps());
+        boolean complete = Boolean.TRUE.equals(proof.getSourceComplete());
+        if (!complete && gaps.isEmpty()) {
+            gaps.add("末序报工尚未全部核定到来源计划");
+        }
+        var allocations = allocationMapper.selectList(new LambdaQueryWrapper<MesApsBatchAllocationEntity>()
+                .eq(MesApsBatchAllocationEntity::getTenantId, tenant).eq(MesApsBatchAllocationEntity::getFactoryCode, factory)
+                .eq(MesApsBatchAllocationEntity::getMesTaskId, task.getId())
+                .orderByAsc(MesApsBatchAllocationEntity::getAllocationSeq, MesApsBatchAllocationEntity::getId));
+        var sources = orderSources(task, batchOrder, allocations, proof, gaps);
+        return new MesDispatchedOrderProgressDTO.View(tenant.toString(), factory, task.getId().toString(),
+                task.getCode(), task.getSourceRequestId(), task.getApsBatchNo(), task.getStatus(),
+                proof.getLiveReportedQuantity(), decimal(task.getInStockNum()), decimal(task.getUnInStockNum()),
+                time(LocalDateTime.now()), sources, rows, gaps);
+    }
+
+    /** 实时进度、报工翻页和入库钻取均凭原接单身份定位工单，不能只凭业务编码取数。 */
+    private MesTaskEntity receivedOrder(MesDispatchedOrderProgressDTO.Query query, Long tenant, String factory) {
         require(tenant != null && tenant > 0 && query != null && query.taskId() != null && query.taskId() > 0
                         && Objects.equals(factory, query.factoryCode()) && StrUtil.isNotBlank(query.taskCode())
                         && query.requestId() != null && query.requestId().matches("PLAN_(ISSUE|APS_BATCH):[1-9][0-9]{0,18}"),
@@ -74,44 +196,266 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
             require(task.getApsBatchId() == null && StrUtil.isBlank(task.getApsBatchNo()),
                     "普通计划回执与 MES 工单的执行批次不一致");
         }
+        return task;
+    }
 
-        // 批量取证入口同时核工单编码在本组织唯一，防止同码工序串到另一张工单。
-        var proof = reportSourceService.taskEvidenceBatch(List.of(task.getId())).get(task.getId());
-        require(proof != null && Objects.equals(proof.getTenantId(), tenant.toString())
-                        && Objects.equals(proof.getFactoryCode(), factory) && Objects.equals(proof.getTaskCode(), task.getCode())
-                        && Objects.equals(proof.getTaskId(), task.getId().toString()),
-                "末序报工证据与原工单身份不一致");
-        List<MesProduceTaskEntity> operations = operationMapper.selectList(new LambdaQueryWrapper<MesProduceTaskEntity>()
-                .eq(MesProduceTaskEntity::getTenantId, tenant).eq(MesProduceTaskEntity::getFactoryCode, factory)
-                .eq(MesProduceTaskEntity::getTaskCode, task.getCode())
-                .orderByAsc(MesProduceTaskEntity::getRouteOrder).orderByAsc(MesProduceTaskEntity::getId));
-        List<MesDispatchedOrderProgressDTO.Operation> rows = operations.stream().map(op ->
-                new MesDispatchedOrderProgressDTO.Operation(op.getId().toString(), op.getCode(), op.getRouteOrder(),
-                        op.getRouteCode(), op.getRouteName(), op.getSourceRouteNodeCode(), op.getStatus(),
-                        decimal(op.getNoticeNum()), decimal(op.getCompleteNum()), decimal(op.getQualityReleasedNum())))
-                .toList();
-        List<String> gaps = new ArrayList<>(proof.getGaps());
-        boolean complete = Boolean.TRUE.equals(proof.getSourceComplete());
-        if (!complete && gaps.isEmpty()) {
-            gaps.add("末序报工尚未全部核定到来源计划");
+    /** {@inheritDoc} 页内数量与工序归属在同一 MES 快照内读取。 */
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MesDispatchedOrderProgressDTO.FinalReportPage finalReports(MesDispatchedOrderProgressDTO.Query query,
+            Long beforeReportId) {
+        require(beforeReportId == null || beforeReportId > 0, "报工翻页起点无效");
+        var scope = finalReportScope(query);
+        // 列表核算末序数量，并保留原报工渠道与采集号，供计划员按权限另查设备换算凭证。
+        var rows = reportMapper.selectList(scopedFinalReports(scope)
+                .select(MesTaskReportEntity::getId, MesTaskReportEntity::getArrangeCode, MesTaskReportEntity::getReportTime,
+                        MesTaskReportEntity::getReportUnit, MesTaskReportEntity::getExecutionKind, MesTaskReportEntity::getStatus,
+                        MesTaskReportEntity::getReportNum, MesTaskReportEntity::getCorrectedReportNum,
+                        MesTaskReportEntity::getEffectiveReportNum, MesTaskReportEntity::getQualityQuantityStatus,
+                        MesTaskReportEntity::getQualityReleasedNum, MesTaskReportEntity::getQualityPendingNum,
+                        MesTaskReportEntity::getQualityRejectedNum, MesTaskReportEntity::getType,
+                        MesTaskReportEntity::getSourceEventId, MesTaskReportEntity::getReportMode)
+                .lt(beforeReportId != null, MesTaskReportEntity::getId, beforeReportId)
+                .orderByDesc(MesTaskReportEntity::getId).last("LIMIT " + (FINAL_REPORT_PAGE_SIZE + 1)));
+        var page = rows.stream().limit(FINAL_REPORT_PAGE_SIZE).map(this::finalReportRow).toList();
+        String next = rows.size() > FINAL_REPORT_PAGE_SIZE ? page.get(FINAL_REPORT_PAGE_SIZE - 1).reportId() : null;
+        return new MesDispatchedOrderProgressDTO.FinalReportPage(scope.task().getTenantId().toString(),
+                scope.task().getFactoryCode(), scope.task().getId().toString(), scope.task().getCode(),
+                scope.task().getSourceRequestId(), scope.operation().getId().toString(), scope.operation().getCode(),
+                page, next);
+    }
+
+    /** {@inheritDoc} 组织、末序报工、原过站与同卡履历在同一快照内核对。 */
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MesReportTravelerDTO finalReportTraveler(MesDispatchedOrderProgressDTO.Query query, Long reportId, Long beforePassId) {
+        require(reportId != null && reportId > 0 && (beforePassId == null || beforePassId > 0), "请选择原报工及有效过站游标");
+        var scope = finalReportScope(query);
+        var report = reportMapper.selectOne(scopedFinalReports(scope).eq(MesTaskReportEntity::getId, reportId));
+        require(report != null && (StrUtil.isBlank(report.getReportMode()) || "TRANSFER_CARD".equals(report.getReportMode()))
+                        && report.getRouteReturnId() == null,
+                "所选报工不属于原工单的末序普通流转卡产出");
+        return travelerHistory.forReport(scope.task(), scope.operation().getId(), report, beforePassId);
+    }
+
+    /** {@inheritDoc} 初封和移箱可能并行发生，原报工和所有装箱记录在同一快照内读取。 */
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MesDispatchedOrderProgressDTO.ReportPackaging finalReportPackaging(MesDispatchedOrderProgressDTO.Query query, Long reportId) {
+        require(reportId != null && reportId > 0, "请选择原末序报工");
+        var scope = finalReportScope(query);
+        var report = reportMapper.selectOne(scopedFinalReports(scope).eq(MesTaskReportEntity::getId, reportId));
+        require(report != null, "所选报工不属于原工单的末序产出");
+        return packagingReader.read(scope.task(), scope.operation().getId(), report);
+    }
+
+    /** {@inheritDoc} 报工和最新核定取自同一快照，另一笔尚未核定不会使本笔的已确认份额失效。 */
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MesDispatchedOrderProgressDTO.ReportShares finalReportShares(MesDispatchedOrderProgressDTO.Query query, Long reportId) {
+        require(reportId != null && reportId > 0, "请选择原末序报工");
+        var scope = finalReportScope(query);
+        var task = scope.task();
+        var proof = reportSourceService.taskEvidence(task.getId());
+        if (!proof.getGaps().isEmpty()) {
+            throw new CheckedException(proof.getGaps().get(0));
         }
-        List<MesDispatchedOrderProgressDTO.Source> sources = new ArrayList<>();
-        for (var source : proof.getSources()) {
-            // 未完整核定时，已分配部分只是下界，不能当作该来源的最终报工量。
-            sources.add(new MesDispatchedOrderProgressDTO.Source(source.getIssueNo(), source.getAllocatedQuantity(),
-                    complete ? source.getAssignedQuantity() : null));
+        var report = proof.getReports().stream()
+                .filter(row -> reportId.toString().equals(row.getReportId()))
+                .findFirst().orElseThrow(() -> new CheckedException("所选报工不属于原工单的末序产出"));
+        var rows = allocationMapper.selectList(new LambdaQueryWrapper<MesApsBatchAllocationEntity>()
+                .eq(MesApsBatchAllocationEntity::getTenantId, task.getTenantId())
+                .eq(MesApsBatchAllocationEntity::getFactoryCode, task.getFactoryCode())
+                .eq(MesApsBatchAllocationEntity::getMesTaskId, task.getId())
+                .orderByAsc(MesApsBatchAllocationEntity::getAllocationSeq, MesApsBatchAllocationEntity::getId));
+        List<MesDispatchedOrderProgressDTO.ReportShare> shares;
+        if (task.getApsBatchId() == null) {
+            require(rows.isEmpty() && StrUtil.isNotBlank(task.getPlanNo()), "普通工单缺少唯一直接来源");
+            String issueId = task.getSourceRequestId().substring("PLAN_ISSUE:".length());
+            shares = List.of(new MesDispatchedOrderProgressDTO.ReportShare(issueId, task.getPlanNo(), report.getEffectiveQuantity()));
+        } else {
+            String gap = batchSourceGap(task, rows);
+            require(gap == null, gap);
+            // 旧核定即使保留原始份额，也只有 ASSIGNED 版本可以作为当前计划产出。
+            var confirmed = report.getAllocations().stream().collect(Collectors.toMap(
+                    MesReportSourceAssignmentDTO.Allocation::getAllocationId, MesReportSourceAssignmentDTO.Allocation::getQuantity));
+            shares = rows.stream().map(row -> {
+                String contribution = switch (report.getAssignmentState()) {
+                    case "DIRECT" -> report.getEffectiveQuantity();
+                    case "ASSIGNED" -> confirmed.getOrDefault(row.getId().toString(), "0");
+                    case "REVERSED" -> "0";
+                    case "UNASSIGNED", "STALE" -> null;
+                    default -> throw new CheckedException("报工来源核定状态待核");
+                };
+                return new MesDispatchedOrderProgressDTO.ReportShare(row.getIssueId().toString(), row.getIssueNo(), contribution);
+            }).toList();
         }
-        if (sources.isEmpty() && !batchOrder) {
-            if (StrUtil.isNotBlank(task.getPlanNo())) {
-                sources.add(new MesDispatchedOrderProgressDTO.Source(task.getPlanNo(), decimal(task.getNoticeNum()),
-                        complete ? proof.getLiveReportedQuantity() : null));
-            } else {
-                gaps.add("普通接单工单缺少来源计划号");
+        return new MesDispatchedOrderProgressDTO.ReportShares(task.getTenantId().toString(), task.getFactoryCode(),
+                task.getId().toString(), task.getCode(), task.getSourceRequestId(), scope.operation().getId().toString(),
+                report.getReportId(), report.getOriginalQuantity(), report.getEffectiveQuantity(), report.getAssignmentState(), shares);
+    }
+
+    /** {@inheritDoc} 仅按所选报工读取原快照，列表翻页时无需加载质量依据。 */
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MesDispatchedOrderProgressDTO.ReportInspections finalReportInspections(
+            MesDispatchedOrderProgressDTO.Query query, Long reportId) {
+        require(reportId != null && reportId > 0, "请选择原末序报工");
+        var scope = finalReportScope(query);
+        var report = reportMapper.selectOne(scopedFinalReports(scope)
+                .select(MesTaskReportEntity::getId, MesTaskReportEntity::getTaskCode, MesTaskReportEntity::getProduceTaskCode,
+                        MesTaskReportEntity::getQualityTaskIds, MesTaskReportEntity::getQualityEvidenceFingerprint,
+                        MesTaskReportEntity::getQualityEvidenceSnapshot)
+                .eq(MesTaskReportEntity::getId, reportId));
+        require(report != null, "所选报工不属于原工单的末序产出");
+        var task = scope.task();
+        var references = MesReportQualityLinks.read(dispatchHistoryMapper, task.getTenantId(), task.getFactoryCode(), report);
+        return new MesDispatchedOrderProgressDTO.ReportInspections(task.getTenantId().toString(), task.getFactoryCode(),
+                task.getId().toString(), task.getCode(), task.getSourceRequestId(), scope.operation().getId().toString(),
+                scope.operation().getCode(), report.getId().toString(), references);
+    }
+
+    /** {@inheritDoc} 先核末序报工归属；空入库账同样须属于当前工单。 */
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MesReportInboundLedger finalReportInbound(MesDispatchedOrderProgressDTO.Query query, Long reportId, int page) {
+        require(reportId != null && reportId > 0 && page > 0, "请选择原报工并核对页码");
+        var scope = finalReportScope(query);
+        require(reportMapper.exists(scopedFinalReports(scope).eq(MesTaskReportEntity::getId, reportId)),
+                "所选报工不属于原工单的末序产出");
+        return ledgerReader.read(reportId, page);
+    }
+
+    /** 旧报工只留工单号和工序任务号，两个编码在对应范围内都须唯一。 */
+    private FinalReportScope finalReportScope(MesDispatchedOrderProgressDTO.Query query) {
+        String factory = factoryAccess.require("read");
+        Long tenant = TenantContextHolder.getTenantId();
+        var task = receivedOrder(query, tenant, factory);
+        require(baseMapper.selectCount(new LambdaQueryWrapper<MesTaskEntity>()
+                .eq(MesTaskEntity::getTenantId, tenant).eq(MesTaskEntity::getFactoryCode, factory)
+                .eq(MesTaskEntity::getCode, task.getCode())) == 1, "当前工厂工单号重复，请核实原工单");
+        var terminals = operationMapper.selectList(orderOperations(task)
+                .select(MesProduceTaskEntity::getId, MesProduceTaskEntity::getCode)
+                .eq(MesProduceTaskEntity::getLastRoute, true)
+                .last("LIMIT 2"));
+        require(terminals.size() == 1 && StrUtil.isNotBlank(terminals.get(0).getCode()), "工单尚未确定唯一末序任务");
+        var terminal = terminals.get(0);
+        require(operationMapper.selectCount(orderOperations(task).eq(MesProduceTaskEntity::getCode, terminal.getCode())) == 1,
+                "工单的末序任务号重复，请核实工序身份");
+        return new FinalReportScope(task, terminal);
+    }
+
+    private LambdaQueryWrapper<MesProduceTaskEntity> orderOperations(MesTaskEntity task) {
+        return new LambdaQueryWrapper<MesProduceTaskEntity>()
+                .eq(MesProduceTaskEntity::getTenantId, task.getTenantId())
+                .eq(MesProduceTaskEntity::getFactoryCode, task.getFactoryCode())
+                .eq(MesProduceTaskEntity::getTaskCode, task.getCode());
+    }
+
+    /** 原标识退回重过站不增加新产出。保留冲销及历史状态，以便核对原分配。 */
+    private LambdaQueryWrapper<MesTaskReportEntity> scopedFinalReports(FinalReportScope scope) {
+        return new LambdaQueryWrapper<MesTaskReportEntity>()
+                .eq(MesTaskReportEntity::getTenantId, scope.task().getTenantId())
+                .eq(MesTaskReportEntity::getFactoryCode, scope.task().getFactoryCode())
+                .eq(MesTaskReportEntity::getTaskCode, scope.task().getCode())
+                .eq(MesTaskReportEntity::getProduceTaskCode, scope.operation().getCode())
+                .and(kind -> kind.isNull(MesTaskReportEntity::getExecutionKind)
+                        .or().ne(MesTaskReportEntity::getExecutionKind, MesIdentifierRouteReturnCoordinator.ROUTE_RETURN));
+    }
+
+    private MesDispatchedOrderProgressDTO.FinalReport finalReportRow(MesTaskReportEntity report) {
+        var balance = MesBoxReportSources.currentReport(report);
+        return new MesDispatchedOrderProgressDTO.FinalReport(balance.reportId(), report.getArrangeCode(),
+                time(report.getReportTime()), balance.unit(), report.getStatus(), decimal(report.getReportNum()),
+                balance.effective(), balance.released(), balance.pending(), balance.rejected(), report.getType(),
+                "AUTO".equals(report.getType()) ? report.getSourceEventId() : null, report.getReportMode());
+    }
+
+    private record FinalReportScope(MesTaskEntity task, MesProduceTaskEntity operation) {
+    }
+
+    /** 报工来源可以尚未核定。入库按本工单独立分配账核平后展示，保留历史空值。 */
+    private List<MesDispatchedOrderProgressDTO.Source> orderSources(MesTaskEntity task, boolean batchOrder,
+            List<MesApsBatchAllocationEntity> allocations, MesReportSourceAssignmentDTO.Preview proof, List<String> gaps) {
+        boolean reportsComplete = Boolean.TRUE.equals(proof.getSourceComplete());
+        if (!batchOrder) {
+            if (StrUtil.isBlank(task.getPlanNo()) || !allocations.isEmpty()) {
+                gaps.add("普通工单缺少唯一直接来源或出现额外批次分配，请核对原接单");
+                return List.of();
+            }
+            BigDecimal net = directInboundNet(task);
+            if (net == null) {
+                gaps.add("工单入库申请净量待核");
+            }
+            // 普通接单协议已核实为 PLAN_ISSUE:<计划主键>，主键直接沿原请求传回计划端。
+            String issueId = task.getSourceRequestId().substring("PLAN_ISSUE:".length());
+            return List.of(new MesDispatchedOrderProgressDTO.Source(issueId, task.getPlanNo(),
+                    decimal(task.getNoticeNum()), reportsComplete ? proof.getLiveReportedQuantity() : null, decimal(net)));
+        }
+
+        String gap = batchSourceGap(task, allocations);
+        if (gap != null) {
+            gaps.add(gap);
+            return List.of();
+        }
+        boolean balanced = inboundSharesBalance(task, allocations);
+        if (!balanced) {
+            gaps.add("来源入库申请净量缺失、越界或与工单合计不符");
+        }
+        Map<String, String> reported = new HashMap<>();
+        if (reportsComplete) {
+            for (var source : proof.getSources()) {
+                reported.put(source.getAllocationId(), source.getAssignedQuantity());
             }
         }
-        return new MesDispatchedOrderProgressDTO.View(tenant.toString(), factory, task.getId().toString(),
-                task.getCode(), task.getSourceRequestId(), task.getApsBatchNo(), task.getStatus(),
-                proof.getLiveReportedQuantity(), decimal(task.getInStockNum()), time(LocalDateTime.now()), sources, rows, gaps);
+        return allocations.stream().map(row -> new MesDispatchedOrderProgressDTO.Source(row.getIssueId().toString(),
+                row.getIssueNo(), decimal(row.getAllocatedQuantity()), reported.get(row.getId().toString()),
+                balanced ? decimal(row.getInStockQuantity()) : null)).toList();
+    }
+
+    /** 普通接单只有一个来源。未登记的历史量和负数都不能作为计划的申请净量。 */
+    private BigDecimal directInboundNet(MesTaskEntity task) {
+        BigDecimal net = task.getInStockNum();
+        return net == null || net.signum() < 0 ? null : net;
+    }
+
+    /** 在冻结来源已确认后核全单入库分摊。任一行缺量、越界或合计不符，各来源均保留待核。 */
+    private boolean inboundSharesBalance(MesTaskEntity task, List<MesApsBatchAllocationEntity> rows) {
+        BigDecimal net = BigDecimal.ZERO;
+        for (var row : rows) {
+            BigDecimal value = row.getInStockQuantity();
+            if (value == null || value.signum() < 0 || value.compareTo(row.getAllocatedQuantity()) > 0) {
+                return false;
+            }
+            net = net.add(value);
+        }
+        return task.getInStockNum() != null && net.compareTo(task.getInStockNum()) == 0;
+    }
+
+    /** 工单与计划双向查询共用同一冻结来源判定，缺证时保留可供岗位核查的具体原因。 */
+    /** 取证和缺料改期共用接单指纹、来源唯一性与分配量守恒检查。 */
+    static String batchSourceGap(MesTaskEntity task, List<MesApsBatchAllocationEntity> rows) {
+        Set<Long> issueIds = new HashSet<>();
+        Set<String> issueNos = new HashSet<>();
+        BigDecimal allocated = BigDecimal.ZERO;
+        for (var row : rows) {
+            if (!Objects.equals(row.getApsBatchId(), task.getApsBatchId())
+                    || !Objects.equals(row.getApsBatchNo(), task.getApsBatchNo())
+                    || !Objects.equals(row.getApsTaskId(), task.getApsTaskId())
+                    || StrUtil.isBlank(task.getApsBatchFingerprint())
+                    || !Objects.equals(row.getApsBatchFingerprint(), task.getApsBatchFingerprint())
+                    || !Objects.equals(row.getMesTaskCode(), task.getCode())
+                    || row.getIssueId() == null || !issueIds.add(row.getIssueId())
+                    || StrUtil.isBlank(row.getIssueNo()) || !issueNos.add(row.getIssueNo())
+                    || !positive(row.getAllocatedQuantity())) {
+                return "来源计划与原工单的冻结批次或分配行不一致";
+            }
+            allocated = allocated.add(row.getAllocatedQuantity());
+        }
+        if (rows.isEmpty() || task.getNoticeNum() == null || allocated.compareTo(task.getNoticeNum()) != 0) {
+            return "冻结来源分配量与原工单不符";
+        }
+        return null;
     }
 
     @Override
@@ -346,7 +690,9 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
         if (arrangeStart != null && (start == null || arrangeStart.isBefore(start))) {
             start = arrangeStart;
         }
-        String completed = allocation == null ? sourceProof.getLiveReportedQuantity() : null;
+        // 直接工单也须核清物料口径。物理报工可查，但来源待核时不向计划确认产出。
+        String completed = allocation == null && Boolean.TRUE.equals(sourceProof.getSourceComplete())
+                ? sourceProof.getLiveReportedQuantity() : null;
         if (allocation != null && Boolean.TRUE.equals(sourceProof.getSourceComplete())) {
             var source = sourceProof.getSources().stream()
                     .filter(row -> Objects.equals(row.getAllocationId(), allocation.getId().toString())).toList();
@@ -357,6 +703,7 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
                 .map(MesTaskArrangeEntity::getProduceTaskCode).collect(Collectors.toSet());
         return new MesPlanExecutionEvidenceDTO.Link().setTaskId(task.getId()).setTaskCode(task.getCode())
                 .setProductCode(task.getMatCode()).setRelationType(allocation == null ? "DIRECT_PLAN" : "APS_BATCH_ALLOCATION")
+                .setInboundAllocationMode(task.getInboundAllocationMode())
                 .setAllocationId(allocation == null ? null : allocation.getId())
                 .setSourceIssueId(allocation == null ? null : allocation.getIssueId())
                 .setSourceQuantity(decimal(allocation == null ? task.getNoticeNum() : allocation.getAllocatedQuantity()))
@@ -396,7 +743,7 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
     }
 
-    private boolean positive(BigDecimal quantity) {
+    private static boolean positive(BigDecimal quantity) {
         return quantity != null && quantity.signum() > 0;
     }
 

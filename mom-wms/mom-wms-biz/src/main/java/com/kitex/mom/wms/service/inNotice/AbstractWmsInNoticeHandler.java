@@ -57,6 +57,9 @@ public abstract class AbstractWmsInNoticeHandler
 	@Autowired
 	private WmsWarehouseBusinessGuard warehouseBusinessGuard;
 
+	@Autowired
+	private WmsUnreceivedNoticeVoidService unreceivedVoid;
+
 	/**
 	 * @param wmsInNotice 通知单信息
 	 * @return
@@ -68,6 +71,9 @@ public abstract class AbstractWmsInNoticeHandler
 		// 先校验业务载荷，再由WMS自身生成指纹，调用方不能用伪造指纹绕过同号异载荷校验。
 		checkData(wmsInNotice);
 
+		// 来自 MES 的摘要对应车间入库申请；WMS 的摘要还包含仓库明细，两者分别冻结。
+		String mesFingerprint = WmsInboundNoticeOriginal.mesRequestFingerprint(wmsInNotice);
+		wmsInNotice.setMesRequestFingerprint(mesFingerprint);
 		if (StrUtil.isNotBlank(wmsInNotice.getSourceRequestId())) {
 			String requestId = wmsInNotice.getSourceRequestId().trim();
 			if (requestId.length() > 200) {
@@ -76,13 +82,7 @@ public abstract class AbstractWmsInNoticeHandler
 			requireSourceScope(wmsInNotice);
 			String sourceFingerprint = WmsInboundNoticeOriginal.fingerprint(wmsInNotice);
 			wmsInNoticeMapper.lockSourceRequest(requestId);
-			WmsInNoticeEntity existing = findSourceOriginal(requestId);
-			if (existing != null) {
-				wmsInNoticeMapper.lockNotice(existing.getId());
-				existing = wmsInNoticeMapper.selectById(existing.getId());
-				verifySourceOriginal(wmsInNotice, existing, requestId);
-				wmsInNotice.setId(existing.getId());
-				wmsInNotice.setSourceRequestFingerprint(existing.getSourceRequestFingerprint());
+			if (matchOriginal(wmsInNotice, requestId)) {
 				return true;
 			}
 			wmsInNotice.setSourceRequestId(requestId);
@@ -136,6 +136,35 @@ public abstract class AbstractWmsInNoticeHandler
 		return true;
 	}
 
+	/** {@inheritDoc} 同一来源号与正常收件共用事务锁，保证核对时看到一致的通知和明细。 */
+	@Override
+	@Transactional(rollbackFor = Exception.class)
+	public boolean confirmOriginal(WmsInNoticeEntity input) {
+		checkData(input);
+		requireSourceScope(input);
+		String requestId = StrUtil.trim(input.getSourceRequestId());
+		if (StrUtil.isBlank(requestId) || requestId.length() > 200) {
+			throw new CheckedException("请提供原入库通知来源号");
+		}
+		input.setMesRequestFingerprint(WmsInboundNoticeOriginal.mesRequestFingerprint(input));
+		wmsInNoticeMapper.lockSourceRequest(requestId);
+		return matchOriginal(input, requestId);
+	}
+
+	/** 已持有来源号锁。按原单和全部实物明细核实同号重试，命中后沿用仓库原主键与指纹。 */
+	private boolean matchOriginal(WmsInNoticeEntity input, String requestId) {
+		WmsInNoticeEntity existing = findSourceOriginal(requestId);
+		if (existing == null) {
+			return false;
+		}
+		wmsInNoticeMapper.lockNotice(existing.getId());
+		existing = wmsInNoticeMapper.selectById(existing.getId());
+		verifySourceOriginal(input, existing, requestId);
+		input.setId(existing.getId());
+		input.setSourceRequestFingerprint(existing.getSourceRequestFingerprint());
+		return true;
+	}
+
 	private void requireSourceScope(WmsInNoticeEntity input) {
 		Long tenant = TenantContextHolder.getTenantId();
 		String factory = FactoryContextHolder.getFactoryCode();
@@ -178,9 +207,15 @@ public abstract class AbstractWmsInNoticeHandler
 						"1".equals(line.getDelFlag()))) {
 			throw new CheckedException("入库来源原明细组织或归属不一致，请核对");
 		}
+		String mesFingerprint = input.getMesRequestFingerprint();
+		if (stored.getMesRequestFingerprint() != null
+				&& !Objects.equals(stored.getMesRequestFingerprint(), mesFingerprint)) {
+			throw new CheckedException("同号成品入库申请指纹与原 MES 申请不一致");
+		}
 		String fingerprint = stored.getSourceRequestFingerprint();
 		if ((!Objects.equals(fingerprint, WmsInboundNoticeOriginal.fingerprint(input))
-				&& !Objects.equals(fingerprint, WmsInboundNoticeOriginal.legacyFingerprint(input)))
+				&& !Objects.equals(fingerprint, WmsInboundNoticeOriginal.legacyFingerprint(input))
+				&& !(mesFingerprint != null && Objects.equals(fingerprint, mesFingerprint)))
 				|| !WmsInboundNoticeOriginal.canonical(input, input.getDetailList())
 				.equals(WmsInboundNoticeOriginal.canonical(stored, lines))) {
 			throw new CheckedException("入库来源请求已使用且原内容不一致，请保留原号核对");
@@ -195,6 +230,12 @@ public abstract class AbstractWmsInNoticeHandler
 	@Override
 	@Transactional(rollbackFor = Exception.class)
 	public void voidObjs(Long id) {
+		voidObjs(id, null);
+	}
+
+	@Override
+	@Transactional(rollbackFor = Exception.class)
+	public void voidObjs(Long id, String expectedBillType) {
 		if (id == null) {
 			throw new CheckedException("入库通知单ID不能为空");
 		}
@@ -202,6 +243,17 @@ public abstract class AbstractWmsInNoticeHandler
 		WmsInNoticeEntity noticeEntity = Optional.ofNullable(wmsInNoticeMapper.selectById(id))
 				.orElseThrow(() -> new CheckedException("单据不存在！"));
 
+		if (expectedBillType != null && !expectedBillType.equals(noticeEntity.getBillType())) {
+			throw new CheckedException("通知单与当前业务类型不符");
+		}
+		boolean mesProduct = "product".equals(noticeEntity.getBillType())
+				&& "mes_task".equals(noticeEntity.getDocumentTable());
+		if (mesProduct) {
+			unreceivedVoid.authorize(noticeEntity);
+			if ("3".equals(noticeEntity.getState()) && noticeEntity.getMesVoidActor() != null) {
+				return;
+			}
+		}
 		if (!InOutNoticeStateEnum.READY.getCode().equals(noticeEntity.getState())
 				|| (noticeEntity.getAllInNum() != null && noticeEntity.getAllInNum() != 0D)) {
 			throw new CheckedException("入库通知单已开始处理或已作废，不能再次作废");
@@ -212,6 +264,10 @@ public abstract class AbstractWmsInNoticeHandler
 			throw new CheckedException("入库通知单已关联入库单，请先处理关联单据");
 		}
 
+		if (mesProduct) {
+			unreceivedVoid.freeze(noticeEntity);
+			return;
+		}
 		if (wmsInNoticeMapper.update(new LambdaUpdateWrapper<WmsInNoticeEntity>()
 				.set(WmsInNoticeEntity::getState, InOutNoticeStateEnum.CANCELED.getCode())
 				.eq(BaseEntity::getId, id)

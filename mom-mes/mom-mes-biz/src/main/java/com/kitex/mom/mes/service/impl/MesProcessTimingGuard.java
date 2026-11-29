@@ -6,6 +6,9 @@ import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.mom.mdm.support.MdmProcessTimingPolicy;
 import com.kitex.mom.mdm.support.MdmRouteNodeTimingPolicy;
+import com.kitex.mom.mes.dto.MesTaskReportVO;
+import com.kitex.mom.mes.dto.MesQuantityTimingDTO;
+import com.kitex.mom.mes.dto.MesTravelerTimingDTO;
 import com.kitex.mom.mes.entity.*;
 import com.kitex.mom.mes.enums.ReportModeEnum;
 import com.kitex.mom.mes.mapper.*;
@@ -21,9 +24,11 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.math.BigDecimal;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 
 /**
@@ -121,7 +126,7 @@ public class MesProcessTimingGuard {
             require(Objects.equals(permit.getContextJson(), contextJson), "超时原请求输入已变化，不能借用原号切换计时协议");
         }
         Decision observed = inspectInternal(arrange, mode, identifier, executionKind, routeVersion, binding,
-                permit == null ? null : permit.getDependencyJson());
+                permit == null ? null : permit.getDependencyJson(), null);
         if (permit != null) {
             require(Objects.equals(permit.getDependencyJson(), observed.dependencyJson()),
                     "超时原请求的来源已变化，原许可不能用于另一份报工");
@@ -180,7 +185,7 @@ public class MesProcessTimingGuard {
                 }
             }
         });
-        String nextStep = observed.limitUntil() != null && observed.acceptedAt().isBefore(observed.limitUntil())
+        String nextStep = hasProposableSecond(observed.acceptedAt(), observed.limitUntil())
                 ? "可在工艺上限 " + observed.limitUntil() + " 前申请延期"
                 : "已到工艺时限，本次无法再申请延期";
         throw new CheckedException("时间规则【" + String.join("、", observed.lateRules())
@@ -194,34 +199,135 @@ public class MesProcessTimingGuard {
         require(TransactionSynchronizationManager.isActualTransactionActive(), "时间来源复核须在实际事务内");
         require(originalDependency != null && !originalDependency.isBlank(), "审批必须携带原观察依赖正文");
         // 新版由实际批准路线重新解析；旧版仍按原首轮限定，不由审批者指定加工轮次。
-        return inspectInternal(arrange, mode, identifier, null, null, null, originalDependency);
+        return inspectInternal(arrange, mode, identifier, null, null, null, originalDependency, null);
     }
 
-    private Decision inspectInternal(MesTaskArrangeEntity arrange, ReportModeEnum mode, String identifier,
-                                     String executionKind, Integer routeVersion, MesIdentifierBindingService.Prepared binding,
-                                     String originalDependency) {
-        Long tenant = TenantContextHolder.getTenantId();
-        require(Objects.equals(tenant, arrange.getTenantId()), "报工时间校验租户不一致");
-        MesProduceTaskEntity target = actualTask(arrange, arrange.getProduceTaskCode());
+    /**
+     * 核对本人扫码时的冻结规则和真实来源。仅返回原工艺窗口，查询不会登记超时、占用许可或记产。
+     * 调用方负责组织、派工人员、终端权限及外码解析；与正式报工共用数据库时钟和来源选择。
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public MesTravelerTimingDTO travelerWindows(MesTaskArrangeEntity arrange, String submitted, MesTaskReportVO resolved) {
+        var windows = new ArrayList<MesTravelerTimingDTO.Window>();
+        var clock = inspectInternal(arrange, ReportModeEnum.TRANSFER_CARD, resolved.getTransferCode(),
+                resolved.getExecutionKind(), resolved.getIdentifierRouteVersion(), null, null, windows);
+        return new MesTravelerTimingDTO(arrange.getCode(), submitted, resolved.getTransferCode(),
+                clock.acceptedAt().toString(), List.copyOf(windows), "PAUSE".equals(arrange.getStatus()),
+                lateReview(clock, windows));
+    }
+
+    /** 读取数量派工原工序的实际开工或完工时刻，与正式报工共用冻结规则和数据库时钟。 */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public MesQuantityTimingDTO quantityWindows(MesTaskArrangeEntity arrange) {
+        var windows = new ArrayList<MesTravelerTimingDTO.Window>();
+        var clock = inspectInternal(arrange, ReportModeEnum.QUANTITY, null, "NORMAL", 1, null, null, windows);
+        return new MesQuantityTimingDTO(arrange.getTenantId().toString(), arrange.getFactoryCode(),
+                arrange.getId().toString(), arrange.getCode(), arrange.getTaskCode(), arrange.getProduceTaskCode(),
+                clock.acceptedAt().toString(), List.copyOf(windows), "PAUSE".equals(arrange.getStatus()),
+                lateReview(clock, windows));
+    }
+
+    /** 使用正式校验计算的最严共同上限；扫码预览不创建例外单或读取其他人的批准记录。 */
+    private static MesTravelerTimingDTO.LateReview lateReview(Decision clock, List<MesTravelerTimingDTO.Window> windows) {
+        if (clock.lateRules().isEmpty()) {
+            return null;
+        }
+        LocalDateTime limit = clock.limitUntil();
+        require(limit != null, "超时时限缺少工艺上限，无法核实延期边界");
+        String state = "WITHIN_LIMIT";
+        if (windows.stream().anyMatch(rule -> "LATE".equals(rule.state()) && !rule.extensionAllowed())) {
+            state = "NOT_ALLOWED";
+        } else if (clock.acceptedAt().isAfter(limit)) {
+            state = "EXPIRED";
+        } else if (!hasProposableSecond(clock.acceptedAt(), limit)) {
+            state = "NO_NEW_REQUEST";
+        } else if (windows.stream().anyMatch(rule -> "WAITING".equals(rule.state()))) {
+            state = "WAIT_OTHER";
+        }
+        return new MesTravelerTimingDTO.LateReview(state, limit.toString());
+    }
+
+    /** 延期申请只接收整秒，且所填时刻必须严格晚于现在；已获批许可仍按其原截止单独核验。 */
+    private static boolean hasProposableSecond(LocalDateTime now, LocalDateTime limit) {
+        return limit != null && now.isBefore(limit.truncatedTo(ChronoUnit.SECONDS));
+    }
+
+    /** 自然时间与扣暂停后的窗口均以同一数据库时刻分档，等于上下限时仍可报工。 */
+    private static MesTravelerTimingDTO.Window window(String name, String task, String report, String event,
+            LocalDateTime sourceTime, LocalDateTime earliest, LocalDateTime deadline, LocalDateTime checked,
+            MesTravelerTimingDTO.PauseAdjustment pause, boolean extensionAllowed) {
+        String state = "IN_WINDOW";
+        Long seconds = null;
+        if (earliest != null && checked.isBefore(earliest)) {
+            state = "WAITING";
+            seconds = ceilingSeconds(checked, earliest);
+        } else if (deadline != null && checked.isAfter(deadline)) {
+            state = "LATE";
+        } else if (deadline != null) {
+            seconds = Duration.between(checked, deadline).getSeconds();
+        }
+        return new MesTravelerTimingDTO.Window(name, task, report, event, sourceTime.toString(),
+                Objects.toString(earliest, null), Objects.toString(deadline, null), state, Objects.toString(seconds, null), pause, extensionAllowed);
+    }
+
+    /** 查看派工已冻结的时限。与报工共用实际节点解析，读取配置不需要已有卡码或来源报工。 */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public MesTravelerTimingDTO.Configuration frozenConfiguration(MesTaskArrangeEntity arrange, MesTaskEntity order) {
+        require(Objects.equals(arrange.getTenantId(), TenantContextHolder.getTenantId())
+                        && Objects.equals(order.getTenantId(), arrange.getTenantId())
+                        && Objects.equals(order.getFactoryCode(), arrange.getFactoryCode())
+                        && Objects.equals(order.getCode(), arrange.getTaskCode()), "派工与原工单归属不一致");
+        var target = actualTask(arrange, arrange.getProduceTaskCode());
         MesFrozenExecutionGraph.assertArrangement(target, arrange);
-        boolean nodeRules = nodeProtocol(target, originalDependency);
-        var policy = nodeRules ? null : MdmProcessTimingPolicy.parse(target.getTimingRulesJson());
-        var nodePolicy = nodeRules ? MdmRouteNodeTimingPolicy.parse(target.getNodeTimingRulesJson()) : null;
+        boolean nodeRules = nodeProtocol(target, null);
+        var graph = frozenGraph(arrange, target, nodeRules);
+        var legacy = nodeRules ? null : MdmProcessTimingPolicy.parse(target.getTimingRulesJson());
+        var configured = new ArrayList<MesTravelerTimingDTO.FrozenRule>();
+        for (var resolved : frozenRules(arrange, target, graph, legacy)) {
+            var rule = resolved.calculation();
+            var source = resolved.source();
+            configured.add(new MesTravelerTimingDTO.FrozenRule(rule.name(), source.getTaskCode(), source.getCode(),
+                    source.getSourceRouteNodeCode(), source.getRouteName(), rule.sourceEvent(), rule.minSeconds(),
+                    rule.maxSeconds(), rule.lateExceptionSeconds(), rule.deductTargetPause() ? "TARGET_ARRANGE_ACTIVE" : "ELAPSED",
+                    rule.sourceVisit(), false));
+        }
+        if ("REWORK".equals(order.getResourceType()) && order.getReworkTimingPolicySnapshot() != null
+                && !order.getReworkTimingPolicySnapshot().isBlank()) {
+            require(configured.isEmpty(), "正式返工跨工单时间策略不能夹带普通工单前后序规则");
+            var policy = MesReworkTimingPolicy.parse(order.getReworkTimingPolicySnapshot());
+            var source = approvedReworkSource(order, target, arrange);
+            if (policy.enabled()) {
+                configured.add(new MesTravelerTimingDTO.FrozenRule("返工跨工单时间窗口", source.getTaskCode(), source.getCode(),
+                        source.getSourceRouteNodeCode(), source.getRouteName(), policy.sourceEvent(), policy.minSeconds(),
+                        policy.maxSeconds(), policy.lateExceptionSeconds(), "ELAPSED", null, true));
+            }
+        }
+        return new MesTravelerTimingDTO.Configuration(arrange.getCode(), order.getCode(), target.getCode(),
+                target.getSourceRouteNodeCode(), List.copyOf(configured));
+    }
+
+    /** 节点版只读取本工单的执行图；旧协议仍要求目标主工序唯一。 */
+    private MesFrozenExecutionGraph frozenGraph(MesTaskArrangeEntity arrange, MesProduceTaskEntity target, boolean nodeRules) {
         MesFrozenExecutionGraph graph = null;
         if (nodeRules) {
-            graph = executionNodes.readGraphs(tenant, arrange.getFactoryCode(), List.of(arrange.getTaskCode()))
+            graph = executionNodes.readGraphs(arrange.getTenantId(), arrange.getFactoryCode(), List.of(arrange.getTaskCode()))
                     .get(arrange.getTaskCode());
+            require(graph != null, "原工单的冻结路线图缺失");
             graph.key(target);
             graph.current(arrange);
         } else {
             require(Objects.equals(uniqueTask(arrange, arrange.getRouteCode()).getId(), target.getId()),
                     "原时间协议目标主工序不唯一，不能猜测或升级旧许可");
         }
-        LocalDateTime accepted = reports.timingClock();
-        require(accepted != null, "无法获取报工接受时刻");
-        MesTaskEntity order = currentOrder(arrange);
+        return graph;
+    }
+
+    /** 同一主工序可以在路线中重复；节点规则始终解析到它指定的那个实际来源任务。 */
+    private List<ResolvedRule> frozenRules(MesTaskArrangeEntity arrange, MesProduceTaskEntity target,
+            MesFrozenExecutionGraph graph, MdmProcessTimingPolicy legacy) {
         List<ResolvedRule> rules = new ArrayList<>();
-        if (nodeRules) {
+        if (graph != null) {
+            var nodePolicy = MdmRouteNodeTimingPolicy.parse(target.getNodeTimingRulesJson());
             for (var rule : nodePolicy.rules()) {
                 MesProduceTaskEntity frozenSource = graph.ancestorNode(target, rule.sourceRouteNodeCode());
                 MesProduceTaskEntity source = actualTask(arrange, frozenSource.getCode());
@@ -229,11 +335,41 @@ public class MesProcessTimingGuard {
                 rules.add(new ResolvedRule(rule.calculation(source.getRouteCode()), rule, source));
             }
         } else {
-            for (var rule : policy.rules()) {
+            for (var rule : legacy.rules()) {
                 rules.add(new ResolvedRule(rule, rule, uniqueTask(arrange, rule.sourceProcessCode())));
             }
         }
-        Decision reworkTiming = reworkTiming(order, target, arrange, mode, identifier, accepted);
+        return rules;
+    }
+
+    /** 返工跨单只能引用批准单冻结的来源工序。配置核对与正式报工使用同一来源。 */
+    private MesProduceTaskEntity approvedReworkSource(MesTaskEntity order, MesProduceTaskEntity target, MesTaskArrangeEntity arrange) {
+        require(Objects.equals(order.getCode(), target.getTaskCode())
+                        && Objects.equals(order.getReworkRouteNodeCode(), target.getSourceRouteNodeCode())
+                        && Objects.equals(order.getReworkProcessCode(), target.getRouteCode()),
+                "返工时间策略目标实际工序与批准节点不一致");
+        MesProduceTaskEntity source = sourceTask(order, arrange);
+        require(Objects.equals(source.getSourceRouteNodeCode(), order.getReworkRouteNodeCode())
+                        && Objects.equals(source.getRouteCode(), order.getReworkProcessCode()),
+                "返工时间来源实际工序与原批准节点/主工序不一致");
+        return source;
+    }
+
+    private Decision inspectInternal(MesTaskArrangeEntity arrange, ReportModeEnum mode, String identifier,
+                                     String executionKind, Integer routeVersion, MesIdentifierBindingService.Prepared binding,
+                                     String originalDependency, List<MesTravelerTimingDTO.Window> preview) {
+        Long tenant = TenantContextHolder.getTenantId();
+        require(Objects.equals(tenant, arrange.getTenantId()), "报工时间校验租户不一致");
+        MesProduceTaskEntity target = actualTask(arrange, arrange.getProduceTaskCode());
+        MesFrozenExecutionGraph.assertArrangement(target, arrange);
+        boolean nodeRules = nodeProtocol(target, originalDependency);
+        var policy = nodeRules ? null : MdmProcessTimingPolicy.parse(target.getTimingRulesJson());
+        var graph = frozenGraph(arrange, target, nodeRules);
+        LocalDateTime accepted = reports.timingClock();
+        require(accepted != null, "无法获取报工接受时刻");
+        MesTaskEntity order = currentOrder(arrange);
+        var rules = frozenRules(arrange, target, graph, policy);
+        Decision reworkTiming = reworkTiming(order, target, arrange, mode, identifier, accepted, preview);
         require(reworkTiming == null || rules.isEmpty(),
                 "正式返工跨工单时间策略不能夹带普通工单前后序规则，请重新批准返工执行方案");
         if (rules.isEmpty()) return reworkTiming == null
@@ -300,10 +436,12 @@ public class MesProcessTimingGuard {
             String sourceVisitEvidence = null;
             if ("WORK_ORDER".equals(rule.scope())) {
                 sourceTime = "START".equals(rule.sourceEvent()) ? source.getStartTime() : source.getFinishTime();
-                require(sourceTime != null, prefix(rule) + "来源工序尚无实际" + ("START".equals(rule.sourceEvent()) ? "开工" : "完工") + "时刻");
+                require(sourceTime != null, prefix(rule) + "来源工序 " + source.getCode()
+                        + " 尚无实际" + ("START".equals(rule.sourceEvent()) ? "开工" : "完工") + "时刻");
                 require(source.getStartTime() != null && !sourceTime.isBefore(source.getStartTime()), prefix(rule) + "来源工序时间顺序异常");
-                if ("FINISH".equals(rule.sourceEvent()))
-                    require("FINISH".equals(source.getStatus()), prefix(rule) + "来源工序尚未有效完工");
+                if ("FINISH".equals(rule.sourceEvent())) {
+                    require("FINISH".equals(source.getStatus()), prefix(rule) + "来源工序 " + source.getCode() + " 尚未有效完工");
+                }
             } else {
                 require(Set.of(ReportModeEnum.ONE_CODE, ReportModeEnum.PACKAGE_ONE_CODE, ReportModeEnum.TRANSFER_CARD).contains(mode),
                         prefix(rule) + "同标识规则只支持单件码、包装逐件或流转卡；数量/包装数量须配置工单范围");
@@ -356,6 +494,7 @@ public class MesProcessTimingGuard {
                 check.put("baseEarliest", check.get("earliest"));
                 check.put("baseDeadline", check.get("deadline"));
             }
+            MesTravelerTimingDTO.PauseAdjustment pause = null;
             if (rule.deductTargetPause()) {
                 String pauseEvidence = timingEvents.pauseContext(arrange, sourceTime, accepted);
                 long pauseMicros;
@@ -370,12 +509,27 @@ public class MesProcessTimingGuard {
                 } catch (Exception rejected) {
                     throw new CheckedException("原派工暂停计时正文无效，未执行报工");
                 }
-                if (earliest != null) earliest = earliest.plusNanos(Math.multiplyExact(pauseMicros, 1000L));
-                if (deadline != null) deadline = deadline.plusNanos(Math.multiplyExact(pauseMicros, 1000L));
+                if (preview != null) {
+                    pause = new MesTravelerTimingDTO.PauseAdjustment(
+                            BigDecimal.valueOf(pauseMicros, 6).stripTrailingZeros().toPlainString(),
+                            Objects.toString(earliest, null), Objects.toString(deadline, null));
+                }
+                Duration deducted = Duration.of(pauseMicros, ChronoUnit.MICROS);
+                if (earliest != null) {
+                    earliest = earliest.plus(deducted);
+                }
+                if (deadline != null) {
+                    deadline = deadline.plus(deducted);
+                }
                 check.put("pauseEvidence", pauseEvidence);
             }
-            require(earliest == null || !accepted.isBefore(earliest), prefix(rule) + "未到允许报工时间；最早 " + earliest
-                    + "，还需等待 " + (earliest == null ? 0 : ceilingSeconds(accepted, earliest)) + " 秒");
+            if (preview != null) {
+                preview.add(window(rule.name(), source.getCode(), sourceReportId, rule.sourceEvent(),
+                        sourceTime, earliest, deadline, accepted, pause, rule.lateExceptionSeconds() != null));
+            } else if (earliest != null && accepted.isBefore(earliest)) {
+                throw new CheckedException(prefix(rule) + "未到允许报工时间；最早 " + earliest
+                        + "，还需等待 " + ceilingSeconds(accepted, earliest) + " 秒");
+            }
             if (deadline != null) {
                 LocalDateTime limit = rule.lateExceptionSeconds() == null ? deadline
                         : deadline.plusSeconds(Long.parseLong(rule.lateExceptionSeconds()));
@@ -441,19 +595,12 @@ public class MesProcessTimingGuard {
      */
     private Decision reworkTiming(MesTaskEntity order, MesProduceTaskEntity target,
                                   MesTaskArrangeEntity arrange, ReportModeEnum mode,
-                                  String identifier, LocalDateTime accepted) {
+                                  String identifier, LocalDateTime accepted, List<MesTravelerTimingDTO.Window> preview) {
         if (order == null || !"REWORK".equals(order.getResourceType())
                 || order.getReworkTimingPolicySnapshot() == null
                 || order.getReworkTimingPolicySnapshot().isBlank()) return null;
         MesReworkTimingPolicy policy = MesReworkTimingPolicy.parse(order.getReworkTimingPolicySnapshot());
-        require(Objects.equals(order.getCode(), target.getTaskCode())
-                        && Objects.equals(order.getReworkRouteNodeCode(), target.getSourceRouteNodeCode())
-                        && Objects.equals(order.getReworkProcessCode(), target.getRouteCode()),
-                "返工时间策略目标实际工序与批准节点不一致");
-        MesProduceTaskEntity source = sourceTask(order, arrange);
-        require(Objects.equals(source.getSourceRouteNodeCode(), order.getReworkRouteNodeCode())
-                        && Objects.equals(source.getRouteCode(), order.getReworkProcessCode()),
-                "返工时间来源实际工序与原批准节点/主工序不一致");
+        var source = approvedReworkSource(order, target, arrange);
 
         var check = new LinkedHashMap<String, Object>();
         check.put("policy", policy);
@@ -506,18 +653,23 @@ public class MesProcessTimingGuard {
         require(!sourceTime.isAfter(accepted), "返工时间来源晚于当前服务器接受时刻");
         LocalDateTime earliest = policy.minimum() == null ? null : sourceTime.plusSeconds(policy.minimum());
         LocalDateTime deadline = policy.maximum() == null ? null : sourceTime.plusSeconds(policy.maximum());
-        require(earliest == null || !accepted.isBefore(earliest), "返工尚未到允许报工时间；最早 " + earliest
-                + "，还需等待 " + (earliest == null ? 0 : ceilingSeconds(accepted, earliest)) + " 秒");
         LocalDateTime limitUntil = deadline;
         if (deadline != null && policy.lateExceptionSeconds() != null) {
             limitUntil = deadline.plusSeconds(Long.parseLong(policy.lateExceptionSeconds()));
         }
-        require(deadline == null || !accepted.isAfter(deadline) || policy.lateExceptionSeconds() != null,
-                "返工已超过批准时间窗口；最晚 " + deadline
-                        + "，当前方案未允许发起超时例外");
-        require(limitUntil == null || !accepted.isAfter(limitUntil),
-                "返工已超过工程批准的例外硬上限 " + limitUntil
-                        + "；须重新评估并批准新的返工执行方案");
+        if (preview != null) {
+            preview.add(window("返工跨工单时间窗口", source.getCode(), (String) check.get("sourceReportId"),
+                    policy.sourceEvent(), sourceTime, earliest, deadline, accepted, null, policy.lateExceptionSeconds() != null));
+        } else {
+            require(earliest == null || !accepted.isBefore(earliest), "返工尚未到允许报工时间；最早 " + earliest
+                    + "，还需等待 " + (earliest == null ? 0 : ceilingSeconds(accepted, earliest)) + " 秒");
+            require(deadline == null || !accepted.isAfter(deadline) || policy.lateExceptionSeconds() != null,
+                    "返工已超过批准时间窗口；最晚 " + deadline
+                            + "，当前方案未允许发起超时例外");
+            require(limitUntil == null || !accepted.isAfter(limitUntil),
+                    "返工已超过工程批准的例外硬上限 " + limitUntil
+                            + "；须重新评估并批准新的返工执行方案");
+        }
         check.put("sourceTime", sourceTime.toString());
         check.put("earliest", earliest == null ? null : earliest.toString());
         check.put("deadline", deadline == null ? null : deadline.toString());

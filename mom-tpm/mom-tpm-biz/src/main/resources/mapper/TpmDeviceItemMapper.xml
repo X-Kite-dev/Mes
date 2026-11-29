@@ -1,54 +1,63 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
-
 <mapper namespace="com.kitex.mom.tpm.mapper.TpmDeviceItemMapper">
 
-    <resultMap id="tpmDeviceItemMap" type="com.kitex.mom.tpm.entity.TpmDeviceItemEntity">
-        <id property="id" column="id"/>
-        <result property="deviceCode" column="device_code"/>
-        <result property="itemId" column="item_id"/>
-        <result property="type" column="type"/>
-        <result property="factoryCode" column="factory_code"/>
-    </resultMap>
+    <sql id="scopedBindings">
+        FROM mom_tpm.tpm_device_item r
+        JOIN mom_tpm.tpm_check_item i ON i.id = r.item_id
+        WHERE i.tenant_id = #{tenant}
+          AND i.factory_code = #{factory}
+    </sql>
 
-    <select id="pageList" resultType="com.kitex.mom.tpm.entity.TpmDeviceItemEntity">
-        SELECT rela.*,
-               checktab.name,
-               checktab.code,
-               checktab.check_method,
-               checktab.check_tool,
-               checktab.judge_type,
-               checktab.standard_max,
-               checktab.standard_min,
-               checktab.failure_action,
-               checktab.default_recovery_minutes,
-               checktab.failure_guidance
-        FROM tpm_device_item as rela
-                 INNER JOIN tpm_check_item as checktab ON rela.item_id = checktab.id
-        WHERE rela.device_code = #{query.deviceCode}
-          AND rela.type = #{query.type}
-    </select>
-
-    <select id="getDeviceItemByDeviceCode" resultType="com.kitex.mom.tpm.entity.TpmDeviceItemEntity">
-        SELECT
-        rela.*,
-        checktab.name,
-        checktab.code,
-        checktab.check_method,
-        checktab.check_tool,
-        checktab.judge_type,
-        checktab.standard_max,
-        checktab.standard_min,
-        checktab.failure_action,
-        checktab.default_recovery_minutes,
-        checktab.failure_guidance
-        FROM
-        tpm_device_item as rela
-        INNER JOIN tpm_check_item as checktab ON rela.item_id = checktab.id
-        WHERE rela.device_code = #{deviceCode}
-        <if test="type != '' and type != null ">
-            AND rela.type = #{type}
+    <select id="bindings" resultType="com.kitex.mom.tpm.entity.TpmDeviceItemEntity">
+        SELECT r.id, r.device_code, r.item_id, r.type,
+               i.name, i.code, i.check_method, i.check_tool, i.check_standard,
+               i.judge_type, i.standard_max, i.standard_min, i.failure_action,
+               i.default_recovery_minutes, i.failure_guidance
+        <include refid="scopedBindings"/>
+          AND i.del_flag = '0' AND i.type = r.type
+        <if test="query.deviceCode != null and query.deviceCode != ''">
+          AND r.device_code = #{query.deviceCode}
         </if>
+        <if test="query.type != null and query.type != ''">
+          AND r.type = #{query.type}
+        </if>
+        <if test="query.id != null">
+          AND r.id = #{query.id}
+        </if>
+        <if test="query.itemId != null">
+          AND r.item_id = #{query.itemId}
+        </if>
+        <if test="ids != null and !ids.isEmpty()">
+          AND r.id IN
+            <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+        </if>
+        ORDER BY r.device_code, r.type, i.code, r.id
     </select>
 
+    <select id="lockDevice" resultType="int" flushCache="true" useCache="false">
+        SELECT 1
+        FROM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+            pg_catalog.json_build_array('tpm_device_item', CAST(#{tenant} AS bigint),
+                CAST(#{factory} AS text), CAST(#{deviceCode} AS text))::text, 0))
+    </select>
+
+    <delete id="deleteBindings">
+        DELETE FROM mom_tpm.tpm_device_item
+        WHERE id IN (
+            SELECT r.id
+            <include refid="scopedBindings"/>
+            <choose>
+                <when test="ids != null and !ids.isEmpty()">
+                  AND r.id IN
+                    <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+                </when>
+                <when test="devices != null and !devices.isEmpty()">
+                  AND r.device_code IN
+                    <foreach collection="devices" item="code" open="(" separator="," close=")">#{code}</foreach>
+                </when>
+                <otherwise>AND FALSE</otherwise>
+            </choose>
+        )
+    </delete>
 </mapper>

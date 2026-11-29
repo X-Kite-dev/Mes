@@ -1,5 +1,9 @@
 package com.kitex.mom.mdm.controller;
 
+import com.kitex.common.security.annotation.Inner;
+import com.kitex.mom.mdm.dto.MdmStationPowerProof;
+import com.kitex.mom.mdm.dto.MdmInspectionPowerCommand;
+import com.kitex.mom.mdm.service.impl.MdmInspectionPowerService;
 import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.ArrayUtil;
@@ -51,6 +55,35 @@ public class MdmDeviceController {
     private final MdmDeviceService mdmDeviceService;
 
     private final MdmScopedDeviceQuerySupport scopedDeviceQuery;
+
+    private final MdmInspectionPowerService inspectionPower;
+
+    /** 工站专用入口，提交成功后返回同一次实物写入的凭证。 */
+    @Inner
+    @PostMapping("/internal/inspection-power/station")
+    public R<MdmStationPowerProof> applyStationPower(@RequestBody MdmInspectionPowerCommand command) {
+        if (command.station() == null) {
+            return R.failed("缺少原工站请求");
+        }
+        inspectionPower.apply(command);
+        return R.ok(inspectionPower.stationProof(command.station().requestId()));
+    }
+
+    /** 从设备状态事务读取原请求的实物凭证。 */
+    @Inner
+    @GetMapping("/internal/inspection-power/receipt")
+    public R<MdmStationPowerProof> stationPowerProof(@RequestParam String requestId) {
+        return R.ok(inspectionPower.stationProof(requestId));
+    }
+
+    /** 仅接收实名内部点检命令，返回本次整组状态写入的结果。 */
+    @Inner
+    @Operation(summary = "按原点检状态办理开机或换模")
+    @PostMapping("/internal/inspection-power")
+    public R<Boolean> applyInspectionPower(@RequestBody MdmInspectionPowerCommand command) {
+        inspectionPower.apply(command);
+        return R.ok(Boolean.TRUE);
+    }
 
     @Operation(summary = "按精确当前租户和工厂查询实物编码")
     @GetMapping("/scopedListByCodes")
@@ -193,7 +226,11 @@ public class MdmDeviceController {
     @GetMapping("/details")
     @PreAuthorize("@pms.hasPermission('mdm_mdmDevice_view')")
     public R<MdmDeviceEntity> getDetails(@ParameterObject MdmDeviceEntity mdmDevice) {
-        return R.ok(mdmDeviceService.getOne(Wrappers.query(mdmDevice), false));
+        // 按组织及设备编码精确读取时，重复档案不能任取一条作为工站的设备状态。
+        boolean exactIdentity = mdmDevice.getTenantId() != null
+                && StrUtil.isNotBlank(mdmDevice.getFactoryCode())
+                && StrUtil.isNotBlank(mdmDevice.getDeviceCode());
+        return R.ok(mdmDeviceService.getOne(Wrappers.query(mdmDevice), exactIdentity));
     }
 
 

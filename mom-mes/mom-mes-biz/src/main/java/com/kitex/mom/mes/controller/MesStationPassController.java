@@ -10,6 +10,9 @@ import com.kitex.mom.mes.dto.MesOfflineReportReplayDTO;
 import com.kitex.mom.mes.dto.MesReportCommandReceiptDTO;
 import com.kitex.mom.mes.dto.MesReportRequestCloseVO;
 import com.kitex.mom.mes.dto.MesTaskReportVO;
+import com.kitex.mom.mes.dto.MesTravelerPassBalanceDTO;
+import com.kitex.mom.mes.dto.MesQuantityTimingDTO;
+import com.kitex.mom.mes.dto.MesTravelerTimingDTO;
 import com.kitex.mom.mes.entity.MesOfflineReportReplayEntity;
 import com.kitex.mom.mes.entity.MesStationPassRecordEntity;
 import com.kitex.mom.mes.enums.MesReportChannelEnum;
@@ -20,6 +23,7 @@ import com.kitex.mom.mes.service.MesReportCommandService;
 import com.kitex.mom.mes.service.MesTaskReportService;
 import com.kitex.mom.mes.service.impl.MesActualFactoryAccessService;
 import com.kitex.mom.mes.service.impl.MesStationPassQueryService;
+import com.kitex.mom.mes.service.impl.MesTravelerPassHistoryService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -38,6 +42,7 @@ import java.util.Map;
 @SecurityRequirement(name = HttpHeaders.AUTHORIZATION)
 public class MesStationPassController {
     private final MesStationPassQueryService queryService;
+    private final MesTravelerPassHistoryService travelerHistory;
     private final MesTaskReportService reportService;
     private final MesReportCommandService reportCommands;
     private final MesOfflineReportPermitService offlineReportPermitService;
@@ -57,8 +62,73 @@ public class MesStationPassController {
     @GetMapping("/traveler-quantity")
     @PreAuthorize("@pms.hasPermission('mesTaskReport:report')")
     public R<Map<String, String>> travelerQuantity(@RequestParam("arrangeCode") String arrangeCode,
-            @RequestParam("transferCode") String transferCode) {
-        return R.ok(queryService.stationTravelerQuantity(arrangeCode, transferCode));
+            @RequestParam("transferCode") String transferCode,
+            @RequestParam(value = "includePostedReport", defaultValue = "false") boolean includePostedReport) {
+        return R.ok(queryService.stationTravelerQuantity(arrangeCode, transferCode, includePostedReport));
+    }
+
+    /** 工站按当前人员派工读取已下达的规则，来源报工发生前也可核对。 */
+    @GetMapping("/traveler-timing/station/configuration")
+    @PreAuthorize("@pms.hasPermission('mesTaskReport:report')")
+    public R<MesTravelerTimingDTO.Configuration> stationTimingConfiguration(@RequestParam String arrangeCode) {
+        return R.ok(queryService.travelerConfiguration(arrangeCode, MesReportChannelEnum.STATION));
+    }
+
+    /** PDA 仅从开放移动报工的本人派工查原工艺时限。 */
+    @GetMapping("/traveler-timing/mobile/configuration")
+    @PreAuthorize("@pms.hasPermission('mesStationPass:report')")
+    public R<MesTravelerTimingDTO.Configuration> mobileTimingConfiguration(@RequestParam String arrangeCode) {
+        return R.ok(queryService.travelerConfiguration(arrangeCode, MesReportChannelEnum.MOBILE));
+    }
+
+    /** 工站从所选本人派工核数量报工时限，保留派工主键以核对同码来源。 */
+    @Operation(summary = "工站核对数量报工时限")
+    @GetMapping("/quantity-timing/station")
+    @PreAuthorize("@pms.hasPermission('mesTaskReport:report')")
+    public R<MesQuantityTimingDTO> stationQuantityTiming(@RequestParam Long arrangeId, @RequestParam String arrangeCode) {
+        return R.ok(queryService.quantityTiming(arrangeId, arrangeCode, MesReportChannelEnum.STATION));
+    }
+
+    /** 移动端从本人派工详情读取时间窗口，无需扫描卡码。 */
+    @Operation(summary = "移动端核对数量报工时限")
+    @GetMapping("/quantity-timing/mobile")
+    @PreAuthorize("@pms.hasPermission('mesStationPass:report')")
+    public R<MesQuantityTimingDTO> mobileQuantityTiming(@RequestParam Long arrangeId, @RequestParam String arrangeCode) {
+        return R.ok(queryService.quantityTiming(arrangeId, arrangeCode, MesReportChannelEnum.MOBILE));
+    }
+
+    /** 工站人工报工岗位按本人派工和现场卡码在线核时。 */
+    @Operation(summary = "工站核对流转卡报工窗口")
+    @GetMapping("/traveler-timing/station")
+    @PreAuthorize("@pms.hasPermission('mesTaskReport:report')")
+    public R<MesTravelerTimingDTO> stationTiming(@RequestParam String arrangeCode, @RequestParam String transferCode) {
+        return R.ok(queryService.travelerTiming(arrangeCode, transferCode, MesReportChannelEnum.STATION));
+    }
+
+    /** PDA 只能从移动报工权限入口核对本人的流转卡，不签发离线许可。 */
+    @Operation(summary = "移动端核对流转卡报工窗口")
+    @GetMapping("/traveler-timing/mobile")
+    @PreAuthorize("@pms.hasPermission('mesStationPass:report')")
+    public R<MesTravelerTimingDTO> mobileTiming(@RequestParam String arrangeCode, @RequestParam String transferCode) {
+        return R.ok(queryService.travelerTiming(arrangeCode, transferCode, MesReportChannelEnum.MOBILE));
+    }
+
+    /** 按原工单、可选规范卡码分页查看普通轮次成功过站记录。 */
+    @Operation(summary = "查询工单流转卡过站记录")
+    @GetMapping("/traveler-passes")
+    @PreAuthorize("@pms.hasPermission('mesStationPass:view')")
+    public R<IPage<MesStationPassRecordEntity>> travelerPasses(@RequestParam String taskCode,
+            @RequestParam(required = false) String transferCode, @RequestParam(defaultValue = "1") long current,
+            @RequestParam(defaultValue = "20") long size) {
+        return R.ok(travelerHistory.page(taskCode, transferCode, current, size));
+    }
+
+    /** 原过站快照与当前节点数量分别取证，仅供现场对账。 */
+    @Operation(summary = "核对流转卡过站原量与当前差额")
+    @GetMapping("/traveler-passes/{passId}")
+    @PreAuthorize("@pms.hasPermission('mesStationPass:view')")
+    public R<MesTravelerPassBalanceDTO> travelerPassBalance(@RequestParam String taskCode, @PathVariable Long passId) {
+        return R.ok(travelerHistory.balance(taskCode, passId));
     }
 
     @Operation(summary = "APP执行过站报工", description = "兼容现有APP地址；实际进入统一报工、防错、库存和质量事务")

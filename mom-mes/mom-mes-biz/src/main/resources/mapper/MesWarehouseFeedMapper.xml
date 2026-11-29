@@ -3,56 +3,105 @@
 
 <mapper namespace="com.kitex.mom.mes.mapper.MesWarehouseFeedMapper">
 
-    <select id="queryTaskFeedList" resultType="com.kitex.mom.mes.dto.MesWarehouseFeedLeftDTO">
-        SELECT
-        feed.task_code,
-        feed.arrange_code,
-        feed.produce_task_code,
-        MAX(task.mat_code) as productCode,
-        MAX(task.mat_name) as productName,
-        produceTask.route_code,
-        MAX(produceTask.route_name) as route_name,
-        feed.mat_code,
-        feed.reservation_no,
-        feed.requirement_mat_code,
-        BOOL_OR(feed.substitute_flag) as substitute_flag,
-        MAX(feed.substitute_ratio) as substitute_ratio,
-        MAX(feed.mat_name) as mat_name,
-        MAX(feed.mat_spec) as mat_spec,
-        feed.mat_batch as batchNo,
-        feed.warehouse_code,
-        MAX(feed.warehouse_name) as warehouse_name,
-        feed.site_code,
-        MAX(feed.site_name) as site_name,
-        MAX(feed.mat_unit) as mat_unit,
-        MAX(feed.status) as status,
-        (SUM(COALESCE(feed.feed_num, 0)) - SUM(COALESCE(feed.used_num, 0))) as leftNum,
-        MAX(feed.update_time) as lastUsedTime,
-        BOOL_OR(feed.is_lock) as is_lock,
-        MAX(feed.factory_code) as factory_code
-        FROM
-        mes_warehouse_feed feed
-        LEFT JOIN
-        mes_task task on feed.task_code = task.code
-        AND feed.factory_code = task.factory_code
-        AND task.del_flag = '0'
-        LEFT JOIN
-        mes_produce_task produceTask on feed.produce_task_code = produceTask.code
-        AND feed.factory_code = produceTask.factory_code
-        AND produceTask.del_flag = '0'
+    <!-- 缺失的历史实耗与实际零消耗是两种情况。 -->
+    <sql id="validFeedQuantity">
+        feed.feed_num IS NOT NULL AND feed.feed_num > 0
+        AND feed.feed_num::text NOT IN ('NaN', 'Infinity')
+        AND feed.used_num IS NOT NULL AND feed.used_num BETWEEN 0 AND feed.feed_num - feed.withdrawn_num
+        AND nullif(trim(feed.mat_unit), '') IS NOT NULL
+    </sql>
+
+    <select id="usagePage" resultType="com.kitex.mom.mes.dto.MesWarehouseFeedUsageDTO">
+        SELECT observed.id::text AS id, observed.task_code, observed.arrange_code, observed.produce_task_code,
+               observed.mat_code, observed.mat_name, observed.mat_spec, observed.mat_batch, observed.mat_unit,
+               observed.reservation_no, observed.requirement_mat_code, observed.substitute_flag, observed.substitute_ratio,
+               observed.feed_num::text AS feed_num, observed.used_num::text AS used_num, observed.withdrawn_num::text AS withdrawn_num,
+               CASE WHEN usage_state != 'UNKNOWN' THEN (feed_num - used_num - withdrawn_num)::text END AS remaining,
+               observed.usage_state, observed.supplier_name, observed.site_name, observed.feed_person_code,
+               observed.feed_person_name, observed.inspection_result, observed.feed_time
+        FROM (
+            SELECT feed.*,
+                   CASE WHEN NOT (<include refid="validFeedQuantity" />) THEN 'UNKNOWN'
+                        WHEN feed.withdrawn_num = feed.feed_num THEN 'WITHDRAWN'
+                        WHEN feed.withdrawn_num > 0 THEN 'HAS_WITHDRAWAL'
+                        WHEN feed.used_num = 0 THEN 'UNUSED'
+                        WHEN feed.used_num = feed.feed_num THEN 'USED'
+                        ELSE 'PARTIAL' END AS usage_state
+            FROM (SELECT f.*, mom_mes.mom_feed_withdrawn_426(f.tenant_id,f.factory_code,f.id) AS withdrawn_num
+                  FROM mom_mes.mes_warehouse_feed f WHERE f.tenant_id=#{tenant}) feed
+            WHERE feed.del_flag = '0' AND feed.tenant_id = #{tenant} AND feed.factory_code = #{factory}
+            <if test="keyword != ''">
+                AND (strpos(lower(feed.mat_code), lower(#{keyword})) > 0
+                  OR strpos(lower(feed.mat_name), lower(#{keyword})) > 0
+                  OR strpos(lower(feed.task_code), lower(#{keyword})) > 0
+                  OR strpos(lower(feed.arrange_code), lower(#{keyword})) > 0
+                  OR strpos(lower(feed.produce_task_code), lower(#{keyword})) > 0
+                  OR strpos(lower(feed.mat_batch), lower(#{keyword})) > 0)
+            </if>
+        ) observed
+        <if test="usageState != ''">
+            WHERE observed.usage_state = #{usageState}
+        </if>
+        ORDER BY observed.feed_time DESC NULLS LAST, observed.id DESC
+    </select>
+
+    <!-- 工站按实际单号定位，管理端保留模糊搜索。汇总前限定租户、工厂、计量与来源用途。 -->
+    <sql id="feedBalances">
+        SELECT feed.task_code, feed.arrange_code, feed.produce_task_code,
+               task.mat_code AS product_code, task.mat_name AS product_name,
+               operation.route_code, operation.route_name,
+               feed.mat_code, max(feed.mat_name) AS mat_name, max(feed.mat_spec) AS mat_spec,
+               feed.mat_batch AS batch_no, feed.mat_unit, feed.reservation_no, feed.requirement_mat_code,
+               feed.substitute_flag, feed.substitute_ratio, feed.warehouse_code, max(feed.warehouse_name) AS warehouse_name,
+               feed.site_code, max(feed.site_name) AS site_name, feed.status, feed.is_lock, feed.factory_code,
+               CASE WHEN bool_and(<include refid="validFeedQuantity" />)
+                    THEN sum(feed.feed_num - feed.used_num - feed.withdrawn_num)
+               END AS left_num,
+               max(feed.update_time) AS last_used_time, max(feed.id) AS last_feed_id
+        FROM (SELECT f.*, mom_mes.mom_feed_withdrawn_426(f.tenant_id,f.factory_code,f.id) AS withdrawn_num
+                  FROM mom_mes.mes_warehouse_feed f WHERE f.tenant_id=#{tenant}) feed
+        <!-- 单头重码时保留投料事实，避免重复连接使余量翻倍。 -->
+        LEFT JOIN (
+            SELECT tenant_id, factory_code, code, max(mat_code) AS mat_code, max(mat_name) AS mat_name
+            FROM mom_mes.mes_task
+            WHERE tenant_id = #{tenant} AND factory_code = #{query.factoryCode} AND del_flag = '0'
+            GROUP BY tenant_id, factory_code, code
+            HAVING count(*) = 1
+        ) task ON task.tenant_id = feed.tenant_id AND task.factory_code = feed.factory_code AND task.code = feed.task_code
+        LEFT JOIN (
+            SELECT tenant_id, factory_code, task_code, code, max(route_code) AS route_code, max(route_name) AS route_name
+            FROM mom_mes.mes_produce_task
+            WHERE tenant_id = #{tenant} AND factory_code = #{query.factoryCode} AND del_flag = '0'
+            GROUP BY tenant_id, factory_code, task_code, code
+            HAVING count(*) = 1
+        ) operation ON operation.tenant_id = feed.tenant_id AND operation.factory_code = feed.factory_code
+                   AND operation.task_code = feed.task_code AND operation.code = feed.produce_task_code
         <where>
-            1 = 1
-            AND feed.del_flag = '0'
-            AND feed.factory_code = #{query.factoryCode}
-            <if test="query.taskCode != '' and query.taskCode != null ">
-                AND feed.task_code LIKE CONCAT('%', #{query.taskCode}, '%')
-            </if>
-            <if test="query.arrangeCode != '' and query.arrangeCode != null ">
-                AND feed.arrange_code LIKE CONCAT('%', #{query.arrangeCode}, '%')
-            </if>
-            <if test="query.produceTaskCode != '' and query.produceTaskCode != null ">
-                AND feed.produce_task_code LIKE CONCAT('%', #{query.produceTaskCode}, '%')
-            </if>
+            feed.tenant_id = #{tenant} AND feed.factory_code = #{query.factoryCode} AND feed.del_flag = '0'
+            <choose>
+                <when test="taskScope">
+                    <if test="query.taskCode != null and query.taskCode != ''">
+                        AND feed.task_code = #{query.taskCode}
+                    </if>
+                    <if test="query.arrangeCode != null and query.arrangeCode != ''">
+                        AND feed.arrange_code = #{query.arrangeCode}
+                    </if>
+                    <if test="query.produceTaskCode != null and query.produceTaskCode != ''">
+                        AND feed.produce_task_code = #{query.produceTaskCode}
+                    </if>
+                </when>
+                <otherwise>
+                    <if test="query.taskCode != '' and query.taskCode != null ">
+                        AND feed.task_code LIKE CONCAT('%', #{query.taskCode}, '%')
+                    </if>
+                    <if test="query.arrangeCode != '' and query.arrangeCode != null ">
+                        AND feed.arrange_code LIKE CONCAT('%', #{query.arrangeCode}, '%')
+                    </if>
+                    <if test="query.produceTaskCode != '' and query.produceTaskCode != null ">
+                        AND feed.produce_task_code LIKE CONCAT('%', #{query.produceTaskCode}, '%')
+                    </if>
+                </otherwise>
+            </choose>
             <if test="query.productName != '' and query.productName != null ">
                 AND task.mat_name LIKE CONCAT('%', #{query.productName}, '%')
             </if>
@@ -72,90 +121,23 @@
                 AND feed.site_code = #{query.siteCode}
             </if>
         </where>
-        GROUP BY
-        feed.task_code, feed.arrange_code, feed.produce_task_code, produceTask.route_code,
-        feed.mat_code, feed.mat_batch, feed.reservation_no, feed.requirement_mat_code,
-        feed.warehouse_code, feed.site_code
-        ORDER BY
-        lastUsedTime DESC
+        GROUP BY feed.task_code, feed.arrange_code, feed.produce_task_code, task.mat_code, task.mat_name,
+                 operation.route_code, operation.route_name, feed.mat_code, feed.mat_batch, feed.mat_unit,
+                 feed.reservation_no, feed.requirement_mat_code, feed.substitute_flag, feed.substitute_ratio,
+                 feed.warehouse_code, feed.site_code, feed.status, feed.is_lock, feed.factory_code
+    </sql>
+
+    <select id="queryTaskFeedList" resultType="com.kitex.mom.mes.dto.MesWarehouseFeedLeftDTO">
+        <bind name="taskScope" value="true" />
+        <include refid="feedBalances" />
+        ORDER BY last_used_time DESC NULLS LAST, last_feed_id DESC
     </select>
 
     <select id="queryLeftPage" resultType="com.kitex.mom.mes.dto.MesWarehouseFeedLeftDTO">
-        SELECT
-        feed.task_code,
-        feed.arrange_code,
-        feed.produce_task_code,
-        MAX(task.mat_code) as productCode,
-        MAX(task.mat_name) as productName,
-        produceTask.route_code,
-        MAX(produceTask.route_name) as route_name,
-        feed.mat_code,
-        feed.reservation_no,
-        feed.requirement_mat_code,
-        BOOL_OR(feed.substitute_flag) as substitute_flag,
-        MAX(feed.substitute_ratio) as substitute_ratio,
-        MAX(feed.mat_name) as mat_name,
-        MAX(feed.mat_spec) as mat_spec,
-        feed.mat_batch as batchNo,
-        feed.warehouse_code,
-        MAX(feed.warehouse_name) as warehouse_name,
-        feed.site_code,
-        MAX(feed.site_name) as site_name,
-        MAX(feed.mat_unit) as mat_unit,
-        MAX(feed.status) as status,
-        (SUM(COALESCE(feed.feed_num, 0)) - SUM(COALESCE(feed.used_num, 0))) as leftNum,
-        MAX(feed.update_time) as lastUsedTime,
-        BOOL_OR(feed.is_lock) as is_lock,
-        MAX(feed.factory_code) as factory_code
-        FROM
-        mes_warehouse_feed feed
-        LEFT JOIN
-        mes_task task on feed.task_code = task.code
-        AND feed.factory_code = task.factory_code
-        AND task.del_flag = '0'
-        LEFT JOIN
-        mes_produce_task produceTask on feed.produce_task_code = produceTask.code
-        AND feed.factory_code = produceTask.factory_code
-        AND produceTask.del_flag = '0'
-        <where>
-            1 = 1
-            AND feed.del_flag = '0'
-            AND feed.factory_code = #{query.factoryCode}
-            <if test="query.taskCode != '' and query.taskCode != null ">
-                AND feed.task_code LIKE CONCAT('%', #{query.taskCode}, '%')
-            </if>
-            <if test="query.arrangeCode != '' and query.arrangeCode != null ">
-                AND feed.arrange_code LIKE CONCAT('%', #{query.arrangeCode}, '%')
-            </if>
-            <if test="query.produceTaskCode != '' and query.produceTaskCode != null ">
-                AND feed.produce_task_code LIKE CONCAT('%', #{query.produceTaskCode}, '%')
-            </if>
-            <if test="query.productName != '' and query.productName != null ">
-                AND task.mat_name LIKE CONCAT('%', #{query.productName}, '%')
-            </if>
-            <if test="query.matCode != '' and query.matCode != null ">
-                AND feed.mat_code LIKE CONCAT('%', #{query.matCode}, '%')
-            </if>
-            <if test="query.matName != '' and query.matName != null ">
-                AND feed.mat_name LIKE CONCAT('%', #{query.matName}, '%')
-            </if>
-            <if test="query.matSpec != '' and query.matSpec != null ">
-                AND feed.mat_spec LIKE CONCAT('%', #{query.matSpec}, '%')
-            </if>
-            <if test="query.batchNo != '' and query.batchNo != null ">
-                AND feed.mat_batch LIKE CONCAT('%', #{query.batchNo}, '%')
-            </if>
-            <if test="query.siteCode != '' and query.siteCode != null ">
-                AND feed.site_code = #{query.siteCode}
-            </if>
-        </where>
-        GROUP BY
-        feed.task_code, feed.arrange_code, feed.produce_task_code, produceTask.route_code,
-        feed.mat_code, feed.mat_batch, feed.reservation_no, feed.requirement_mat_code,
-        feed.warehouse_code, feed.site_code
-        HAVING
-        (SUM(COALESCE(feed.feed_num, 0)) - SUM(COALESCE(feed.used_num, 0))) > 0
-        ORDER BY
-        lastUsedTime DESC
+        <bind name="taskScope" value="false" />
+        SELECT balances.*
+        FROM (<include refid="feedBalances" />) balances
+        WHERE balances.left_num > 0 OR balances.left_num IS NULL
+        ORDER BY balances.last_used_time DESC NULLS LAST, balances.last_feed_id DESC
     </select>
 </mapper>

@@ -79,16 +79,6 @@ public class MesTerminalExecutionServiceImpl
         var contract = templates.contract(arrange);
         view.setContractSnapshot(json(textualTree(BeanUtil.beanToMap(contract))));
         view.setActualWorksiteCode(Objects.requireNonNullElse(arrange.getActualWorksiteCode(), ""));
-        List<String> codes = csv(arrange.getWorksiteCodes());
-        List<String> names = csv(arrange.getWorksiteNames());
-        List<MesMobileExecutionDTO.Worksite> candidates = new ArrayList<>();
-        for (int i = 0; i < codes.size(); i++) {
-            var candidate = new MesMobileExecutionDTO.Worksite();
-            candidate.setCode(codes.get(i));
-            candidate.setName(i < names.size() ? names.get(i) : codes.get(i));
-            candidates.add(candidate);
-        }
-        view.setWorksiteCandidates(candidates);
         var pending = pending(arrange);
         if (pending != null) {
             var occupancy = new MesMobileExecutionDTO.Pending();
@@ -107,9 +97,48 @@ public class MesTerminalExecutionServiceImpl
             if (reason == null) allowed.add(action);
             else blocked.put(action, reason);
         }
+        applyStationAvailability(arrange, view, allowed, blocked);
         view.setAllowedActions(allowed);
         view.setBlockedActions(blocked);
         return view;
+    }
+
+    /**
+     * 现场只展示仍可接收的原派工工位。接收之后只重核已选工位。
+     * 未决原号、生产中及历史状态可以独立查询，即使 MDM 暂时不可读也能取回原回执。
+     */
+    private void applyStationAvailability(MesTaskArrangeEntity arrange, MesMobileExecutionDTO.View view,
+                                          List<String> allowed, Map<String, String> blocked) {
+        view.setWorksiteCandidates(List.of());
+        String action = switch (Objects.toString(arrange.getStatus(), "")) {
+            case "UN_RECEIVE" -> "RECEIVE";
+            case "RECEIVE" -> "START";
+            case "PAUSE" -> "RESUME";
+            default -> "";
+        };
+        if (!allowed.contains(action)) {
+            return;
+        }
+        String reason;
+        try {
+            var positions = arrangements.executionWorksites(arrange);
+            if (!positions.isEmpty()) {
+                view.setWorksiteCandidates(positions.stream().map(site -> {
+                    var candidate = new MesMobileExecutionDTO.Worksite();
+                    candidate.setCode(site.code());
+                    candidate.setName(site.lineCode() + " / " + StrUtil.blankToDefault(site.name(), site.code()));
+                    return candidate;
+                }).toList());
+                return;
+            }
+            reason = "RECEIVE".equals(action) ? "原派工没有当前可接收的工位" : "原接收工位当前不可执行";
+        } catch (CheckedException failure) {
+            reason = failure.getMessage();
+        } catch (RuntimeException failure) {
+            reason = "工位状态读取失败，请刷新后核对";
+        }
+        allowed.remove(action);
+        blocked.put(action, reason);
     }
 
     @Override
@@ -495,6 +524,7 @@ public class MesTerminalExecutionServiceImpl
                 "移动原命令入口禁止嵌入外层事务，避免独立占用自阻塞");
         var template = new TransactionTemplate(transactionManager);
         template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        template.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         return template.execute(status -> work.get());
     }
 

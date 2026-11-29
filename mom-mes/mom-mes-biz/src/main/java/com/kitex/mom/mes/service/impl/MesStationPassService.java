@@ -74,7 +74,7 @@ public class MesStationPassService {
         MesExecutionNodeReader.NodeContext nodeContext;
         try {
             nodeContext = reportNodeGate.validate(arrange, mode, command.getTransferCode(),
-                    MesIdentifierRouteReturnCoordinator.ROUTE_RETURN.equals(command.getExecutionKind()));
+                    MesIdentifierRouteReturnCoordinator.ROUTE_RETURN.equals(command.getExecutionKind()), command.getPassNum());
         } catch (CheckedException exception) {
             reject(command, arrange, mode, fingerprint, operatorCode, operatorName,
                     "NODE_PREDECESSOR", exception.getMessage());
@@ -133,8 +133,9 @@ public class MesStationPassService {
             validateTravelerAndRoute(command, arrange, task, mode, fingerprint, operatorCode, operatorName);
         }
         BigDecimal travelerAvailable = null;
-        if (mode == ReportModeEnum.TRANSFER_CARD
-                && !MesIdentifierRouteReturnCoordinator.ROUTE_RETURN.equals(command.getExecutionKind())) {
+        boolean normalTraveler = mode == ReportModeEnum.TRANSFER_CARD
+                && !MesIdentifierRouteReturnCoordinator.ROUTE_RETURN.equals(command.getExecutionKind());
+        if (normalTraveler) {
             try {
                 travelerAvailable = travelerQuantities.requireAvailable(arrange, nodeContext.predecessors(), command.getTransferCode(),
                         command.getPassNum());
@@ -167,6 +168,11 @@ public class MesStationPassService {
         snapshot.put("toolingCodes", plannedToolings);
         snapshot.put("transferCode", command.getTransferCode());
         snapshot.put("quantity", command.getPassNum());
+        if (normalTraveler) {
+            // 按本次过站所用派工冻结班次；之后调整班名或接班都不改变这笔原件。
+            snapshot.put("reportedShiftCode", arrange.getShiftCode());
+            snapshot.put("reportedShiftName", arrange.getShiftName());
+        }
         if (travelerAvailable != null) {
             snapshot.put("travelerAvailableBefore", travelerAvailable.stripTrailingZeros().toPlainString());
         }

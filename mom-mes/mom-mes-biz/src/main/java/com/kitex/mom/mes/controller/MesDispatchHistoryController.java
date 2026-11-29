@@ -5,6 +5,7 @@ import com.kitex.mom.mes.dto.MesDispatchHistoryDTO.Detail;
 import com.kitex.mom.mes.dto.MesDispatchHistoryDTO.NoteCommand;
 import com.kitex.mom.mes.dto.MesDispatchHistoryDTO.PrintCommand;
 import com.kitex.mom.mes.dto.MesDispatchHistoryDTO.Query;
+import com.kitex.mom.mes.dto.MesDispatchReportOutputDTO;
 import com.kitex.mom.mes.service.impl.MesDispatchHistoryService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -28,6 +29,41 @@ public class MesDispatchHistoryController {
     public R<Detail> detail(@PathVariable String arrangeId) {
         return R.ok(service.detail(arrangeId));
     }
+
+	/** 具有派工和报工查看权限的人员按原派工查看当前产出及纠正结果。 */
+	@GetMapping("/{arrangeId}/report-output")
+	@PreAuthorize("@pms.hasPermission('mesTaskArrange:show') and @pms.hasPermission('mesTaskReport:show')")
+	public R<MesDispatchReportOutputDTO.View> reportOutput(@PathVariable String arrangeId,
+			@RequestParam(defaultValue = "1") int current, @RequestParam(defaultValue = "20") int size) {
+		return R.ok(service.reportOutput(arrangeId, current, size));
+	}
+
+	/** 具备报检查看权限后才能从报工追查关联任务；其它派工的报工号不能用于此入口。 */
+	@GetMapping("/{arrangeId}/report-output/{reportId}/inspections")
+	@PreAuthorize("@pms.hasPermission('mesTaskArrange:show') and @pms.hasPermission('mesTaskReport:show')"
+			+ " and @pms.hasPermission('mesInspectionGenRecord:show')")
+	public R<MesDispatchReportOutputDTO.InspectionSource> reportInspections(@PathVariable String arrangeId,
+			@PathVariable String reportId) {
+		return R.ok(service.reportInspections(arrangeId, reportId));
+	}
+
+	/** 从原报工查看同次报检涉及的各笔报工及其当前质量余额，含同工序的其他班次派工。 */
+	@GetMapping("/{arrangeId}/report-output/{reportId}/inspections/{recordId}/reports")
+	@PreAuthorize("@pms.hasPermission('mesTaskArrange:show') and @pms.hasPermission('mesTaskReport:show')"
+			+ " and @pms.hasPermission('mesInspectionGenRecord:show')")
+	public R<MesDispatchReportOutputDTO.InspectionReports> inspectionReports(@PathVariable String arrangeId,
+			@PathVariable String reportId, @PathVariable String recordId, @RequestParam(defaultValue = "0") String after) {
+		return R.ok(service.inspectionReports(arrangeId, reportId, recordId, after));
+	}
+
+	/** QMS 以收样人员的访问令牌取得原报工及检验来源，工厂按实际读权限核实。 */
+	@GetMapping("/{arrangeId}/report-output/{reportId}/handover-source")
+	@PreAuthorize("@pms.hasPermission('mesTaskArrange:show') and @pms.hasPermission('mesTaskReport:show')"
+			+ " and @pms.hasPermission('mesInspectionGenRecord:show')")
+	public R<MesDispatchReportOutputDTO.HandoverSource> handoverSource(@PathVariable String arrangeId,
+			@PathVariable String reportId) {
+		return R.ok(service.handoverSource(arrangeId, reportId));
+	}
 
     @GetMapping("/{arrangeId}/notes")
     public R<Map<String, Object>> notes(@PathVariable String arrangeId,

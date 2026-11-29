@@ -72,7 +72,7 @@ public final class MesFrozenBomProjection {
 			}
 			require(ratio != null && ratio.signum() > 0, source + "原替代比例未知或非正数");
 			require(!main || ratio.compareTo(BigDecimal.ONE) == 0, source + "主料比例不是1，无法解释当量");
-			BigDecimal fed = feed.getFeedNum();
+			BigDecimal fed = feed.effectiveFeedQuantity();
 			BigDecimal used = feed.getUsedNum();
 			require(fed != null && used != null && fed.signum() >= 0 && used.signum() >= 0
 					&& used.compareTo(fed) <= 0, source + "投料量或已用量未知、负数或超出原投料");

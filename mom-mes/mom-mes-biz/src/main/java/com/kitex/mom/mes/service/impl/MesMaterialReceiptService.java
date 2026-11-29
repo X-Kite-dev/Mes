@@ -16,6 +16,7 @@ import com.kitex.mom.mdm.feign.RemoteFactoryModelService;
 import com.kitex.mom.mdm.feign.RemoteMdmFactoryAccessService;
 import com.kitex.mom.mdm.vo.MdmFactoryModelTreeVO;
 import com.kitex.mom.mes.dto.MesMaterialReceiptCommand;
+import com.kitex.mom.mes.dto.MesPickingHandoverDTO;
 import com.kitex.mom.mes.dto.MesWarehouseLiveStockInoutDTO;
 import com.kitex.mom.mes.entity.*;
 import com.kitex.mom.mes.enums.*;
@@ -26,6 +27,7 @@ import com.kitex.mom.wms.dto.WmsLineDeliveryEvidenceDTO;
 import com.kitex.mom.wms.entity.WmsOutBillEntity;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -184,7 +186,7 @@ public class MesMaterialReceiptService {
     private WmsOutBillEntity verifyWmsSource(MesWarehouseMaterialInBillEntity notice) {
         R<WmsOutBillEntity> response = wmsSourceService.sourceByDetailId(notice.getWmsOutDetailId());
         require(response != null && response.isOk() && response.getData() != null,
-                "WMS正式发料来源不可核验，本次不入库");
+                "未能核实 WMS 正式发料来源");
         WmsOutBillEntity bill = response.getData();
         require(!com.kitex.mom.wms.enums.DocumentEnum.MES_PICKING.getCode().equals(bill.getDocumentTable())
                         || bill.getDocumentId() != null,
@@ -251,6 +253,64 @@ public class MesMaterialReceiptService {
         return noticeMapper.selectList(new LambdaQueryWrapper<MesWarehouseMaterialInBillEntity>()
                 .eq(MesWarehouseMaterialInBillEntity::getBillId, pickingId)
                 .orderByAsc(MesWarehouseMaterialInBillEntity::getId));
+    }
+
+    /** 按当前工厂的原领料单及通知定位签收，不用物料、预留号或同批次推断来源。 */
+    private MesWarehouseMaterialInBillEntity pickingNotice(Long pickingId, Long noticeId) {
+        Long tenant = TenantContextHolder.getTenantId();
+        String factory = FactoryContextHolder.getFactoryCode();
+        require(tenant != null && tenant > 0 && !TenantContextHolder.getTenantSkip()
+                && !Boolean.TRUE.equals(FactoryContextHolder.getFactorySkip()) && StrUtil.isNotBlank(factory),
+                "请先选择当前租户的领料工厂");
+        access(factory, "read");
+        MesWarehousePickingBillEntity picking = pickingMapper.selectById(pickingId);
+        require(picking != null && tenant.equals(picking.getTenantId()) && factory.equals(picking.getFactoryCode()),
+                "当前组织未找到原领料单");
+        MesWarehouseMaterialInBillEntity notice = noticeMapper.selectById(noticeId);
+        require(notice != null && pickingId.equals(notice.getBillId()) && tenant.equals(notice.getTenantId())
+                && factory.equals(notice.getFactoryCode()), "该领料单未找到所选发料行");
+        return notice;
+    }
+
+    /** 从同一数据库快照返回本行当前净收量和逐笔交接。旧行没有逐笔凭证时保留其历史数量。 */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MesPickingHandoverDTO pickingHandover(Long pickingId, Long noticeId) {
+        MesWarehouseMaterialInBillEntity notice = pickingNotice(pickingId, noticeId);
+        var query = new LambdaQueryWrapper<MesMaterialReceiptEntity>()
+                .select(MesMaterialReceiptEntity::getId, MesMaterialReceiptEntity::getRequestId,
+                        MesMaterialReceiptEntity::getOperationType, MesMaterialReceiptEntity::getSourceReceiptId,
+                        MesMaterialReceiptEntity::getQuantity, MesMaterialReceiptEntity::getAfterQuantity,
+                        MesMaterialReceiptEntity::getOperatorCode, MesMaterialReceiptEntity::getOperationTime,
+                        MesMaterialReceiptEntity::getSiteCode, MesMaterialReceiptEntity::getSiteName)
+                .eq(MesMaterialReceiptEntity::getNoticeId, noticeId)
+                .eq(MesMaterialReceiptEntity::getPickingBillId, pickingId)
+                .eq(MesMaterialReceiptEntity::getTenantId, notice.getTenantId())
+                .eq(MesMaterialReceiptEntity::getFactoryCode, notice.getFactoryCode())
+                .orderByAsc(MesMaterialReceiptEntity::getOperationTime, MesMaterialReceiptEntity::getId);
+        return new MesPickingHandoverDTO(notice, receiptMapper.selectList(query));
+    }
+
+    /** 从原通知核回正式 WMS 出库，再查这一行的实际配送，历史免配送和读取失败分别返回。 */
+    public MesPickingHandoverDTO.Delivery pickingDelivery(Long pickingId, Long noticeId) {
+        MesWarehouseMaterialInBillEntity notice = pickingNotice(pickingId, noticeId);
+        Long detailId = notice.getWmsOutDetailId();
+        require(detailId != null, "历史发料缺少 WMS 出库明细号");
+        WmsOutBillEntity bill = verifyWmsSource(notice);
+        BigDecimal issued = BigDecimal.valueOf(bill.getDetails().get(0).getMatNum());
+        if (!Boolean.TRUE.equals(bill.getLineDeliveryRequired())) {
+            require(bill.getLineDeliveryTaskId() == null, "原出库单的配送标记与任务关联不一致");
+            return new MesPickingHandoverDTO.Delivery(detailId, false, null, null, null, issued, null, null);
+        }
+        R<WmsLineDeliveryEvidenceDTO> response = wmsSourceService.deliveryProgress(detailId);
+        require(response != null && response.isOk() && response.getData() != null, "未能读取原出库行的仓库配送进度");
+        WmsLineDeliveryEvidenceDTO line = response.getData();
+        require(Objects.equals(line.getOutBillId(), bill.getId()) && detailId.equals(line.getOutBillDetailId())
+                && Objects.equals(bill.getLineDeliveryTaskId(), line.getTaskId()) && line.getTaskId() != null
+                && notice.getFactoryCode().equals(line.getFactoryCode()) && notice.getMatCode().equals(line.getMatCode())
+                && line.getPlannedNum() != null && issued.compareTo(line.getPlannedNum()) == 0,
+                "仓库配送与原发料行不一致");
+        return new MesPickingHandoverDTO.Delivery(detailId, true, line.getTaskNo(), line.getState(),
+                line.getTargetSiteCode(), issued, line.getDeliveredNum(), line.getRecoveredNum());
     }
 
     public List<MesMaterialReceiptEntity> history(Long noticeId) {

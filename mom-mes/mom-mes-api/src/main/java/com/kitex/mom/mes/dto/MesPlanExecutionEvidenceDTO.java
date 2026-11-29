@@ -91,6 +91,10 @@ public final class MesPlanExecutionEvidenceDTO {
         private String productCode;
         @Schema(description = "DIRECT_PLAN或APS_BATCH_ALLOCATION")
         private String relationType;
+
+        /** 原 MES 工单接单时冻结的物料分摊口径，旧取证正文可能缺少该项。 */
+        @Schema(description = "原工单物料口径，WHOLE_IN_ORDER 为整件，PROPORTIONAL 为可分割")
+        private String inboundAllocationMode;
         @Schema(description = "APS分配行主键，直接来源为空")
         private Long allocationId;
         @Schema(description = "APS分配账的根生产计划主键，直接来源为空")

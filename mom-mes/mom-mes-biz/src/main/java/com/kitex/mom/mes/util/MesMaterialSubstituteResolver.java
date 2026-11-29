@@ -48,7 +48,7 @@ public final class MesMaterialSubstituteResolver {
     }
 
     /**
-     * 读取冻结BOM全部允许绑定供明确选择；执行入口仍通过resolveFeedBinding拒绝歧义。
+     * 读取冻结 BOM 中符合实际物料和可选原需求的绑定。派工投料还须按当前冻结工序和耗料方式筛选。
      */
     public static List<Binding> feedBindings(String bomSnapshot, String actualMatCode, String requestedRequirementMatCode) {
         if (StrUtil.isBlank(bomSnapshot)) {

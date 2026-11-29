@@ -6,10 +6,17 @@ import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 
+/** 返工执行方案、操作请求锁及原执行履历查询。 */
 @Mapper
 public interface MesReworkMaterialPlanMapper extends BaseMapper<MesReworkMaterialPlanEntity> {
-    @Select("SELECT pg_advisory_xact_lock(hashtextextended(#{key},0))")
-    void lockRequest(@Param("key") String key);
+    /**
+     * 按租户、工厂和操作请求号串行受理同一提案或复核。锁随当前事务释放。
+     *
+     * @param key 包含实际组织及原请求号的锁键
+     * @return 取得锁后返回 1，供 MyBatis 按整数映射结果
+     */
+    @Select("SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(#{key}, 0))")
+    int lockRequest(@Param("key") String key);
 
     // Deliberately includes reversed/logically deleted history; do not infer a fresh work order from net zero.
     @Select("""

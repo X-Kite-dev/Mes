@@ -1,6 +1,7 @@
 package com.kitex.mom.mes.entity;
 
 import com.baomidou.mybatisplus.annotation.FieldFill;
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableName;
 import com.fasterxml.jackson.annotation.JsonFormat;
@@ -397,6 +398,11 @@ public class MesTaskEntity extends BaseEntity<MesTaskEntity> {
 
     @Schema(description = "APS批次类型 SINGLE/SPLIT/MERGED")
     private String apsBatchType;
+
+    /** 接单时从实际工厂物料冻结的成品入库分摊方式，历史工单沿用比例。 */
+    @Schema(description = "冻结的来源计划分摊方式 PROPORTIONAL/WHOLE_IN_ORDER")
+    @TableField(updateStrategy = FieldStrategy.NEVER)
+    private String inboundAllocationMode;
 
     @Schema(description = "APS批次来源与数量指纹")
     private String apsBatchFingerprint;

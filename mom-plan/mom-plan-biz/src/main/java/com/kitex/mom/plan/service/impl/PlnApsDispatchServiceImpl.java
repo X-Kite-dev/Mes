@@ -21,8 +21,10 @@ import com.kitex.mom.plan.service.PlnFactoryPlanningAuthorityService;
 import com.kitex.mom.plan.service.PlnFormalPlanContractService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -91,7 +93,8 @@ public class PlnApsDispatchServiceImpl
                         && parseId(apsCase.getScenarioId(), "情景主键") > 0,
                 "只有完成A3发布且候选一致的APS案件可以下达MES");
         MdmFactoryPlanningPolicyDTO policy = authorityService.requireCurrentPolicy(apsCase.getFactoryCode());
-        require(Objects.equals(apsCase.getPlanningPolicyId(), parseId(policy.getId(), "计划权威策略主键"))
+        Long frozenPolicyId = parseId(apsCase.getPlanningPolicyId(), "发布案件的计划权威策略主键");
+        require(frozenPolicyId.equals(parseId(policy.getId(), "当前工厂的计划权威策略主键"))
                         && Objects.equals(apsCase.getPlanningPolicyVersion(), policy.getVersionNo())
                         && Objects.equals(apsCase.getPlanningPolicyFingerprint(), policy.getContentFingerprint())
                         && Objects.equals(apsCase.getMrpAuthority(), policy.getMrpAuthority()),
@@ -164,8 +167,10 @@ public class PlnApsDispatchServiceImpl
             List<PlnSchedulingOperationEntity> workshops = issueOperations.stream()
                     .filter(row -> "WORKSHOP".equals(row.getResourceType()) && StrUtil.isNotBlank(row.getResourceCode()))
                     .toList();
-            String workshopCode = workshops.stream().map(PlnSchedulingOperationEntity::getResourceCode)
-                    .distinct().count() == 1 ? workshops.get(0).getResourceCode() : null;
+            // 工单车间会约束所有工序的可派工位。仅当整组冻结工序都明确锁在同一车间时采用。
+            boolean commonWorkshop = workshops.size() == issueOperations.size()
+                    && workshops.stream().map(PlnSchedulingOperationEntity::getResourceCode).distinct().count() == 1;
+            String workshopCode = commonWorkshop ? workshops.get(0).getResourceCode() : null;
             String workshopName = workshopCode == null ? null : workshops.stream()
                     .filter(row -> Objects.equals(workshopCode, row.getResourceCode()))
                     .map(PlnSchedulingOperationEntity::getResourceName).filter(StrUtil::isNotBlank)
@@ -213,56 +218,70 @@ public class PlnApsDispatchServiceImpl
         return toView(row);
     }
 
+    /** {@inheritDoc} */
     @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public PlnApsMesDispatchDTO.DispatchView detail(Long caseId) {
-        PlnApsCaseDTO apsCase = caseService.detail(caseId);
-        return toView(currentDispatch(apsCase, false, false));
+        var origin = caseService.findCurrentDispatchOrigin(caseId);
+        return toView(originalRow(origin, false)).setPublishRequestId(origin.publishRequestId());
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public PlnApsMesDispatchDTO.OriginalDispatch readOriginal(String publishRequestId, Long outboxId) {
+        var origin = caseService.findDispatchOrigin(publishRequestId, outboxId);
+        var view = toView(originalRow(origin, false)).setPublishRequestId(origin.publishRequestId());
+        return new PlnApsMesDispatchDTO.OriginalDispatch(origin, view);
+    }
+
+    /** 与来源查询共用事务快照；人工重试还需持有原下达单行锁，避免与发送工作器并发改写。 */
+    private PlnApsMesDispatchOutboxEntity originalRow(PlnApsMesDispatchDTO.Origin origin, boolean lock) {
+        var query = new LambdaQueryWrapper<PlnApsMesDispatchOutboxEntity>()
+                .eq(PlnApsMesDispatchOutboxEntity::getId, Long.valueOf(origin.outboxId()))
+                .eq(PlnApsMesDispatchOutboxEntity::getCaseId, Long.valueOf(origin.caseId()))
+                .eq(PlnApsMesDispatchOutboxEntity::getTenantId, Long.valueOf(origin.tenantId()))
+                .eq(PlnApsMesDispatchOutboxEntity::getFactoryCode, origin.factoryCode())
+                .eq(PlnApsMesDispatchOutboxEntity::getDelFlag, "0");
+        if (lock) {
+            query.last("FOR UPDATE");
+        }
+        var row = baseMapper.selectOne(query);
+        require(row != null, "已核实的下达原单无法读取，请刷新核对");
+        return row;
     }
 
     /** 原接口按案件办理，仅在真实下达记录唯一时兼容旧客户端。 */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.REPEATABLE_READ)
     public PlnApsMesDispatchDTO.DispatchView retry(Long caseId, String reason) {
-        PlnApsCaseDTO apsCase = caseService.detail(caseId);
-        return requeue(currentDispatch(apsCase, true, true), reason);
+        var origin = caseService.findCurrentDispatchOrigin(caseId);
+        boolean hasOtherDispatch = baseMapper.exists(new LambdaQueryWrapper<PlnApsMesDispatchOutboxEntity>()
+                .eq(PlnApsMesDispatchOutboxEntity::getCaseId, caseId)
+                .eq(PlnApsMesDispatchOutboxEntity::getTenantId, Long.valueOf(origin.tenantId()))
+                .eq(PlnApsMesDispatchOutboxEntity::getFactoryCode, origin.factoryCode())
+                .eq(PlnApsMesDispatchOutboxEntity::getDelFlag, "0")
+                .ne(PlnApsMesDispatchOutboxEntity::getId, Long.valueOf(origin.outboxId())));
+        require(!hasOtherDispatch, "该案件存在多次下达，请在执行跟踪中确认具体下达单");
+        return requeue(originalRow(origin, true), reason).setPublishRequestId(origin.publishRequestId());
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.REPEATABLE_READ)
     public PlnApsMesDispatchDTO.DispatchView retryConfirmed(Long caseId, Long outboxId,
             PlnApsMesDispatchDTO.ConfirmedRetryCommand command) {
-        PlnApsCaseDTO apsCase = caseService.detail(caseId);
-        PlnApsMesDispatchOutboxEntity row = currentDispatch(apsCase, true, false);
-        require(command != null && Objects.equals(row.getId(), outboxId)
-                        && StrUtil.isNotBlank(command.getRequestId())
+        var origin = caseService.findCurrentDispatchOrigin(caseId);
+        require(command != null && Objects.equals(origin.outboxId(), text(outboxId)),
+                "当前下达单与已确认的原单不一致，请刷新后重新核对");
+        var row = originalRow(origin, true);
+        require(StrUtil.isNotBlank(command.getRequestId())
                         && Objects.equals(row.getRequestId(), command.getRequestId()),
                 "当前下达单与已确认的原单不一致，请刷新后重新核对");
         require(command.getAttemptCount() != null
                         && Objects.equals(row.getAttemptCount(), command.getAttemptCount())
                         && Objects.equals(row.getStatus(), command.getStatus()),
                 "MES下达状态或发送轮次已变化，请核对最新回执");
-        return requeue(row, command.getReason());
-    }
-
-    /** 读与写核对同一正式候选。写入时持行锁，旧客户端未提供单号时检查歧义。 */
-    private PlnApsMesDispatchOutboxEntity currentDispatch(PlnApsCaseDTO apsCase, boolean lock, boolean unique) {
-        Long tenantId = TenantContextHolder.getTenantId();
-        require(tenantId != null && tenantId > 0, "读取MES下达账缺少租户上下文");
-        var query = new LambdaQueryWrapper<PlnApsMesDispatchOutboxEntity>()
-                .eq(PlnApsMesDispatchOutboxEntity::getTenantId, tenantId)
-                .eq(PlnApsMesDispatchOutboxEntity::getFactoryCode, apsCase.getFactoryCode())
-                .eq(PlnApsMesDispatchOutboxEntity::getCaseId, parseId(apsCase.getId(), "案件主键"))
-                .orderByDesc(PlnApsMesDispatchOutboxEntity::getId);
-        String limit = unique ? "LIMIT 2" : "LIMIT 1";
-        var rows = baseMapper.selectList(query.last(lock ? limit + " FOR UPDATE" : limit));
-        require(!rows.isEmpty(), "APS案件尚未生成MES下达队列");
-        require(rows.size() == 1, "该案件存在多次下达，请在执行跟踪中确认具体下达单");
-        var row = rows.get(0);
-        require(row.getScenarioId() != null && row.getSelectedTaskId() != null
-                        && Objects.equals(text(row.getScenarioId()), apsCase.getScenarioId())
-                        && Objects.equals(text(row.getSelectedTaskId()), apsCase.getSelectedTaskId()),
-                "下达单与案件的正式情景或候选不一致，请核对发布记录");
-        return row;
+        return requeue(row, command.getReason()).setPublishRequestId(origin.publishRequestId());
     }
 
     /** 原单已锁定，重新入队保留所有逐项回执，工作器只续办未成功的单元。 */
@@ -359,6 +378,7 @@ public class PlnApsDispatchServiceImpl
 
     private PlnApsMesDispatchDTO.DispatchView toView(PlnApsMesDispatchOutboxEntity row) {
         var receipts = readReceipts(row);
+        receipts.forEach(item -> item.setTotalAcceptedQuantity(confirmedOrderQuantity(item)));
         return new PlnApsMesDispatchDTO.DispatchView().setOutboxId(text(row.getId()))
                 .setCaseId(text(row.getCaseId())).setScenarioId(text(row.getScenarioId()))
                 .setSelectedTaskId(text(row.getSelectedTaskId())).setRequestId(row.getRequestId())
@@ -367,6 +387,30 @@ public class PlnApsDispatchServiceImpl
                 .setDispatchedCount(row.getDispatchedCount()).setFailedCount(row.getFailedCount())
                 .setNextRetryTime(row.getNextRetryTime()).setLastError(row.getLastError()).setReceipts(receipts)
                 .setQueuedTime(row.getQueuedTime()).setSentTime(row.getSentTime()).setCompletedTime(row.getCompletedTime());
+    }
+
+    /** 同一下达单元的工单按产品单位累加。旧回执缺少明细或重复引用同一原件时，总量待核。 */
+    private String confirmedOrderQuantity(PlnApsMesDispatchDTO.ItemReceipt item) {
+        var orders = item.getMesOrders();
+        if (!"SUCCEEDED".equals(item.getStatus()) || orders == null || orders.isEmpty()) {
+            return null;
+        }
+        Set<String> taskIds = new HashSet<>();
+        Set<String> requestIds = new HashSet<>();
+        BigDecimal total = BigDecimal.ZERO;
+        for (var order : orders) {
+            if (order == null || StrUtil.isBlank(order.getTaskId()) || StrUtil.isBlank(order.getRequestId())
+                    || !taskIds.add(order.getTaskId()) || !requestIds.add(order.getRequestId())
+                    || order.getAcceptedQuantity() == null || !order.getAcceptedQuantity().matches("[0-9]+(?:\\.[0-9]+)?")) {
+                return null;
+            }
+            BigDecimal quantity = new BigDecimal(order.getAcceptedQuantity());
+            if (quantity.signum() <= 0) {
+                return null;
+            }
+            total = total.add(quantity);
+        }
+        return total.stripTrailingZeros().toPlainString();
     }
 
     /**

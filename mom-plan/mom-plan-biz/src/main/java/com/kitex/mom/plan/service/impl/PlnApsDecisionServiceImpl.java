@@ -36,7 +36,7 @@ public class PlnApsDecisionServiceImpl implements PlnApsDecisionService {
     private static final Set<String> COMPARABLE_STATUSES =
             Set.of("EVALUATED", "SELECTED", "PUBLISHING", "PUBLISHED", "DISPATCHING", "EXECUTING", "COMPLETED");
     private static final Set<String> PUBLISH_REPLAY_STATUSES =
-            Set.of("PUBLISHED", "DISPATCHING", "EXECUTING", "FAILED");
+            Set.of("PUBLISHED", "DISPATCHING", "EXECUTING", "COMPLETED", "FAILED");
 
     private final PlnApsCaseService caseService;
     private final PlnApsA3ApprovalService approvalService;
@@ -228,14 +228,9 @@ public class PlnApsDecisionServiceImpl implements PlnApsDecisionService {
         PlnApsSourceRouting.requireStandard(before);
         if (PUBLISH_REPLAY_STATUSES.contains(before.getCaseStatus())) {
             TransactionTemplate replayTransaction = new TransactionTemplate(transactionManager);
-            return replayTransaction.execute(status -> {
-                PlnApsA3ApprovalEntity approval = approvalService.requireApproved(caseId, command, true);
-                PlanSchedulingAgentDTO.ScenarioEvidence evidence = scenarioEvidence(before);
-                PlanSchedulingAgentDTO.PublishReceipt receipt = schedulingAgentService.publish(
-                        toPublishCommand(before, evidence.getScenario().getScenario(), command, approval));
-                dispatchService.enqueue(caseId, receipt.getTaskId(), receipt.getPublishRequestFingerprint());
-                return new PlnApsDecisionDTO.PublishResult().setApsCase(caseService.detail(caseId)).setReceipt(receipt);
-            });
+            replayTransaction.setReadOnly(true);
+            return replayTransaction.execute(status -> readOriginalPublication(
+                    approvalService.authorizePublication(caseId, command)));
         }
         require("SELECTED".equals(before.getCaseStatus()), "只有完成A2选案的APS案件可以进入A3发布");
         require(Objects.equals(before.getContextFingerprint(), command.getExpectedCaseFingerprint()),
@@ -259,9 +254,13 @@ public class PlnApsDecisionServiceImpl implements PlnApsDecisionService {
     private PlnApsDecisionDTO.PublishResult publishInTransaction(
             Long caseId, PlnApsDecisionDTO.PublishCommand command,
             PlnApsFormalContractResolver.Resolution resolution) {
-        PlnApsCaseDTO current = caseService.detail(caseId);
-        PlnApsSourceRouting.requireStandard(current);
-        PlnApsA3ApprovalEntity approval = approvalService.requireApproved(caseId, command, false);
+        var publication = approvalService.authorizePublication(caseId, command);
+        PlnApsA3ApprovalEntity approval = publication.approval();
+        // 两次请求都可能在事务外看到 SELECTED。后取得锁的请求按已提交的审批回读原单。
+        if ("CONSUMED".equals(approval.getStatus())) {
+            return readOriginalPublication(publication);
+        }
+        PlnApsCaseDTO current = publication.apsCase();
         require("SELECTED".equals(current.getCaseStatus())
                         && Objects.equals(current.getContextFingerprint(), command.getExpectedCaseFingerprint()),
                 "A3发布前案件已变化，请重新送审");
@@ -280,12 +279,31 @@ public class PlnApsDecisionServiceImpl implements PlnApsDecisionService {
         PlnApsCaseDTO publishing = advance(caseId, contractBound, "START_PUBLISH",
                 suffix(command.getRequestId(), "A3START"), "进入异岗A3正式发布");
         PlanSchedulingAgentDTO.PublishReceipt receipt = schedulingAgentService.publish(
-                toPublishCommand(contractBound, scenario, command, approval));
-        PlnApsCaseDTO published = caseService.completePublish(caseId, suffix(command.getRequestId(), "A3RESULT"),
+                PlanSchedulingAgentDTO.PublishCommand.fromApproval(scenario.getScenarioNo(), approval));
+        caseService.completePublish(caseId, suffix(command.getRequestId(), "A3RESULT"),
                 publishing.getContextFingerprint(), "APS正式锁定成功：" + receipt.getScenarioNo());
         dispatchService.enqueue(caseId, receipt.getTaskId(), receipt.getPublishRequestFingerprint());
         approvalService.consume(approval);
         return new PlnApsDecisionDTO.PublishResult().setApsCase(caseService.detail(caseId)).setReceipt(receipt);
+    }
+
+    /**
+     * 已消费审批只确认原发布结果。当前 MES 投递状态单独从原下达单查看，投递重试仍走下达原单。
+     */
+    private PlnApsDecisionDTO.PublishResult readOriginalPublication(PlnApsA3ApprovalService.Publication publication) {
+        PlnApsCaseDTO apsCase = publication.apsCase();
+        PlnApsA3ApprovalEntity approval = publication.approval();
+        require("CONSUMED".equals(approval.getStatus()) && PUBLISH_REPLAY_STATUSES.contains(apsCase.getCaseStatus())
+                        && Objects.equals(apsCase.getScenarioId(), text(approval.getScenarioId()))
+                        && Objects.equals(apsCase.getSelectedTaskId(), text(approval.getSelectedTaskId())),
+                "当前案件与原A3发布审批不一致，请核对案件和下达原单");
+        var original = dispatchService.readOriginal(approval.getPublishRequestId(), null);
+        require(Objects.equals(original.origin().caseId(), apsCase.getId())
+                        && Objects.equals(original.dispatch().getScenarioId(), apsCase.getScenarioId())
+                        && Objects.equals(original.dispatch().getSelectedTaskId(), apsCase.getSelectedTaskId()),
+                "正式发布与原MES下达单的案件、情景或候选不一致");
+        var receipt = schedulingAgentService.readPublished(approval, original.dispatch().getPublicationFingerprint());
+        return new PlnApsDecisionDTO.PublishResult().setApsCase(apsCase).setReceipt(receipt);
     }
 
     private PlnApsCaseDTO advance(Long caseId, PlnApsCaseDTO current, String action,
@@ -323,23 +341,6 @@ public class PlnApsDecisionServiceImpl implements PlnApsDecisionService {
         target.setExpectedScenarioFingerprint(source.getExpectedScenarioFingerprint());
         target.setExpectedCandidateFingerprint(source.getExpectedCandidateFingerprint());
         target.setReason(source.getReason().trim());
-        return target;
-    }
-
-    private PlanSchedulingAgentDTO.PublishCommand toPublishCommand(
-            PlnApsCaseDTO apsCase, PlnSchedulingScenarioEntity scenario,
-            PlnApsDecisionDTO.PublishCommand source, PlnApsA3ApprovalEntity approval) {
-        PlanSchedulingAgentDTO.PublishCommand target = new PlanSchedulingAgentDTO.PublishCommand();
-        target.setFactoryCode(apsCase.getFactoryCode());
-        target.setScenarioNo(scenario.getScenarioNo());
-        target.setRequestId(source.getRequestId().trim());
-        target.setSelectedTaskId(parseId(apsCase.getSelectedTaskId(), "A2候选任务主键"));
-        target.setExpectedScenarioFingerprint(source.getExpectedScenarioFingerprint());
-        target.setExpectedSelectionFingerprint(source.getExpectedSelectionFingerprint());
-        target.setAgentApprovalId(approval.getId());
-        target.setAgentApprovalNo(approval.getApprovalNo());
-        target.setApplicantCode(approval.getApplicantCode());
-        target.setApproverCode(approval.getApproverCode());
         return target;
     }
 

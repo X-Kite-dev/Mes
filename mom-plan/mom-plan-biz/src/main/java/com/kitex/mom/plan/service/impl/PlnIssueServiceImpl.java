@@ -18,6 +18,7 @@ import com.kitex.mom.mdm.feign.RemoteMdmRouteEngineeringService;
 import com.kitex.mom.mes.api.feign.RemoteMesTaskService;
 import com.kitex.mom.mes.entity.MesTaskEntity;
 import com.kitex.mom.oms.dto.OmsOrderLifeCycleDTO;
+import com.kitex.mom.plan.agent.service.PlanAgentActualScopeAccess;
 import com.kitex.mom.plan.constant.IssueStatusEnum;
 import com.kitex.mom.plan.constant.ModuleEnum;
 import com.kitex.mom.plan.constant.UpdateTypeEnum;
@@ -33,6 +34,7 @@ import com.kitex.mom.plan.vo.PlnIssueVO;
 import lombok.AllArgsConstructor;
 import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -79,6 +81,7 @@ public class PlnIssueServiceImpl extends ServiceImpl<PlnIssueMapper, PlnIssueEnt
     private final PlnSchedulingOperationMapper schedulingOperationMapper;
     private final RemoteMesTaskService remoteMesTaskService;
     private final RemoteMdmRouteEngineeringService remoteMdmRouteEngineeringService;
+    private final PlanAgentActualScopeAccess scopeAccess;
 
     /**
      * 新增或修改计划下达任务
@@ -412,15 +415,27 @@ public class PlnIssueServiceImpl extends ServiceImpl<PlnIssueMapper, PlnIssueEnt
         return Boolean.TRUE;
     }
 
-    /**
-     * 通过id查询计划下达表
-     *
-     * @param id id
-     * @return R
-     */
+    /** {@inheritDoc} */
     @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public PlnIssueEntity getIssueDetail(Long id) {
-        return this.getByIdDeep(id);
+        String factory = FactoryContextHolder.getFactoryCode();
+        scopeAccess.require(factory, "read");
+        Long tenant = TenantContextHolder.getTenantId();
+        var issue = this.getOne(new LambdaQueryWrapper<PlnIssueEntity>()
+                .eq(PlnIssueEntity::getTenantId, tenant).eq(PlnIssueEntity::getFactoryCode, factory)
+                .eq(PlnIssueEntity::getId, id));
+        if (issue == null) {
+            throw new CheckedException("当前工厂未找到该生产计划");
+        }
+        // 旧反馈只保存计划号。同组织重号（包括已逻辑删除的历史计划）时无法还原反馈原主键。
+        if (StrUtil.isNotBlank(issue.getIssueNo()) && baseMapper.feedbackOwnerIsUnique(tenant, factory, issue.getIssueNo())) {
+            issue.setFeedbackEntities(plnIssueFeedbackMapper.selectList(new LambdaQueryWrapper<PlnIssueFeedbackEntity>()
+                    .eq(PlnIssueFeedbackEntity::getTenantId, tenant).eq(PlnIssueFeedbackEntity::getFactoryCode, factory)
+                    .eq(PlnIssueFeedbackEntity::getPlnIssueNo, issue.getIssueNo())
+                    .orderByDesc(PlnIssueFeedbackEntity::getFeedbackTime, PlnIssueFeedbackEntity::getId)));
+        }
+        return issue;
     }
 
     /**
@@ -701,28 +716,39 @@ public class PlnIssueServiceImpl extends ServiceImpl<PlnIssueMapper, PlnIssueEnt
                 throw new CheckedException("生产执行回传必须包含计划号和产品编码");
             }
         }
-        Map<String, PlnIssueEntity> plnIssueEntityMap = this.list(new LambdaQueryWrapper<PlnIssueEntity>()
-                        .eq(PlnIssueEntity::getTenantId, tenant).eq(PlnIssueEntity::getFactoryCode, factory)
-                        .in(PlnIssueEntity::getIssueNo,
-                                omsOrderLifeCycleDtoList.stream().map(OmsOrderLifeCycleDTO::getNo).collect(Collectors.toList())))
-                .stream().collect(Collectors.toMap(entity -> entity.getIssueNo() + "_" + entity.getProductCode(), Function.identity(), (v1, v2) -> v1));
+        // 正向按分配顺序发回、红冲可能按相反顺序发回。先按同一主键顺序锁定原单，再在锁内核回执和余额。
+        var candidates = this.list(new LambdaQueryWrapper<PlnIssueEntity>()
+                .eq(PlnIssueEntity::getTenantId, tenant).eq(PlnIssueEntity::getFactoryCode, factory)
+                .in(PlnIssueEntity::getIssueNo, omsOrderLifeCycleDtoList.stream().map(OmsOrderLifeCycleDTO::getNo).distinct().toList())
+                .orderByAsc(PlnIssueEntity::getId).last("FOR UPDATE"));
+        var byIssue = candidates.stream().collect(Collectors.groupingBy(row -> new IssueProduct(row.getIssueNo(), row.getProductCode())));
         // 生产排产结果
         Map<Long, PlnIssueEntity> updateMap = new LinkedHashMap<>();
         // mrp 完成数量修改
         List<OmsOrderLifeCycleDTO> matMrpList = new ArrayList<>();
         List<PlnIssueCallbackReceiptEntity> receipts = new ArrayList<>();
+        Map<String, String> batchRequests = new HashMap<>();
         for (OmsOrderLifeCycleDTO omsOrderLifeCycleDTO : omsOrderLifeCycleDtoList) {
-            PlnIssueEntity mappedIssue = plnIssueEntityMap.get(omsOrderLifeCycleDTO.getNo() + "_" + omsOrderLifeCycleDTO.getProductCode());
-            if (mappedIssue == null) {
-                throw new CheckedException("未找到生产执行回传对应的计划：" + omsOrderLifeCycleDTO.getNo()
+            var matches = byIssue.get(new IssueProduct(omsOrderLifeCycleDTO.getNo(), omsOrderLifeCycleDTO.getProductCode()));
+            if (matches == null || matches.size() != 1) {
+                throw new CheckedException("生产执行回传未唯一定位原计划：" + omsOrderLifeCycleDTO.getNo()
                         + "/" + omsOrderLifeCycleDTO.getProductCode());
             }
+            PlnIssueEntity issue = matches.get(0);
             String requestId = omsOrderLifeCycleDTO.getRequestId();
             String requestFingerprint = callbackFingerprint(omsOrderLifeCycleDTO);
             if (requestId != null && !requestId.isBlank()) {
                 requestId = requestId.trim();
                 if (requestId.length() > 200) {
                     throw new CheckedException("生产执行回传幂等号长度不能超过200");
+                }
+                // 同批回执在末尾统一落库，同一请求在批内重现时也要核对冻结事实。
+                String prior = batchRequests.putIfAbsent(requestId, requestFingerprint);
+                if (prior != null) {
+                    if (!prior.equals(requestFingerprint)) {
+                        throw new CheckedException("同批生产执行回传幂等号的载荷不一致：" + requestId);
+                    }
+                    continue;
                 }
                 plnIssueCallbackReceiptMapper.lockRequest(requestId);
                 PlnIssueCallbackReceiptEntity existing = plnIssueCallbackReceiptMapper.selectOne(
@@ -731,7 +757,7 @@ public class PlnIssueServiceImpl extends ServiceImpl<PlnIssueMapper, PlnIssueEnt
                                 .eq(PlnIssueCallbackReceiptEntity::getRequestId, requestId), false);
                 if (existing != null) {
                     if (!Objects.equals(existing.getFactoryCode(), factory)
-                            || !Objects.equals(existing.getIssueId(), mappedIssue.getId())
+                            || !Objects.equals(existing.getIssueId(), issue.getId())
                             || !Objects.equals(existing.getRequestFingerprint(), requestFingerprint)) {
                         throw new CheckedException("生产执行回传幂等号已使用且载荷不一致：" + requestId);
                     }
@@ -742,14 +768,7 @@ public class PlnIssueServiceImpl extends ServiceImpl<PlnIssueMapper, PlnIssueEnt
                     && !"2".equals(omsOrderLifeCycleDTO.getIssueStatus())) {
                 throw new CheckedException("计划完工必须通过MES完整来源核验入口处理");
             }
-            PlnIssueEntity issue = updateMap.get(mappedIssue.getId());
-            if (issue == null) {
-                issue = baseMapper.selectOne(new LambdaQueryWrapper<PlnIssueEntity>()
-                        .eq(PlnIssueEntity::getTenantId, tenant).eq(PlnIssueEntity::getFactoryCode, factory)
-                        .eq(PlnIssueEntity::getId, mappedIssue.getId()).last("FOR UPDATE"));
-                if (issue == null) throw new CheckedException("生产执行回传锁定计划失败：" + mappedIssue.getIssueNo());
-                updateMap.put(issue.getId(), issue);
-            }
+            updateMap.put(issue.getId(), issue);
             if (omsOrderLifeCycleDTO.getFinishNum() != null) {
                 issue.setFinishNum(addNonNegative(issue.getFinishNum(), omsOrderLifeCycleDTO.getFinishNum(), "完成"));
             }
@@ -792,19 +811,25 @@ public class PlnIssueServiceImpl extends ServiceImpl<PlnIssueMapper, PlnIssueEnt
             }
         }
 
-        if (matMrpList.size() > 0) {
-            planMatMrpService.completeNumHandle(matMrpList);
+        if (!matMrpList.isEmpty() && !Boolean.TRUE.equals(planMatMrpService.completeNumHandle(matMrpList))) {
+            throw new CheckedException("原MRP和产品需求数量未登记，计划回传已回滚");
         }
         if (!updateMap.isEmpty() && !this.updateBatchById(updateMap.values())) {
-            return false;
+            throw new CheckedException("原生产计划数量未登记，回传已回滚");
         }
         for (PlnIssueCallbackReceiptEntity receipt : receipts) {
-            plnIssueCallbackReceiptMapper.insert(receipt);
+            if (plnIssueCallbackReceiptMapper.insert(receipt) != 1) {
+                throw new CheckedException("生产执行回传回执保存失败：" + receipt.getRequestId());
+            }
             PlnIssueEntity issue = updateMap.get(receipt.getIssueId());
             // 回执与事件收件箱同事务落库；后续由独立事件事务执行补产履约和质量阈值评估。
             plnAutomationEventService.receiveQualityCallback(receipt, issue);
         }
         return true;
+    }
+
+    /** 当前组织内回传单号与产品共同标识的来源计划。 */
+    private record IssueProduct(String number, String product) {
     }
 
     private String callbackFingerprint(OmsOrderLifeCycleDTO callback) {

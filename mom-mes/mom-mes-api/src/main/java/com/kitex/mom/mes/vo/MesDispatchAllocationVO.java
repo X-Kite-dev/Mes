@@ -17,6 +17,29 @@ public final class MesDispatchAllocationVO {
 	private MesDispatchAllocationVO() {
 	}
 
+	/**
+	 * 工序本次可选的启用工位及所属产线。
+	 * @param code 工位编码，随分配行提交
+	 * @param name 当前工位名称
+	 * @param lineCode 工厂建模中的实际产线编码
+	 * @param lineName 当前产线名称
+	 * @param workshopCode 当前工位所属车间编码
+	 * @param workshopName 当前车间名称
+	 */
+	public record Worksite(
+			@Schema(description = "工位编码") String code,
+			@Schema(description = "工位名称") String name,
+			@Schema(description = "产线编码") String lineCode,
+			@Schema(description = "产线名称") String lineName,
+			@Schema(description = "所属车间编码") String workshopCode,
+			@Schema(description = "所属车间名称") String workshopName) {
+
+		/** 兼容只展示工位与产线的既有调用。 */
+		public Worksite(String code, String name, String lineCode, String lineName) {
+			this(code, name, lineCode, lineName, null, null);
+		}
+	}
+
 	/** 一条真实冻结工序的权威配额余额。 */
 	@Data
 	public static class Balance {
@@ -43,6 +66,10 @@ public final class MesDispatchAllocationVO {
 		/** 原冻结工序工站名称CSV，与编码逐项对应。 */
 		@Schema(description = "原冻结工序工站名称CSV，与编码逐项对应")
 		private String worksiteNames;
+
+		/** 当前实际工厂、工单车间、原路线与 APS 均允许的新派工位置。 */
+		@Schema(description = "本次可选工位及所属产线")
+		private List<Worksite> eligibleWorksites = List.of();
 
 		/** APS锁定的执行人员编码，未锁定为空。 */
 		@Schema(description = "APS锁定的执行人员编码，未锁定为空")
@@ -95,6 +122,10 @@ public final class MesDispatchAllocationVO {
 		/** 普通节点允许多行及部分配额；动态绑定区段保持原整组唯一全量合同。 */
 		@Schema(description = "普通节点允许拆分；动态绑定区段只能首次整组唯一全量派工")
 		private Boolean splitAllowed;
+
+		/** 原工单要求末道按整件产出时为真，每个班次的派工配额均须为整数。 */
+		@Schema(description = "当前工序的每行派工配额须为整件")
+		private Boolean wholeFinalOutput;
 
 		/** 不可新派工的明确原因；允许时为空。 */
 		@Schema(description = "不可新派工的明确原因；允许时为空")

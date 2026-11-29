@@ -2,6 +2,7 @@ package com.kitex.mom.mes.mapper;
 
 import com.baomidou.mybatisplus.annotation.InterceptorIgnore;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.kitex.mom.mes.dto.MesInspectionStockEffect;
 import com.kitex.mom.mes.entity.MesInspectionEventApplicationEntity;
 import com.kitex.mom.mes.entity.MesInspectionEventInboxEntity;
 import com.kitex.mom.mes.entity.MesInspectionEventStateEntity;
@@ -13,6 +14,31 @@ import java.util.Map;
 
 @Mapper
 public interface MesInspectionEventStateMapper extends BaseMapper<MesInspectionEventStateEntity> {
+    /** 按同厂生成记录核对退回原件及既有实物回执，历史核对不依赖当前库存余量。 */
+    @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+    @Select("SELECT mom_mes.matches_disposition_return_436(#{tenant}, #{factory}, #{record}, CAST(#{payload} AS jsonb))")
+    boolean matchesReturn(@Param("tenant") Long tenant, @Param("factory") String factory,
+            @Param("record") Long record, @Param("payload") String payload);
+
+    /** 冻结事件本次实际写入的库存转换笔数。旧应用原件没有该计数。 */
+    @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+    @Select("SELECT count(*) FROM mom_mes.mes_quality_stock_proof "
+            + "WHERE tenant_id=#{tenant} AND factory_code=#{factory} AND inspection_event_id=#{event}")
+    long stockEffectCount(@Param("tenant") Long tenant, @Param("factory") String factory, @Param("event") Long event);
+
+    /** 按原库存转换凭证翻页，数量和主键均返回原文，前端不推算分摊。 */
+    @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+    @Select("""
+            SELECT CAST(id AS varchar) AS id,CAST(source_report_id AS varchar) AS report_id,
+                CAST(source_stock_id AS varchar) AS source_stock_id,CAST(result_stock_id AS varchar) AS result_stock_id,
+                after_inspection_status AS status, CAST(quantity AS varchar) AS quantity,mat_unit AS unit
+            FROM mom_mes.mes_quality_stock_proof
+            WHERE tenant_id=#{tenant} AND factory_code=#{factory} AND inspection_event_id=#{event} AND id>#{after}
+            ORDER BY id LIMIT 21
+            """)
+    List<MesInspectionStockEffect> stockEffects(@Param("tenant") Long tenant,
+            @Param("factory") String factory, @Param("event") Long event, @Param("after") long after);
+
     @Select("SELECT mom_mes.mom_inspection_event_application_ready_v1()")
     Integer schemaVersion();
 

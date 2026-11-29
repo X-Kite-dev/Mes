@@ -2,6 +2,8 @@ package com.kitex.mom.mdm.service;
 
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.mom.mdm.entity.MdmMaterialEntity;
+import com.kitex.mom.mdm.enums.MaterialInboundAllocationMode;
+
 import java.math.BigDecimal;
 
 /** 物料维护与导入共用的参数边界；空值保持未维护，零值按真实数值比较。 */
@@ -19,6 +21,7 @@ public final class MdmMaterialMaintenanceValidator {
         if (row == null) {
             throw new CheckedException("物料资料不能为空");
         }
+        MaterialInboundAllocationMode.fromCode(row.getInboundAllocationMode());
         nonNegative(row.getMinStock(), "最小安全库存");
         nonNegative(row.getMaxStock(), "最大安全库存");
         if (row.getMinStock() != null && row.getMaxStock() != null

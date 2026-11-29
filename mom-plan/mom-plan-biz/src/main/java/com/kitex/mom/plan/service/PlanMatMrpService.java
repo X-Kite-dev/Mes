@@ -50,6 +50,9 @@ public interface PlanMatMrpService extends IService<PlanMatMrpEntity> {
      */
     PlnProductDemandEntity requireExactMrpDemand(Long demandId, String demandNo);
 
+    /** 按原 MRP 行和唯一来源需求读取供应证据，供预演、选案和发布时复核。 */
+    PlanMrpShortageLineDTO shortageSupplyForReplan(PlanMatMrpEntity mrp);
+
     /**
      * Agent人审后的替代决策，先复核工厂范围，再复用原权威决策状态机。
      */
@@ -100,10 +103,17 @@ public interface PlanMatMrpService extends IService<PlanMatMrpEntity> {
     PlanMrpSupplyWithdrawalDTO.Receipt withdrawGeneratedSupply(PlanMrpSupplyWithdrawalDTO.Command command);
 
     /**
-     * 完成数量处理
+     * 将生产或采购回传的数量变化登记到原 MRP 行，根物料同步更新产品需求。
      *
-     * @param omsOrderLifeCycleDtoList 订单生命周期DTO
-     * @return R
+     * @param omsOrderLifeCycleDtoList 各来源计划的本次净变化，红冲为负，按物料基本单位
+     * @return 全部登记成功时为真，来源歧义、余额不足或写入失败时回滚
      */
     Boolean completeNumHandle(List<OmsOrderLifeCycleDTO> omsOrderLifeCycleDtoList);
+
+    /**
+     * 按当前工厂采购或外协月计划的原 MRP 主键登记到货变化。月计划号可能与生产计划号相同。
+     * @param callbacks 各月计划本次回传的数量变化，按物料基本单位
+     * @return MRP 行和适用的根需求均已更新时为真
+     */
+    Boolean completeMonthQuantities(List<OmsOrderLifeCycleDTO> callbacks);
 }

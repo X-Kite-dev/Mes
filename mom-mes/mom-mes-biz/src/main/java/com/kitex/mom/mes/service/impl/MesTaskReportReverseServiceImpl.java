@@ -14,6 +14,7 @@ import com.kitex.mom.mes.dto.MesWarehouseLiveStockInoutDTO;
 import com.kitex.mom.mes.entity.*;
 import com.kitex.mom.mes.enums.*;
 import com.kitex.mom.mes.service.*;
+import com.kitex.mom.mes.mapper.MesInspectedCorrectionMapper;
 import com.kitex.mom.mes.util.MesFrozenExecutionGraph;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.BeanUtils;
@@ -33,6 +34,7 @@ import java.util.*;
 public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseService {
 
     private final MesTaskReportService reportService;
+    private final MesInspectedCorrectionMapper inspectedLedger;
     private final MesTaskReportRecordService recordService;
     private final MesTaskArrangeService arrangeService;
     private final MesProduceTaskService produceTaskService;
@@ -154,7 +156,10 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
             throw new CheckedException("部分纠正数量必须小于当前有效数量；全部数量请使用完整冲销");
         }
         if (!QualityQuantityStatusEnum.NOT_REQUIRED.name().equals(report.getQualityQuantityStatus())) {
-            throw new CheckedException("报工已进入质量数量判定，须先完成QMS数量逆向");
+            if (!MesInspectedCorrection.pending(report) || reverseRequestId == null
+                    || !inspectedLedger.allocated(report, reverseRequestId, evidenceFingerprint, correction)) {
+                throw new CheckedException("含检数量核减须先按当前批准申请分配各阶段的原退件");
+            }
         }
         MesTaskArrangeEntity arrange = requireArrange(report.getArrangeCode());
         terminalExecutionGuard.assertUnoccupied(arrange);
@@ -164,6 +169,12 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
         }
         MesProduceTaskEntity produceTask = requireProduceTask(report.getProduceTaskCode());
         MesTaskEntity task = requireTask(report.getTaskCode());
+        String quantityBlocker = MesFinalOutputQuantity.correctionBlocker(
+                MesFinalOutputQuantity.wholeRequired(task, produceTask.getLastRoute(), arrange.getLastRoute()),
+                effective, correction);
+        if (quantityBlocker != null) {
+            throw new CheckedException(quantityBlocker);
+        }
         ensureNoCompletedGoodsInbound(report, task);
         ensureNoDownstreamReport(report, arrange);
         ensureNoIndependentPhysicalCase(report);
@@ -269,8 +280,8 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
                 .map(MesTaskInWmsReceiptDetailEntity::getAllocatedQuantity).filter(Objects::nonNull)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
         if (reportInbound.signum() > 0) {
-            throw new CheckedException("该报工已有成品入库分配数量"
-                    + reportInbound.stripTrailingZeros().toPlainString() + "，须先完成WMS成品入库红冲");
+            throw new CheckedException("该报工仍有成品入库申请占用 "
+                    + reportInbound.stripTrailingZeros().toPlainString() + "，请在原通知核对登记和实收；已过账数量按原入库单办理红冲");
         }
     }
 
@@ -508,11 +519,11 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
     private void saveCorrectionLine(Long reverseRequestId, String operationRequestId,
                                     MesTaskReportEntity report, String type, Long sourceId,
                                     String sourceCode, BigDecimal original, BigDecimal correctedBefore,
-                                    BigDecimal correction, String evidenceFingerprint) {
+                                    BigDecimal correction, String evidenceFingerprint, Long restoreInflowId) {
         MesReportQuantityCorrectionLineEntity line = new MesReportQuantityCorrectionLineEntity()
                 .setReverseRequestId(reverseRequestId).setOperationRequestId(operationRequestId)
                 .setReportId(report.getId()).setAllocationType(type).setSourceId(sourceId)
-                .setSourceCode(sourceCode).setOriginalQuantity(original)
+                .setSourceCode(sourceCode).setOriginalQuantity(original).setRestoreInflowId(restoreInflowId)
                 .setCorrectedBeforeQuantity(correctedBefore).setCorrectionQuantity(correction)
                 .setRemainingQuantity(original.subtract(correctedBefore).subtract(correction))
                 .setQuantityUnit(report.getReportUnit()).setEvidenceFingerprint(evidenceFingerprint)
@@ -555,10 +566,18 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
                 ? WarehouseInBizTypeEnum.REPORT_REVERSE_PRODUCT_OUT.getCode()
                 : WarehouseInBizTypeEnum.REPORT_CORRECTION_PRODUCT_OUT.getCode());
         reverseOut.setAllowQualityBlocked(Boolean.TRUE);
-        liveStockService.outStock(reverseOut);
+        if (MesInspectedCorrection.pending(report)) {
+            if (!Objects.equals(output.getMatCode(), report.getMatCode())
+                    || !Objects.equals(output.getMatUnit(), report.getReportUnit())) {
+                throw new CheckedException("原产出流水的物料或单位与含检报工不一致");
+            }
+            liveStockService.outPendingCorrection(reverseOut);
+        } else {
+            liveStockService.outStock(reverseOut);
+        }
         saveCorrectionLine(reverseRequestId, operationRequestId, report, "OUTPUT_FLOW", output.getId(),
                 Objects.toString(output.getSourceStockId(), ""), output.getOperateNum(), correctedBefore,
-                correctionQuantity, evidenceFingerprint);
+                correctionQuantity, evidenceFingerprint, null);
     }
 
     private void reverseMaterialConsumption(MesTaskReportEntity report, String operationRequestId,
@@ -566,15 +585,22 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
                                             String evidenceFingerprint) {
         List<MesWarehouseInoutEntity> backFlushList = inoutService.list(
                 new LambdaQueryWrapper<MesWarehouseInoutEntity>()
+                        .eq(MesWarehouseInoutEntity::getTenantId, report.getTenantId())
+                        .eq(MesWarehouseInoutEntity::getFactoryCode, report.getFactoryCode())
                         .eq(MesWarehouseInoutEntity::getBillId, report.getId())
                         .eq(MesWarehouseInoutEntity::getResourceNo, report.getRequestId())
                         .eq(MesWarehouseInoutEntity::getBizType, WarehouseInBizTypeEnum.BACK_FLUSH_OUT.getCode())
                         .eq(MesWarehouseInoutEntity::getOperateType, InOutEnum.OUT.getCode()));
         for (MesWarehouseInoutEntity consumed : backFlushList) {
+            if (!Objects.equals(consumed.getBillNo(), report.getArrangeCode())) {
+                throw new CheckedException("原倒冲出库流水与报工派工不一致，请核对原单");
+            }
             BigDecimal correctedBefore = correctedFor(report.getId(), "MATERIAL_FLOW", consumed.getId());
             BigDecimal restoreQuantity = proportionalIncrement(consumed.getOperateNum(), report,
                     correctionQuantity, correctedBefore);
-            if (restoreQuantity.signum() == 0) continue;
+            if (restoreQuantity.signum() == 0) {
+                continue;
+            }
             MesWarehouseLiveStockInoutDTO restore = new MesWarehouseLiveStockInoutDTO();
             BeanUtil.copyProperties(consumed, restore);
             restore.setBillId(report.getId());
@@ -584,30 +610,45 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
             restore.setBizType(correctionQuantity.compareTo(effectiveQuantity(report)) == 0
                     ? WarehouseInBizTypeEnum.REPORT_REVERSE_MATERIAL_IN.getCode()
                     : WarehouseInBizTypeEnum.REPORT_CORRECTION_MATERIAL_IN.getCode());
-            liveStockService.inStock(restore);
+            // 同批同量可以来自多笔库存出库，必须将本次实际生成的 IN 逐行归还给对应的 OUT。
+            Long restoreInflowId = liveStockService.inStockWithFlowId(restore);
+            if (restoreInflowId == null || restoreInflowId <= 0) {
+                throw new CheckedException("原料恢复未取得实际入库流水，报工纠正已回滚");
+            }
             saveCorrectionLine(reverseRequestId, operationRequestId, report, "MATERIAL_FLOW", consumed.getId(),
                     StrUtil.blankToDefault(consumed.getMatBatch(), consumed.getMatCode()),
-                    consumed.getOperateNum(), correctedBefore, restoreQuantity, evidenceFingerprint);
+                    consumed.getOperateNum(), correctedBefore, restoreQuantity, evidenceFingerprint, restoreInflowId);
         }
         reverseFeedAllocations(report, operationRequestId, correctionQuantity, reverseRequestId,
                 evidenceFingerprint);
     }
 
+    /** 在原投料批次恢复本次纠正份额；已撤回线边仓的未耗量沿用原撤料凭证。 */
     private void reverseFeedAllocations(MesTaskReportEntity report, String operationRequestId,
                                         BigDecimal correctionQuantity, Long reverseRequestId,
                                         String evidenceFingerprint) {
         List<MesReportMaterialConsumeEntity> consumeList = consumeService.list(
                 new LambdaQueryWrapper<MesReportMaterialConsumeEntity>()
                         .eq(MesReportMaterialConsumeEntity::getReportId, report.getId())
-                        .eq(MesReportMaterialConsumeEntity::getStatus, ReportStatusEnum.EFFECTIVE.name()));
+                        .eq(MesReportMaterialConsumeEntity::getStatus, ReportStatusEnum.EFFECTIVE.name())
+                        .orderByAsc(MesReportMaterialConsumeEntity::getFeedId, MesReportMaterialConsumeEntity::getId));
         for (MesReportMaterialConsumeEntity consume : consumeList) {
             BigDecimal correctedBefore = correctedFor(report.getId(), "MATERIAL_CONSUME", consume.getId());
             BigDecimal restoreQuantity = proportionalIncrement(consume.getConsumeNum(), report,
                     correctionQuantity, correctedBefore);
-            if (restoreQuantity.signum() == 0) continue;
-            MesWarehouseFeedEntity feed = feedService.getById(consume.getFeedId());
-            if (feed == null || feed.getUsedNum() == null
-                    || feed.getUsedNum().compareTo(restoreQuantity) < 0) {
+            if (restoreQuantity.signum() == 0) {
+                continue;
+            }
+            MesWarehouseFeedEntity feed = feedService.getOne(new LambdaQueryWrapper<MesWarehouseFeedEntity>()
+                    .eq(MesWarehouseFeedEntity::getTenantId, report.getTenantId())
+                    .eq(MesWarehouseFeedEntity::getFactoryCode, report.getFactoryCode())
+                    .eq(MesWarehouseFeedEntity::getId, consume.getFeedId())
+                    .last("FOR UPDATE"));
+            String issue = MesReportFeedCorrectionSource.issue(report, consume, feed);
+            if (issue != null) {
+                throw new CheckedException(issue);
+            }
+            if (feed.getUsedNum() == null || feed.getUsedNum().compareTo(restoreQuantity) < 0) {
                 throw new CheckedException("原投料批次的已耗数量不足，不能自动冲销");
             }
             BigDecimal before = feed.getUsedNum();
@@ -633,7 +674,7 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
             }
             saveCorrectionLine(reverseRequestId, operationRequestId, report, "MATERIAL_CONSUME", consume.getId(),
                     StrUtil.blankToDefault(consume.getMatBarcode(), consume.getMatBatch()),
-                    consume.getConsumeNum(), correctedBefore, restoreQuantity, evidenceFingerprint);
+                    consume.getConsumeNum(), correctedBefore, restoreQuantity, evidenceFingerprint, null);
         }
     }
 
@@ -674,7 +715,7 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
                 throw new CheckedException("包装内容已被其他业务更新，请刷新后重试");
             }
             saveCorrectionLine(reverseRequestId, operationRequestId, report, "PACKAGE_CONTENT", record.getId(),
-                    record.getWrapCode(), record.getQuantity(), correctedBefore, take, evidenceFingerprint);
+                    record.getWrapCode(), record.getQuantity(), correctedBefore, take, evidenceFingerprint, null);
             remaining = remaining.subtract(take);
         }
         if (remaining.signum() > 0) {
@@ -686,9 +727,12 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
                                             MesProduceTaskEntity produceTask, MesTaskEntity task,
                                             BigDecimal reportNum) {
         BigDecimal arrangeBefore = requireEnough(arrange.getCompleteNum(), reportNum, "派工完成数量");
-        // 当前反向入口只接受NOT_REQUIRED报工，因此本次应释放的质量可用量就是本次纠正量。
-        // 不能直接使用原报工的qualityReleasedNum，否则部分纠正会一次性扣掉全部原报工数量。
-        BigDecimal releasedNum = reportNum;
+        // 退件从待判产出核减，已放行、待入库和已登记的来源计划入库量均未减少。
+        boolean inspected = MesInspectedCorrection.pending(report);
+        BigDecimal releasedNum = inspected ? BigDecimal.ZERO : reportNum;
+        if (inspected && (arrange.getQualityReleasedNum() == null || produceTask.getQualityReleasedNum() == null)) {
+            throw new CheckedException("含检派工或工序未记录放行余额");
+        }
         BigDecimal arrangeQualityBefore = requireEnough(
                 Objects.requireNonNullElse(arrange.getQualityReleasedNum(), arrangeBefore),
                 releasedNum, "派工质量放行数量");
@@ -722,7 +766,7 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
         boolean revokeTransferRelease = !Boolean.TRUE.equals(produceTask.getOverlapEnabled())
                 || produceTask.getTransferBatchQuantity() == null
                 || qualityReleasedAfter.compareTo(produceTask.getTransferBatchQuantity()) < 0;
-        if (revokeTransferRelease) {
+        if (releasedNum.signum() > 0 && revokeTransferRelease) {
             produceWrapper.set(MesProduceTaskEntity::getTransferReleasedTime, null);
         }
         if (MesProduceTaskStatusEnum.FINISH.name().equals(produceTask.getStatus())) {
@@ -837,22 +881,45 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
         BigDecimal after = before.subtract(correctionQuantity);
         BigDecimal corrected = Objects.requireNonNullElse(report.getCorrectedReportNum(), BigDecimal.ZERO)
                 .add(correctionQuantity);
-        boolean updated = reportService.update(new LambdaUpdateWrapper<MesTaskReportEntity>()
+        var reportUpdate = new LambdaUpdateWrapper<MesTaskReportEntity>()
                 .eq(MesTaskReportEntity::getId, report.getId())
                 .eq(MesTaskReportEntity::getStatus, ReportStatusEnum.EFFECTIVE.name())
                 .eq(MesTaskReportEntity::getEffectiveReportNum, before)
                 .set(MesTaskReportEntity::getEffectiveReportNum, after)
                 .set(MesTaskReportEntity::getCorrectedReportNum, corrected)
-                .set(MesTaskReportEntity::getLastCorrectionTime, now));
-        if (!updated) throw new CheckedException("报工有效数量已被其他业务更新，请刷新后重试");
-
-        boolean originalRecordUpdated = recordService.update(new LambdaUpdateWrapper<MesTaskReportRecordEntity>()
+                .set(MesTaskReportEntity::getLastCorrectionTime, now);
+        var recordUpdate = new LambdaUpdateWrapper<MesTaskReportRecordEntity>()
                 .eq(MesTaskReportRecordEntity::getReportId, report.getId())
                 .eq(MesTaskReportRecordEntity::getType, ReportRecordTypeEnum.REPORT.name())
                 .eq(MesTaskReportRecordEntity::getStatus, ReportStatusEnum.EFFECTIVE.name())
                 .set(MesTaskReportRecordEntity::getEffectiveReportNum, after)
                 .set(MesTaskReportRecordEntity::getCorrectedReportNum, corrected)
-                .set(MesTaskReportRecordEntity::getLastCorrectionTime, now));
+                .set(MesTaskReportRecordEntity::getLastCorrectionTime, now);
+        if (MesInspectedCorrection.pending(report)) {
+            var balance = MesReportOutputBalance.read(report);
+            BigDecimal waiting = requireEnough(balance.pending(), correctionQuantity, "原报工待判量").subtract(correctionQuantity);
+            String status = "PARTIAL";
+            if (waiting.compareTo(after) == 0) {
+                status = "PENDING";
+            } else if (balance.released().compareTo(after) == 0) {
+                status = "RELEASED";
+            } else if (balance.rejected().compareTo(after) == 0) {
+                status = "REJECTED";
+            }
+            reportUpdate.eq(MesTaskReportEntity::getQualityPendingNum, balance.pending())
+                    .set(MesTaskReportEntity::getQualityPendingNum, waiting)
+                    .set(MesTaskReportEntity::getQualityQuantityStatus, status);
+            recordUpdate.set(MesTaskReportRecordEntity::getQualityPendingNum, waiting)
+                    .set(MesTaskReportRecordEntity::getQualityReleasedNum, balance.released())
+                    .set(MesTaskReportRecordEntity::getQualityRejectedNum, balance.rejected())
+                    .set(MesTaskReportRecordEntity::getQualityQuantityStatus, status);
+            report.setQualityPendingNum(waiting);
+            report.setQualityQuantityStatus(status);
+        }
+        if (!reportService.update(reportUpdate)) {
+            throw new CheckedException("报工有效数量已被其他业务更新，请刷新后重试");
+        }
+        boolean originalRecordUpdated = recordService.update(recordUpdate);
         if (!originalRecordUpdated) {
             throw new CheckedException("原报工操作流水状态异常，不能完成部分纠正");
         }

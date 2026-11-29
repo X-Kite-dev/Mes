@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.service.MomUser;
 import com.kitex.common.security.util.SecurityUtils;
@@ -54,6 +55,7 @@ public class MesWrapServiceImpl extends ServiceImpl<MesWrapMapper, MesWrapEntity
     private final MesWrapOperationMapper wrapOperationMapper;
     private final MesWrapRecordService recordService;
     private final MesActualFactoryAccessService access;
+    private final MesPackagingInboundGuard inboundGuard;
 
     /**
      * 生成箱码
@@ -121,16 +123,23 @@ public class MesWrapServiceImpl extends ServiceImpl<MesWrapMapper, MesWrapEntity
         command.setRequestId(command.getRequestId().trim());
         command.setWrapCode(command.getWrapCode().trim());
         command.setReason(command.getReason().trim());
+        lockOperation(command.getRequestId());
         MesWrapOperationEntity existing = findOperation(command.getRequestId(), factory);
         if (existing != null) {
             if (!MesWrapOperationTypeEnum.UNPACK.name().equals(existing.getOperationType())
-                    || !command.getWrapCode().equals(existing.getSourceWrapCodes())) {
+                    || !command.getWrapCode().equals(existing.getSourceWrapCodes())
+                    || !command.getReason().equals(existing.getReason())) {
                 throw new IllegalStateException("请求号已用于其他包装操作");
             }
             return;
         }
 
-        MesWrapEntity wrap = lockWrap(command.getWrapCode());
+        MesWrapEntity observed = productionBox(command.getWrapCode(), factory, false);
+        if (observed == null) {
+            throw new IllegalStateException("本工厂箱码不存在：" + command.getWrapCode());
+        }
+        var occupied = inboundGuard.lock(factory, observed.getTaskCode(), packed(factory, command.getWrapCode(), false));
+        MesWrapEntity wrap = productionBox(command.getWrapCode(), factory, true);
         if (wrap == null || !Objects.equals(factory, wrap.getFactoryCode())) {
             throw new IllegalStateException("本工厂箱码不存在：" + command.getWrapCode());
         }
@@ -141,14 +150,8 @@ public class MesWrapServiceImpl extends ServiceImpl<MesWrapMapper, MesWrapEntity
             throw new IllegalStateException("作废箱码不能拆箱");
         }
 
-        List<MesWrapRecordEntity> packedRecords = wrapRecordMapper.selectList(
-                new LambdaQueryWrapper<MesWrapRecordEntity>()
-                        .eq(MesWrapRecordEntity::getTenantId, TenantContextHolder.getTenantId())
-                        .eq(MesWrapRecordEntity::getFactoryCode, factory)
-                        .eq(MesWrapRecordEntity::getWrapCode, command.getWrapCode())
-                        .eq(MesWrapRecordEntity::getPackingStatus, MesWrapRecordStatusEnum.PACKED.name())
-                        .orderByAsc(MesWrapRecordEntity::getId)
-                        .last("FOR UPDATE"));
+        List<MesWrapRecordEntity> packedRecords = packed(factory, command.getWrapCode(), true);
+        inboundGuard.requireAvailable(occupied, factory, wrap.getTaskCode(), packedRecords);
         if (packedRecords.isEmpty()) {
             throw new IllegalStateException("箱内没有可拆出的有效包装内容");
         }
@@ -179,24 +182,27 @@ public class MesWrapServiceImpl extends ServiceImpl<MesWrapMapper, MesWrapEntity
     @Transactional(rollbackFor = Exception.class)
     public String repack(MesWrapRepackCommand command) {
         String factory = access.require("write");
-        command.setRequestId(command.getRequestId().trim());
-        command.setTargetWrapCode(StrUtil.trim(command.getTargetWrapCode()));
-        command.setReason(command.getReason().trim());
-        command.setAllocations(command.getAllocations().stream()
-                .sorted(Comparator.comparing(MesWrapRepackCommand.Allocation::getRecordId))
-                .toList());
-        MesWrapOperationEntity existing = findOperation(command.getRequestId(), factory);
-        if (existing != null) {
-            boolean targetConflict = StrUtil.isNotBlank(command.getTargetWrapCode())
-                    && !command.getTargetWrapCode().equals(existing.getTargetWrapCode());
-            if (!MesWrapOperationTypeEnum.REPACK.name().equals(existing.getOperationType())
-                    || targetConflict
-                    || !JSONUtil.toJsonStr(command.getAllocations()).equals(existing.getDetailSnapshot())) {
-                throw new IllegalStateException("请求号已用于其他包装操作");
-            }
-            return existing.getTargetWrapCode();
+        String completed = lockedRepackReceipt(factory, command);
+        if (completed != null) {
+            return completed;
         }
 
+        // 先观察来源和已装目标成员以确定工单锁域；取得工单锁后，实际更新仍使用逐行锁定的实物。
+        List<Long> ids = command.getAllocations().stream().map(MesWrapRepackCommand.Allocation::getRecordId).toList();
+        List<MesWrapRecordEntity> observed = new ArrayList<>(wrapRecordMapper.selectList(
+                new LambdaQueryWrapper<MesWrapRecordEntity>()
+                        .eq(MesWrapRecordEntity::getTenantId, TenantContextHolder.getTenantId())
+                        .eq(MesWrapRecordEntity::getFactoryCode, factory)
+                        .in(MesWrapRecordEntity::getId, ids)));
+        MesWrapEntity expectedTarget = null;
+        if (StrUtil.isNotBlank(command.getTargetWrapCode())) {
+            expectedTarget = productionBox(command.getTargetWrapCode(), factory, false);
+            if (expectedTarget == null) {
+                throw new IllegalStateException("本工厂目标箱码不存在：" + command.getTargetWrapCode());
+            }
+            observed.addAll(packed(factory, command.getTargetWrapCode(), false));
+        }
+        var occupied = inboundGuard.lock(factory, expectedTarget == null ? null : expectedTarget.getTaskCode(), observed);
         List<MesWrapRecordEntity> sources = new ArrayList<>();
         Set<String> sourceWrapCodes = new LinkedHashSet<>();
         BigDecimal total = BigDecimal.ZERO;
@@ -239,13 +245,20 @@ public class MesWrapServiceImpl extends ServiceImpl<MesWrapMapper, MesWrapEntity
             throw new IllegalStateException("重组数量必须大于零");
         }
 
-        recordService.loadRepackModes(sources, factory);
+        requireIndependentSourceBoxes(factory, sources);
+        inboundGuard.requireAvailable(occupied, factory, null, sources);
+        requireRepackRelease(factory, sources);
         for (int i = 0; i < sources.size(); i++) {
             checkRepackQuantity(sources.get(i), command.getAllocations().get(i).getQuantity());
         }
         MesWrapEntity target = resolveTarget(command.getTargetWrapCode(), template);
         if (!Objects.equals(target.getFactoryCode(), factory)) {
             throw new IllegalStateException("目标箱码不属于本工厂");
+        }
+        if (expectedTarget != null) {
+            List<MesWrapRecordEntity> targetMembers = packed(factory, target.getWrapCode(), true);
+            inboundGuard.requireAvailable(occupied, factory, target.getTaskCode(), targetMembers);
+            requireRepackRelease(factory, targetMembers);
         }
         BigDecimal current = positive(target.getCurrentQuantity());
         if (target.getWrapCapacity() == null || target.getWrapCapacity() <= 0) {
@@ -305,6 +318,41 @@ public class MesWrapServiceImpl extends ServiceImpl<MesWrapMapper, MesWrapEntity
         return target.getWrapCode();
     }
 
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public MesWrapRepackCommand.Receipt repackReceipt(MesWrapRepackCommand command) {
+        String box = lockedRepackReceipt(access.require("write"), command);
+        return new MesWrapRepackCommand.Receipt(command.getRequestId(), box != null, box);
+    }
+
+    /** 查询与提交按同一租户请求号串行，核实原工厂和原分配；无已提交履历时返回空。 */
+    private String lockedRepackReceipt(String factory, MesWrapRepackCommand command) {
+        command.setRequestId(command.getRequestId().trim());
+        command.setTargetWrapCode(StrUtil.trim(command.getTargetWrapCode()));
+        command.setReason(command.getReason().trim());
+        command.setAllocations(command.getAllocations().stream()
+                .sorted(Comparator.comparing(MesWrapRepackCommand.Allocation::getRecordId))
+                .toList());
+        lockOperation(command.getRequestId());
+        MesWrapOperationEntity existing = findOperation(command.getRequestId(), factory);
+        if (existing != null) {
+            boolean targetConflict = StrUtil.isNotBlank(command.getTargetWrapCode())
+                    && !command.getTargetWrapCode().equals(existing.getTargetWrapCode());
+            if (!MesWrapOperationTypeEnum.REPACK.name().equals(existing.getOperationType())
+                    || !command.getReason().equals(existing.getReason())
+                    || targetConflict
+                    || !JSONUtil.toJsonStr(command.getAllocations()).equals(existing.getDetailSnapshot())) {
+                throw new IllegalStateException("请求号已用于其他包装操作");
+            }
+            if (StrUtil.isBlank(existing.getTargetWrapCode())) {
+                throw new IllegalStateException("原重组履历缺少目标箱码，请核实原箱");
+            }
+            return existing.getTargetWrapCode();
+        }
+        return null;
+    }
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void registerQuantityPackage(MesWrapEntity wrap, Long reportId, String transferCode, BigDecimal quantity) {
@@ -347,6 +395,37 @@ public class MesWrapServiceImpl extends ServiceImpl<MesWrapMapper, MesWrapEntity
         }
     }
 
+    private void lockOperation(String requestId) {
+        if (!Integer.valueOf(1).equals(wrapOperationMapper.lockOperation(TenantContextHolder.getTenantId(), requestId))) {
+            throw new IllegalStateException("未取得包装操作原号锁");
+        }
+    }
+
+    /** 包装身份在租户、工厂内解析；执行命令时锁定这条实际箱档。 */
+    private MesWrapEntity productionBox(String code, String factory, boolean lock) {
+        var query = new LambdaQueryWrapper<MesWrapEntity>()
+                .eq(MesWrapEntity::getTenantId, TenantContextHolder.getTenantId())
+                .eq(MesWrapEntity::getFactoryCode, factory)
+                .eq(MesWrapEntity::getWrapCode, code);
+        if (lock) {
+            query.last("FOR UPDATE");
+        }
+        return baseMapper.selectOne(query);
+    }
+
+    private List<MesWrapRecordEntity> packed(String factory, String boxCode, boolean lock) {
+        var query = new LambdaQueryWrapper<MesWrapRecordEntity>()
+                .eq(MesWrapRecordEntity::getTenantId, TenantContextHolder.getTenantId())
+                .eq(MesWrapRecordEntity::getFactoryCode, factory)
+                .eq(MesWrapRecordEntity::getWrapCode, boxCode)
+                .eq(MesWrapRecordEntity::getPackingStatus, MesWrapRecordStatusEnum.PACKED.name())
+                .orderByAsc(MesWrapRecordEntity::getId);
+        if (lock) {
+            query.last("FOR UPDATE");
+        }
+        return wrapRecordMapper.selectList(query);
+    }
+
     /** 旧履历缺少工厂时沿操作原箱核归属，不能凭另一个工厂的请求号回放。 */
     private MesWrapOperationEntity findOperation(String requestId, String factory) {
         MesWrapOperationEntity operation = wrapOperationMapper.selectOne(new LambdaQueryWrapper<MesWrapOperationEntity>()
@@ -370,6 +449,28 @@ public class MesWrapServiceImpl extends ServiceImpl<MesWrapMapper, MesWrapEntity
         return operation;
     }
 
+    /**
+     * 没有工单号的旧拆出行只能来自同厂独立箱。生产箱的成员缺少来源时须先核实，
+     * 否则重组会把仍受原工单入库约束的实物当作独立包装。
+     */
+    private void requireIndependentSourceBoxes(String factory, List<MesWrapRecordEntity> sources) {
+        Set<String> codes = new TreeSet<>();
+        for (MesWrapRecordEntity source : sources) {
+            if (StrUtil.isBlank(source.getTaskCode())) {
+                if (StrUtil.isBlank(source.getWrapCode())) {
+                    throw new IllegalStateException("拆出内容缺少原箱码，无法核实独立包装来源");
+                }
+                codes.add(source.getWrapCode());
+            }
+        }
+        for (String code : codes) {
+            MesWrapEntity header = productionBox(code, factory, true);
+            if (header == null || StrUtil.isNotBlank(header.getTaskCode())) {
+                throw new IllegalStateException("拆出内容缺少来源工单，请核对原箱 " + code);
+            }
+        }
+    }
+
     private MesWrapEntity lockWrap(String wrapCode) {
         return baseMapper.selectOne(new LambdaQueryWrapper<MesWrapEntity>()
                 .eq(MesWrapEntity::getWrapCode, wrapCode)
@@ -378,7 +479,7 @@ public class MesWrapServiceImpl extends ServiceImpl<MesWrapMapper, MesWrapEntity
 
     private MesWrapEntity resolveTarget(String targetWrapCode, MesWrapRecordEntity template) {
         if (StrUtil.isNotBlank(targetWrapCode)) {
-            MesWrapEntity target = lockWrap(targetWrapCode);
+            MesWrapEntity target = productionBox(targetWrapCode, template.getFactoryCode(), true);
             if (target == null) {
                 throw new IllegalStateException("目标箱码不存在：" + targetWrapCode);
             }
@@ -388,7 +489,7 @@ public class MesWrapServiceImpl extends ServiceImpl<MesWrapMapper, MesWrapEntity
             }
             return target;
         }
-        MesWrapEntity sourceWrap = lockWrap(template.getWrapCode());
+        MesWrapEntity sourceWrap = productionBox(template.getWrapCode(), template.getFactoryCode(), true);
         if (sourceWrap == null || !Objects.equals(sourceWrap.getFactoryCode(), template.getFactoryCode())
                 || StrUtil.isBlank(sourceWrap.getRuleCode())) {
             throw new IllegalStateException("来源包装缺少有效包装规则，无法自动生成目标箱码");
@@ -442,6 +543,16 @@ public class MesWrapServiceImpl extends ServiceImpl<MesWrapMapper, MesWrapEntity
         } else if (!ReportModeEnum.PACKAGE_QUANTITY.name().equals(source.getSourceReportMode())
                 && moved.compareTo(source.getAvailableQuantity()) != 0) {
             throw new IllegalStateException("来源未核实为数量包装，仅可整行移入：" + source.getId());
+        }
+    }
+
+    /** 持有生产工单锁后重读质检余额。向已有箱追加实物时也须核其在箱成员，防止混入退回待判的批次。 */
+    private void requireRepackRelease(String factory, List<MesWrapRecordEntity> members) {
+        recordService.loadRepackModes(members, factory);
+        for (MesWrapRecordEntity member : members) {
+            if (member.getRepackHoldReason() != null) {
+                throw new CheckedException("包装内容 " + member.getTransferCode() + "：" + member.getRepackHoldReason());
+            }
         }
     }
 

@@ -7,7 +7,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kitex.admin.api.feign.RemoteParamService;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.data.tenant.TenantContextHolder;
+import com.kitex.mom.mes.dto.ProcessProcedureDTO.ProcessProcedureMatDTO;
 import com.kitex.mom.mes.entity.*;
+import com.kitex.mom.mes.util.MesMaterialSubstituteResolver;
+import com.kitex.mom.mes.util.MesTaskUtils;
 import com.kitex.mom.mes.enums.InOutEnum;
 import com.kitex.mom.mes.enums.WarehouseInBizTypeEnum;
 import com.kitex.mom.mes.mapper.MesMaterialStartCheckMapper;
@@ -25,7 +28,9 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Set;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * 同一派工开工后沿真实START_CHECK固定消耗模式；不改变BOM/路线/模板快照，逆向仍恢复原消耗事实。
@@ -390,6 +395,32 @@ public class MesMaterialConsumptionModeResolver {
 					"逐物料原需求重复，不能合并或猜测消耗方式");
 		}
 		return result;
+	}
+
+	/**
+	 * 根据派工的冻结路线节点和耗料方式，找出实际物料在本工序可手工投入的原需求。
+	 * 未指定需求时返回全部候选供选择；提交时须唯一。倒冲需求不得占用手工投料。
+	 */
+	static List<MesMaterialSubstituteResolver.Binding> manualFeedBindings(MesTaskEntity task,
+			MesTaskArrangeEntity arrange, Mode mode, String actualMaterialCode, String requirementMaterialCode) {
+		require(mode != Mode.BACKFLUSH, "原派工固定为倒冲模式，不能手工投料重复扣库");
+		var route = MesTaskUtils.getCurrentProcess(task.getProcessRouteSnapshot(), arrange.getRouteCode(),
+				arrange.getSourceRouteNodeCode());
+		var requirements = route.getMdmProcessProcedureMatList();
+		require(requirements != null, "原冻结工序未声明物料需求，不能手工投料");
+		require(requirements.stream().allMatch(row -> row != null && text(row.getMaterialCode())),
+				"本工序存在缺少物料编码的需求");
+		var manualRequirements = partition(mode, requirements, Mode.FEED);
+		var counts = manualRequirements.stream()
+				.collect(Collectors.groupingBy(ProcessProcedureMatDTO::getMaterialCode, Collectors.counting()));
+		var bindings = MesMaterialSubstituteResolver.feedBindings(task.getBomSnapshot(), actualMaterialCode,
+						requirementMaterialCode).stream()
+				.filter(binding -> counts.containsKey(binding.requirementMatCode()))
+				.toList();
+		require(!bindings.isEmpty(), "本工序没有匹配的手工投料需求，请核对冻结工序及倒冲配置");
+		require(bindings.stream().allMatch(binding -> counts.get(binding.requirementMatCode()) == 1),
+				"本工序的冻结物料需求重复，无法唯一绑定投料");
+		return bindings;
 	}
 
 	/**

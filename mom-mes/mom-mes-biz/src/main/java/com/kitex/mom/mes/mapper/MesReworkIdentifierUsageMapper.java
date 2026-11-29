@@ -18,6 +18,10 @@ import java.util.List;
 @Mapper
 public interface MesReworkIdentifierUsageMapper extends BaseMapper<MesReworkIdentifierUsageEntity> {
 
+    /**
+     * 查询指定租户、工厂及原工序任务的绑定履历。操作上的工序编码取自原派工，
+     * 报工单用报工主键、派工号和实际任务号关联。返回同一绑定的匹配数，供审批拒绝歧义。
+     */
     @Select("""
             SELECT b.id AS binding_id,
                    b.binding_group_id,
@@ -49,12 +53,12 @@ public interface MesReworkIdentifierUsageMapper extends BaseMapper<MesReworkIden
                AND o.action IN ('BIND','USE','RELEASE') AND o.del_flag='0'
               JOIN "mom_mes".mes_task_report r
                 ON r.tenant_id=o.tenant_id AND r.factory_code=o.factory_code
-               AND r.id=o.report_id AND r.arrange_code=o.arrange_code AND r.route_code=o.route_code
+               AND r.id=o.report_id AND r.arrange_code=o.arrange_code
                AND r.status='EFFECTIVE' AND r.del_flag='0'
               JOIN "mom_mes".mes_task_arrange a
                 ON a.tenant_id=r.tenant_id AND a.factory_code=r.factory_code
                AND a.code=r.arrange_code AND a.task_code=r.task_code
-               AND a.produce_task_code=r.produce_task_code AND a.del_flag='0'
+               AND a.produce_task_code=r.produce_task_code AND a.route_code=o.route_code AND a.del_flag='0'
              WHERE b.tenant_id=#{tenantId} AND b.factory_code=#{factoryCode}
                AND b.task_id=#{sourceTaskId} AND b.task_code=#{sourceTaskCode}
                AND r.task_code=#{sourceTaskCode}

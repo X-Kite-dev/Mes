@@ -23,6 +23,14 @@ public class MesFinishedGoodsReceiptReverseInboxController {
         return R.ok(service.receive(event));
     }
 
+    /** 按原厂、原申请和冻结指纹检查所选库存行能否归入报工。 */
+    @Inner
+    @PostMapping("/check-sources")
+    public R<Boolean> checkSources(@RequestBody MesFinishedGoodsReceiptReverseEvent.SourceCheck check) {
+        service.checkSources(check);
+        return R.ok(Boolean.TRUE);
+    }
+
     @Inner
     @GetMapping("/receipt")
     public R<MesFinishedGoodsReceiptReverseEvent.Receipt> receipt(@RequestParam String eventId) {

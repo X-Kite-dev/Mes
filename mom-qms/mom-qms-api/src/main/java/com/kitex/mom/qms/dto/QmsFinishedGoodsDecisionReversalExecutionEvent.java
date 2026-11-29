@@ -1,5 +1,6 @@
 package com.kitex.mom.qms.dto;
 
+import com.fasterxml.jackson.annotation.JsonFormat;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -45,7 +46,9 @@ public class QmsFinishedGoodsDecisionReversalExecutionEvent {
     @NotBlank
     @Size(max = 100)
     private String factoryCode;
+    /** 仓库过账时间参与事件指纹，服务间按 PostgreSQL 微秒精度传递，允许读取早期整秒报文。 */
     @NotNull
+    @JsonFormat(shape = JsonFormat.Shape.STRING, pattern = "yyyy-MM-dd HH:mm:ss[.SSSSSS]")
     private LocalDateTime executedTime;
     @NotBlank
     @Size(min = 64, max = 64)

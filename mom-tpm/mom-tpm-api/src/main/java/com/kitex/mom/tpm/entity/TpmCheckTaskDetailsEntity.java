@@ -30,6 +30,10 @@ public class TpmCheckTaskDetailsEntity extends Model<TpmCheckTaskDetailsEntity> 
     @Schema(description = "id")
     private Long id;
 
+	/** 原点巡检任务主键，由服务端在建单或办结时写入；未能确定归属的历史行可空。 */
+	@Schema(description = "原点巡检任务主键", accessMode = Schema.AccessMode.READ_ONLY)
+	private Long taskId;
+
     /**
      * 任务编码
      */

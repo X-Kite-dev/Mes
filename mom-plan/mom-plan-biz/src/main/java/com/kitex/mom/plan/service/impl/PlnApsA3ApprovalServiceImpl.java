@@ -167,25 +167,27 @@ public class PlnApsA3ApprovalServiceImpl extends ServiceImpl<PlnApsA3ApprovalMap
         return summary(approval);
     }
 
+    /** {@inheritDoc} */
     @Override
-    public PlnApsA3ApprovalEntity requireApproved(Long caseId, PlnApsDecisionDTO.PublishCommand command,
-                                                  boolean replay) {
+    public Publication authorizePublication(Long caseId, PlnApsDecisionDTO.PublishCommand command) {
         PlnApsCaseDTO apsCase = lockCase(caseId);
         PlnApsA3ApprovalEntity approval = latest(apsCase);
         require(approval != null && Objects.equals(String.valueOf(approval.getId()), command.getApprovalId())
                         && Objects.equals(approval.getPublishRequestId(), command.getRequestId())
-                        && (replay ? "CONSUMED".equals(approval.getStatus())
-                        : "APPROVED".equals(approval.getStatus())),
+                        && ("CONSUMED".equals(approval.getStatus()) || "APPROVED".equals(approval.getStatus())),
                 "没有与本次发布匹配的有效A3异岗审批");
         require(Objects.equals(operator(), approval.getApproverCode()), "只有实际A3审批人可以正式发布");
         require(Objects.equals(approval.getCaseFingerprint(), command.getExpectedCaseFingerprint())
                         && Objects.equals(approval.getScenarioFingerprint(), command.getExpectedScenarioFingerprint())
                         && Objects.equals(approval.getSelectionFingerprint(), command.getExpectedSelectionFingerprint()),
                 "发布请求与A3冻结证据不一致");
-        if (!replay) {
+        if ("APPROVED".equals(approval.getStatus())) {
+            require("SELECTED".equals(apsCase.getCaseStatus()), "首次发布要求案件仍处于已选案状态");
             require(!frozenChanged(approval, apsCase, evidence(apsCase)), "A3审批后案件或候选已变化，请重新送审");
+        } else {
+            require(approval.getConsumedTime() != null, "A3审批缺少原消费时间，请核实发布记录");
         }
-        return approval;
+        return new Publication(apsCase, approval);
     }
 
     @Override

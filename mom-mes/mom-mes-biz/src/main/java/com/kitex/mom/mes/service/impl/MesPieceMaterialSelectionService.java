@@ -68,7 +68,7 @@ public class MesPieceMaterialSelectionService {
 				candidates.add(new Source(proof.feedId(), proof.birthId(), proof.birthFingerprint(),
 						proof.requirementMaterialCode(),
 						proof.actualMaterialCode(), proof.batchNo(), proof.barcode(), proof.unit(),
-						physical.amount(feed.getFeedNum().subtract(feed.getUsedNum())), wholePiece));
+						physical.amount(feed.effectiveFeedQuantity().subtract(feed.getUsedNum())), wholePiece));
 			} catch (CheckedException rejected) {
 				unavailable++;
 			}
@@ -133,7 +133,7 @@ public class MesPieceMaterialSelectionService {
 	/** 整件须保有原码和完整的可用余额，半耗的历史原件不能显示为可选的整件。 */
 	private void requireUnusedPiece(MesWarehouseFeedEntity feed) {
 		require(feed.getMatBarcode() != null && !feed.getMatBarcode().isBlank()
-						&& feed.getFeedNum() != null && BigDecimal.ONE.compareTo(feed.getFeedNum()) == 0
+						&& feed.getFeedNum() != null && BigDecimal.ONE.compareTo(feed.effectiveFeedQuantity()) == 0
 						&& feed.getUsedNum() != null && feed.getUsedNum().signum() == 0,
 				"原料单件条码或可用量与原签收不一致，请核对投料 " + feed.getId());
 	}

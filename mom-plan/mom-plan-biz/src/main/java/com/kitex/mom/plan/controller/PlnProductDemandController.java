@@ -253,6 +253,7 @@ public class PlnProductDemandController {
      */
     @SysLog("mrp运算")
     @PostMapping("/mrp")
+    @PreAuthorize("@pms.hasPermission('plan_planMatMrp_edit')")
     public R mrp(@RequestBody Long[] ids) {
         return planMesPlanService.mrp(ids);
     }

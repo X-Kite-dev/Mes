@@ -23,6 +23,7 @@ import com.kitex.mom.mes.mapper.MesOfflineReportReplayMapper;
 import com.kitex.mom.mes.service.*;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -213,8 +214,12 @@ public class MesOfflineReportPermitServiceImpl
         if (!Objects.equals(permit.getContractFingerprint(), contractFingerprint(arrange, currentContract))) {
             throw new CheckedException("派工执行策略已变化，原离线授权失效，请联网重新扫描");
         }
-        normalizeCommand(command, arrange, permit);
-        reportService.reportMobile(command);
+        // 统一报工会回填派工、包装及实际执行字段。拒绝审计须从原离线信封计算摘要，
+        // 否则待审命令获批后，即使逐字段原样重放也会被误判为载荷变化。
+        MesTaskReportVO execution = new MesTaskReportVO();
+        BeanUtils.copyProperties(command, execution);
+        normalizeCommand(execution, arrange);
+        reportService.reportMobile(execution);
         MesTaskReportEntity report = reportService.getOne(new LambdaQueryWrapper<MesTaskReportEntity>()
                 .eq(MesTaskReportEntity::getTenantId, tenantId)
                 .eq(MesTaskReportEntity::getFactoryCode, factory)
@@ -298,8 +303,7 @@ public class MesOfflineReportPermitServiceImpl
         }
     }
 
-    private void normalizeCommand(MesTaskReportVO command, MesTaskArrangeEntity arrange,
-                                  MesOfflineReportPermitEntity permit) {
+    private void normalizeCommand(MesTaskReportVO command, MesTaskArrangeEntity arrange) {
         command.setArrangeCode(arrange.getCode());
         command.setTaskCode(arrange.getTaskCode());
         command.setProduceTaskCode(arrange.getProduceTaskCode());

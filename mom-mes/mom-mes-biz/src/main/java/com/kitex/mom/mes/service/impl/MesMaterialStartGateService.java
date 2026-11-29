@@ -310,8 +310,8 @@ public class MesMaterialStartGateService {
 					&& Objects.equals(feed.getProduceTaskCode(), arrange.getProduceTaskCode())
 					&& Objects.equals(feed.getArrangeCode(), arrange.getCode())
 					&& feed.getFeedNum() != null && feed.getUsedNum() != null && feed.getUsedNum().signum() >= 0
-					&& feed.getFeedNum().compareTo(feed.getUsedNum()) >= 0, "逐料投料来源及原数量未核清");
-			if (feed.getFeedNum().compareTo(feed.getUsedNum()) > 0) {
+					&& feed.effectiveFeedQuantity().compareTo(feed.getUsedNum()) >= 0, "逐料投料来源及原数量未核清");
+			if (feed.effectiveFeedQuantity().compareTo(feed.getUsedNum()) > 0) {
 				require(selected.put(feed.getId(), feed) == null, "逐料投料出生来源重复，不能重复计齐套");
 			}
 		}
@@ -374,11 +374,11 @@ public class MesMaterialStartGateService {
 			require(Objects.equals(f.getTaskCode(), a.getTaskCode()) &&
 					Objects.equals(f.getMatUnit(), m.getBasicUnit()) && f.getFeedNum() != null &&
 					f.getUsedNum() != null && f.getUsedNum().signum() >= 0 &&
-					f.getFeedNum().compareTo(f.getUsedNum()) >= 0, "投料原数量、已用量、单位或工单来源不可核验");
+					f.effectiveFeedQuantity().compareTo(f.getUsedNum()) >= 0, "投料原数量、已用量、单位或工单来源不可核验");
 			require(f.getSubstituteRatio() == null && !c.substitute() ||
 							f.getSubstituteRatio() != null && f.getSubstituteRatio().compareTo(c.ratio()) == 0,
 					"原投料替代比例与冻结方案不一致");
-			result.add(new Supply("FEED:" + f.getId(), f.getFeedNum().subtract(f.getUsedNum()),
+			result.add(new Supply("FEED:" + f.getId(), f.effectiveFeedQuantity().subtract(f.getUsedNum()),
 					Objects.toString(f.getMatBatch(), "")));
 		}
 		return result;

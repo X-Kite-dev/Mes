@@ -4,6 +4,8 @@ import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.kitex.common.core.exception.CheckedException;
+import com.kitex.common.data.orgFilter.FactoryContextHolder;
+import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.mom.mdm.dto.*;
 import com.kitex.mom.mdm.entity.*;
 import com.kitex.mom.mdm.mapper.*;
@@ -344,94 +346,129 @@ public class MdmToolingServiceImpl implements MdmToolingService {
         return result;
     }
 
+    /** {@inheritDoc} */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public List<MdmToolingUsageResultDTO> consumeLife(MdmToolingUsageRequestDTO request) {
         if (request == null || StrUtil.isBlank(request.getRequestId()) || request.getRequestId().trim().length() > 128
                 || StrUtil.isBlank(request.getBusinessType()) || StrUtil.isBlank(request.getBusinessCode())
                 || CollUtil.isEmpty(request.getLines())) {
-            throw new CheckedException("工装寿命扣减请求号、业务来源、业务单号和扣减明细不能为空");
+            throw new CheckedException("工装寿命扣减须提供请求号、业务来源、原单号及扣减明细");
         }
-        String requestId = request.getRequestId().trim();
+        Long tenant = TenantContextHolder.getTenantId();
+        String factory = FactoryContextHolder.getFactoryCode();
+        if (tenant == null || TenantContextHolder.getTenantSkip() || StrUtil.isBlank(factory)
+                || Boolean.TRUE.equals(FactoryContextHolder.getFactorySkip())) {
+            throw new CheckedException("工装寿命结算须指定实际租户及工厂");
+        }
         Map<String, BigDecimal> usageByCode = new TreeMap<>();
         for (MdmToolingUsageLineDTO line : request.getLines()) {
             if (line == null || StrUtil.isBlank(line.getToolingCode()) || line.getUsage() == null
-                    || line.getUsage().compareTo(BigDecimal.ZERO) <= 0) {
+                    || line.getUsage().signum() <= 0) {
                 throw new CheckedException("工装编码不能为空且寿命消耗必须大于0");
             }
             usageByCode.merge(line.getToolingCode().trim(), line.getUsage(), BigDecimal::add);
         }
+        for (BigDecimal amount : usageByCode.values()) {
+            BigDecimal exact = amount.stripTrailingZeros();
+            if (exact.scale() > 6 || exact.precision() - exact.scale() > 14) {
+                throw new CheckedException("工装寿命用量超出账本精度（整数14位、小数6位）");
+            }
+        }
+        String requestId = request.getRequestId().trim();
+        String businessType = request.getBusinessType().trim();
+        String businessCode = request.getBusinessCode().trim();
+        // 即便两次同号提交的工装毫无交集，也只能有一套原始扣减明细。
+        usageLedgerMapper.lockConsumption(tenant, factory, requestId);
+        var original = usageLedgerMapper.selectList(new LambdaQueryWrapper<MdmToolingUsageLedgerEntity>()
+                .eq(MdmToolingUsageLedgerEntity::getTenantId, tenant)
+                .eq(MdmToolingUsageLedgerEntity::getFactoryCode, factory)
+                .eq(MdmToolingUsageLedgerEntity::getRequestId, requestId)
+                .orderByAsc(MdmToolingUsageLedgerEntity::getToolingCode));
+        if (!original.isEmpty()) {
+            return replayConsumption(original, usageByCode, businessType, businessCode, tenant, factory);
+        }
 
         List<MdmToolingUsageResultDTO> result = new ArrayList<>();
+        // 不同请求仍可能共用多件工装，按编码顺序锁定台账，任一件余额不足整笔撤销。
         for (Map.Entry<String, BigDecimal> entry : usageByCode.entrySet()) {
-            MdmToolingUsageLedgerEntity existing = usageLedgerMapper.selectOne(
-                    new LambdaQueryWrapper<MdmToolingUsageLedgerEntity>()
-                            .eq(MdmToolingUsageLedgerEntity::getRequestId, requestId)
-                            .eq(MdmToolingUsageLedgerEntity::getToolingCode, entry.getKey()));
-            if (existing != null) {
-                if (existing.getUsage() == null || existing.getUsage().compareTo(entry.getValue()) != 0
-                        || !Objects.equals(existing.getBusinessType(), request.getBusinessType())
-                        || !Objects.equals(existing.getBusinessCode(), request.getBusinessCode())) {
-                    throw new CheckedException("同一寿命扣减请求号的业务或数量不一致，拒绝重复处理");
-                }
-                result.add(usageResult(entry.getKey(), entry.getValue(), existing.getAfterUsedLife(), true));
-                continue;
-            }
-            MdmToolingEntity tooling = toolingMapper.selectOne(new LambdaQueryWrapper<MdmToolingEntity>()
-                    .eq(MdmToolingEntity::getToolingCode, entry.getKey()).last("FOR UPDATE"));
-            if (tooling == null || Boolean.FALSE.equals(tooling.getStatus())) {
-                throw new CheckedException("工装[" + entry.getKey() + "]不存在或已停用，寿命扣减失败");
-            }
-            // 首次查询与取得工装行锁之间可能有相同请求并发提交，锁后必须再次确认幂等账本。
-            existing = usageLedgerMapper.selectOne(new LambdaQueryWrapper<MdmToolingUsageLedgerEntity>()
-                    .eq(MdmToolingUsageLedgerEntity::getRequestId, requestId)
-                    .eq(MdmToolingUsageLedgerEntity::getToolingCode, entry.getKey()));
-            if (existing != null) {
-                if (existing.getUsage() == null || existing.getUsage().compareTo(entry.getValue()) != 0
-                        || !Objects.equals(existing.getBusinessType(), request.getBusinessType())
-                        || !Objects.equals(existing.getBusinessCode(), request.getBusinessCode())) {
-                    throw new CheckedException("同一寿命扣减请求号的业务或数量不一致，拒绝重复处理");
-                }
-                result.add(usageResult(entry.getKey(), entry.getValue(), existing.getAfterUsedLife(), true));
-                continue;
+            String code = entry.getKey();
+            var tooling = toolingMapper.selectOne(scopedTooling(tenant, factory, code).last("FOR UPDATE"));
+            if (tooling == null || !Boolean.TRUE.equals(tooling.getStatus())) {
+                throw new CheckedException("工装[" + code + "]不存在或已停用，寿命扣减失败");
             }
             BigDecimal before = Optional.ofNullable(tooling.getUsedLife()).orElse(BigDecimal.ZERO);
             BigDecimal after = before.add(entry.getValue());
             if (tooling.getDesignLife() != null && after.compareTo(tooling.getDesignLife()) > 0) {
-                throw new CheckedException("工装[" + entry.getKey() + "]寿命不足：剩余"
+                throw new CheckedException("工装[" + code + "]寿命不足：剩余"
                         + tooling.getDesignLife().subtract(before) + "，本次需扣减" + entry.getValue());
             }
             tooling.setUsedLife(after);
             if (toolingMapper.updateById(tooling) != 1) {
-                throw new CheckedException("工装[" + entry.getKey() + "]寿命更新失败");
+                throw new CheckedException("工装[" + code + "]寿命更新失败");
             }
             MdmToolingUsageLedgerEntity ledger = new MdmToolingUsageLedgerEntity();
+            ledger.setTenantId(tenant);
+            ledger.setFactoryCode(factory);
             ledger.setRequestId(requestId);
-            ledger.setBusinessType(request.getBusinessType().trim());
-            ledger.setBusinessCode(request.getBusinessCode().trim());
-            ledger.setToolingCode(entry.getKey());
+            ledger.setBusinessType(businessType);
+            ledger.setBusinessCode(businessCode);
+            ledger.setToolingCode(code);
             ledger.setUsage(entry.getValue());
             ledger.setBeforeUsedLife(before);
             ledger.setAfterUsedLife(after);
             ledger.setRemark(request.getRemark());
-            usageLedgerMapper.insert(ledger);
-            result.add(usageResult(entry.getKey(), entry.getValue(), after, false));
+            if (usageLedgerMapper.insert(ledger) != 1) {
+                throw new CheckedException("工装[" + code + "]扣减流水保存失败");
+            }
+            result.add(usageResult(ledger, tooling, false));
         }
         return result;
     }
 
-    private MdmToolingUsageResultDTO usageResult(String toolingCode, BigDecimal usage,
-                                                 BigDecimal usedLife, boolean duplicated) {
-        MdmToolingEntity tooling = requireTooling(toolingCode);
+    /** 锁内逐件比对原单、编码和精确用量，同号增删或替换明细均不可再次改账。 */
+    private List<MdmToolingUsageResultDTO> replayConsumption(List<MdmToolingUsageLedgerEntity> original,
+            Map<String, BigDecimal> expected, String businessType, String businessCode, Long tenant, String factory) {
+        Map<String, BigDecimal> remaining = new HashMap<>(expected);
+        List<MdmToolingUsageResultDTO> result = new ArrayList<>();
+        for (var ledger : original) {
+            BigDecimal amount = remaining.remove(ledger.getToolingCode());
+            if (amount == null || ledger.getUsage() == null || amount.compareTo(ledger.getUsage()) != 0
+                    || !Objects.equals(ledger.getBusinessType(), businessType)
+                    || !Objects.equals(ledger.getBusinessCode(), businessCode)) {
+                throw new CheckedException("同号原扣减与本次原单、工装或用量不一致");
+            }
+            var current = toolingMapper.selectOne(scopedTooling(tenant, factory, ledger.getToolingCode()));
+            result.add(usageResult(ledger, current, true));
+        }
+        if (!remaining.isEmpty()) {
+            throw new CheckedException("同号原扣减未包含本次新增工装");
+        }
+        return result;
+    }
+
+    private LambdaQueryWrapper<MdmToolingEntity> scopedTooling(Long tenant, String factory, String code) {
+        return new LambdaQueryWrapper<MdmToolingEntity>()
+                .eq(MdmToolingEntity::getTenantId, tenant)
+                .eq(MdmToolingEntity::getFactoryCode, factory)
+                .eq(MdmToolingEntity::getToolingCode, code);
+    }
+
+    /** 已用量取该笔流水的扣后快照；主档已删除时仍可重取原扣减，限额与预警留空。 */
+    private MdmToolingUsageResultDTO usageResult(MdmToolingUsageLedgerEntity ledger, MdmToolingEntity tooling,
+            boolean duplicated) {
         MdmToolingUsageResultDTO result = new MdmToolingUsageResultDTO();
-        result.setToolingCode(toolingCode);
-        result.setUsage(usage);
-        result.setUsedLife(usedLife);
-        BigDecimal remaining = tooling.getDesignLife() == null ? null : tooling.getDesignLife().subtract(usedLife);
-        result.setRemainingLife(remaining);
-        result.setWarning(remaining != null && tooling.getWarningRemainingLife() != null
-                && remaining.compareTo(tooling.getWarningRemainingLife()) <= 0);
+        result.setToolingCode(ledger.getToolingCode());
+        result.setUsage(ledger.getUsage());
+        result.setUsedLife(ledger.getAfterUsedLife());
         result.setDuplicated(duplicated);
+        if (tooling != null) {
+            BigDecimal remaining = tooling.getDesignLife() == null ? null
+                    : tooling.getDesignLife().subtract(ledger.getAfterUsedLife());
+            result.setRemainingLife(remaining);
+            result.setWarning(remaining != null && tooling.getWarningRemainingLife() != null
+                    && remaining.compareTo(tooling.getWarningRemainingLife()) <= 0);
+        }
         return result;
     }
 

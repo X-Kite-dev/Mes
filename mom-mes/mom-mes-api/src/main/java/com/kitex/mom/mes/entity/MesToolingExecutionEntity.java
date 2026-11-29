@@ -58,13 +58,13 @@ public class MesToolingExecutionEntity extends BaseEntity<MesToolingExecutionEnt
     private String status;
 
     /**
-     * 冻结计划寿命用量；JSON文本交付，避免终端小数精度丢失。
+     * 本派工冻结的寿命份额。零份额仍须领还实物，以十进制文本交付终端。
      */
     @JsonSerialize(using = ToStringSerializer.class)
     private BigDecimal plannedLifeUsage;
 
     /**
-     * 实际结算寿命用量；JSON文本交付，不用JavaScript浮点数推算。
+     * 完工实扣量。空表示尚未结算，零表示本派工已归还且无需扣账。
      */
     @JsonSerialize(using = ToStringSerializer.class)
     private BigDecimal actualLifeUsage;
@@ -95,9 +95,16 @@ public class MesToolingExecutionEntity extends BaseEntity<MesToolingExecutionEnt
     private LocalDateTime releaseTime;
 
     /**
-     * MDM寿命扣减原号；存在时不得按未使用工装重新领用。
+     * MDM 扣减原号。拆派固定实物可引用其他班次已承担的同一笔扣减。
      */
     private String lifeConsumptionRequestId;
+
+    /** 工序固定扣减的实际承担派工编码。变动用量或旧版未核回时为空。 */
+    private String fixedChargeArrangeCode;
+
+    /** 当前实名作业员可在这张已完工派工发起历史固定用量核账，仅供页面显示。 */
+    @TableField(exist = false)
+    private Boolean fixedReconciliationAvailable;
 
     /**
      * 实际所属工厂，持久化时由服务端组织上下文限定。

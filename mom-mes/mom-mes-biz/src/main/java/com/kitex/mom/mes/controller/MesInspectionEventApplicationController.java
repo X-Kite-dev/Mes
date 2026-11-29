@@ -30,6 +30,14 @@ public class MesInspectionEventApplicationController {
         return R.ok(query.applicationDetail(recordId, eventId));
     }
 
+    /** 按原事件及转换凭证号读取下一页库存转换。 */
+    @GetMapping("/{recordId}/applications/{eventId}/stock-effects")
+    @PreAuthorize("@pms.hasPermission('mesInspectionGenRecord:show')")
+    public R<MesInspectionEventApplicationQuery.StockPage> stockEffects(
+            @PathVariable Long recordId, @PathVariable Long eventId, @RequestParam(defaultValue = "0") long after) {
+        return R.ok(query.stockEffects(recordId, eventId, after));
+    }
+
     @GetMapping("/{recordId}/plan-overview")
     @PreAuthorize("@pms.hasPermission('mesInspectionGenRecord:show')")
     public R<MesInspectionEventApplicationQuery.PlanPage> planOverview(

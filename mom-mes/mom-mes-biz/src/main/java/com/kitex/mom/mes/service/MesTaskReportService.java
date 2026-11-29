@@ -33,12 +33,12 @@ public interface MesTaskReportService extends IService<MesTaskReportEntity> {
     void reportIntegration(MesTaskReportVO params);
 
     /**
-     * 仅供受控设备事件处理器调用，不能由普通前端伪造AUTO类型。
+     * 按设备原事件记产。新报工须携带设备编码和采集时间，时间不得早于派工实际开工。
      */
     void reportAuto(MesTaskReportVO params);
 
     /**
-     * 在派工行锁内重验实际工位和设备规则，避免事件选单到记产之间发生工位变更。
+     * 在派工行锁内重验采集时间、设备和实际工位，避免事件选单到记产之间发生归属变更。
      *
      * @param params 按原事件冻结的报工命令
      * @param rule 事件处理器在同一事务中锁定的设备规则

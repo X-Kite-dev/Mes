@@ -33,7 +33,7 @@ public class MesStartMaterialSourceVerifier {
 
     public boolean eligible(MesWarehouseFeedEntity feed) {
         return Boolean.FALSE.equals(feed.getIsLock()) && feed.getFeedNum() != null && feed.getUsedNum() != null
-                && feed.getFeedNum().compareTo(feed.getUsedNum()) > 0
+                && feed.effectiveFeedQuantity().compareTo(feed.getUsedNum()) > 0
                 && (feed.getMatValidEndDate() == null || !feed.getMatValidEndDate().isBefore(LocalDate.now()));
     }
 
@@ -44,7 +44,7 @@ public class MesStartMaterialSourceVerifier {
                 && Objects.equals(feed.getProduceTaskCode(), arrange.getProduceTaskCode()) && Objects.equals(feed.getArrangeCode(), arrange.getCode())
                 && "0".equals(feed.getDelFlag()) && feed.getIsLock() != null, "投料来源归属、质量锁定或效期不合格");
         require(feed.getFeedNum() != null && feed.getUsedNum() != null && feed.getUsedNum().signum() >= 0
-                && feed.getFeedNum().signum() > 0 && feed.getFeedNum().compareTo(feed.getUsedNum()) >= 0, "原投料总量或已用量未知、无余额或无效");
+                && feed.getFeedNum().signum() > 0 && feed.effectiveFeedQuantity().compareTo(feed.getUsedNum()) >= 0, "原投料总量或已用量未知、无余额或无效");
         require(!newlySelected || eligible(feed), "新增投料来源无余额、质量锁定或已过期");
         String requirement = feed.getRequirementMatCode();
         var route = MesTaskUtils.getCurrentProcess(task.getProcessRouteSnapshot(), arrange.getRouteCode(), arrange.getSourceRouteNodeCode());

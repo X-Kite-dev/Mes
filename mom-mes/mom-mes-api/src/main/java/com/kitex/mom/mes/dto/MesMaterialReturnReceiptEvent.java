@@ -38,9 +38,17 @@ public class MesMaterialReturnReceiptEvent {
     private Boolean finalReceipt;
     private String receiptStatus;
     private LocalDateTime receiptTime;
+    /** V2 冻结的退库通知原序列号。 */
+    private String expectedPieceBarcode;
+    /** 原仓储入库流水确认的实收单件码；未收或历史批量回执为空。 */
+    private String receivedPieceBarcode;
+    /** 对应已记账的 WMS 入库流水主键，按原文传输，零实收为空。 */
+    private String receivedPieceFlowId;
 
+    /** 按协议校验数量和来源；旧版回执保留原摘要，整件回执还冻结实际仓储流水。 */
     public String calculateFingerprint() {
-        if (!Integer.valueOf(1).equals(version) || eventId == null || eventId.isBlank()
+        boolean piece = Integer.valueOf(2).equals(version);
+        if ((!piece && !Integer.valueOf(1).equals(version)) || eventId == null || eventId.isBlank()
                 || returnRequestId == null || wmsNoticeId == null || factoryCode == null || factoryCode.isBlank()
                 || expectedQuantity == null || expectedQuantity.signum() <= 0
                 || receiptQuantity == null || receiptQuantity.signum() < 0
@@ -54,11 +62,29 @@ public class MesMaterialReturnReceiptEvent {
                 || shortageQuantity.compareTo(expectedQuantity.subtract(cumulativeReceivedQuantity)) != 0) {
             throw new CheckedException("生产退料实收事件数量不守恒");
         }
+        if (piece) {
+            boolean received = cumulativeReceivedQuantity.compareTo(BigDecimal.ONE) == 0;
+            if (expectedPieceBarcode == null || expectedPieceBarcode.isBlank() || expectedQuantity.compareTo(BigDecimal.ONE) != 0
+                    || receiptQuantity.compareTo(cumulativeReceivedQuantity) > 0
+                    || (!received && cumulativeReceivedQuantity.signum() != 0)
+                    || (receiptQuantity.signum() != 0 && receiptQuantity.compareTo(BigDecimal.ONE) != 0)
+                    || (received && (!Objects.equals(expectedPieceBarcode, receivedPieceBarcode)
+                    || receivedPieceFlowId == null || !receivedPieceFlowId.matches("[1-9][0-9]{0,18}")))
+                    || (!received && (receivedPieceBarcode != null || receivedPieceFlowId != null))) {
+                throw new CheckedException("单件退库实收量与原码、仓储入库流水不一致");
+            }
+        } else if (expectedPieceBarcode != null || receivedPieceBarcode != null || receivedPieceFlowId != null) {
+            throw new CheckedException("普通退料事件不能附加单件实收凭证");
+        }
         try {
-            String facts = JSONUtil.toJsonStr(Arrays.asList(version, eventId, returnRequestId, wmsNoticeId,
+            var values = new java.util.ArrayList<Object>(Arrays.asList(version, eventId, returnRequestId, wmsNoticeId,
                     wmsInBillId, wmsInBillNo, factoryCode, number(expectedQuantity), number(receiptQuantity),
                     number(cumulativeReceivedQuantity), number(shortageQuantity), number(overageQuantity),
                     finalReceipt, receiptStatus, receiptTime));
+            if (piece) {
+                values.addAll(Arrays.asList(expectedPieceBarcode, receivedPieceBarcode, receivedPieceFlowId));
+            }
+            String facts = JSONUtil.toJsonStr(values);
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                     .digest(facts.getBytes(StandardCharsets.UTF_8)));
         } catch (java.security.NoSuchAlgorithmException ex) {
@@ -84,10 +110,17 @@ public class MesMaterialReturnReceiptEvent {
         private String receiptStatus;
         private String readinessFeedbackStatus;
         private LocalDateTime acceptedTime;
+        /** 原仓储入库流水确认的实收单件码；未收或历史批量回执为空。 */
+        private String receivedPieceBarcode;
+        /** 对应已记账的 WMS 入库流水主键，按原文传输，零实收为空。 */
+        private String receivedPieceFlowId;
 
+        /** 对照原事件核对已受理的申请、来源、数量和实收实物。 */
         public boolean matches(MesMaterialReturnReceiptEvent event) {
             return event != null && Objects.equals(eventId, event.getEventId())
                     && Objects.equals(fingerprint, event.getFingerprint())
+                    && Objects.equals(receivedPieceBarcode, event.getReceivedPieceBarcode())
+                    && Objects.equals(receivedPieceFlowId, event.getReceivedPieceFlowId())
                     && Objects.equals(returnRequestId, event.getReturnRequestId())
                     && Objects.equals(wmsNoticeId, event.getWmsNoticeId())
                     && Objects.equals(factoryCode, event.getFactoryCode());

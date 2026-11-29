@@ -54,6 +54,7 @@ public class MesReportReverseRequestServiceImpl
     private final MesWarehouseLiveStockService liveStockService;
     private final MesWarehouseInoutService inoutService;
     private final MesReportMaterialConsumeService consumeService;
+    private final MesWarehouseFeedService feedService;
     private final MesWrapRecordService wrapRecordService;
     private final MesQualityStockProofMapper qualityStockProofMapper;
     private final MesInventoryQualityCaseMapper qualityCaseMapper;
@@ -62,6 +63,7 @@ public class MesReportReverseRequestServiceImpl
     private final MesPlanCompletionReopenEventService completionReopenEventService;
     private final MesActualFactoryAccessService factoryAccess;
     private final MesExecutionTaskLock taskLock;
+    private final MesInspectedCorrection inspectedCorrection;
     private final MesIdentifierBindingGroupService bindingGroups;
     private final MesIdentifierBindingService identifierBindings;
     private final MesIdentifierBindingInverseCoordinator bindingInverse;
@@ -122,6 +124,7 @@ public class MesReportReverseRequestServiceImpl
         return new MesReportReverseRequestDTO.Detail().setRequest(request)
                 .setEvidenceVersion(originalVersion)
                 .setFrozenNodeScopes(MesReportReverseNodeEvidence.frozenScopes(request))
+                .setReturnAllocations(inspectedCorrection.allocations(request))
                 .setCurrentEvidence(currentEvidence).setOperations(operations).setScopes(scopes);
     }
 
@@ -166,11 +169,19 @@ public class MesReportReverseRequestServiceImpl
             require(correctionQuantity != null && correctionQuantity.signum() > 0
                             && correctionQuantity.compareTo(effectiveBefore) < 0,
                     "部分纠正数量必须大于0且小于当前有效报工数量");
+            String blocker = MesFinalOutputQuantity.correctionBlocker(selected.wholeFinalOutput(), effectiveBefore, correctionQuantity);
+            require(blocker == null, blocker);
+            require(!selected.wholeFinalOutput() || !Boolean.TRUE.equals(command.getCreateReReportPermit())
+                            || correctionQuantity.compareTo(BigDecimal.ONE) >= 0,
+                    "纠正量不足一整件，请取消重报许可后提交");
         } else {
             require(command.getCorrectionQuantity() == null,
                     "完整冲销和同标识链式撤回不能混入部分纠正数量");
             require(!Boolean.TRUE.equals(command.getCreateReReportPermit()),
                     "完整冲销不生成聚合数量重报许可");
+        }
+        if (selected.inspected() != null) {
+            MesInspectedCorrection.validateAmount(selected.inspected(), correctionQuantity);
         }
         LocalDateTime now = LocalDateTime.now();
         MesReportReverseRequestEntity request = new MesReportReverseRequestEntity()
@@ -242,12 +253,25 @@ public class MesReportReverseRequestServiceImpl
         CorrectionEvidence current = correctionEvidence(request.getReportId(), factory, true,
                 StrUtil.blankToDefault(request.getCorrectionMode(), "SINGLE"),
                 MesReportReverseNodeEvidence.originalVersion(request));
-        if (!current.blockers().isEmpty() || !Objects.equals(current.fingerprint(), request.getEvidenceFingerprint())
+        // 旧版已受理的小数申请要能结束占用。当前整件规则不满足时返回失效回执。
+        List<String> approvalBlockers = new ArrayList<>(current.blockers());
+        if ("PARTIAL_QUANTITY".equals(current.mode()) && request.getCorrectionQuantity() != null) {
+            String blocker = MesFinalOutputQuantity.correctionBlocker(current.wholeFinalOutput(),
+                    effectiveQuantity(current.anchor().report()), request.getCorrectionQuantity());
+            if (blocker != null) {
+                approvalBlockers.add(blocker);
+            }
+            if (current.wholeFinalOutput() && Boolean.TRUE.equals(request.getCreateReReportPermit())
+                    && request.getCorrectionQuantity().compareTo(BigDecimal.ONE) < 0) {
+                approvalBlockers.add("原申请的重报许可不足一整件，请关闭重报许可后重新申请");
+            }
+        }
+        if (!approvalBlockers.isEmpty() || !Objects.equals(current.fingerprint(), request.getEvidenceFingerprint())
                 || !scopeMatches(request, current)) {
             fillReview(request, false, command, commandFingerprint, user, now);
             request.setStatus("STALE").setHandledTime(now)
-                    .setResultMessage("批准前事实已变化：" + (current.blockers().isEmpty()
-                            ? "冻结范围或指纹不一致" : String.join("；", current.blockers())));
+                    .setResultMessage("批准前事实已变化：" + (approvalBlockers.isEmpty()
+                            ? "冻结范围或指纹不一致" : String.join("；", approvalBlockers)));
             require(updateById(request), "冲销失效状态保存失败");
             deactivateScopes(request.getId());
             saveOperation(request, commandId, commandFingerprint, "MARK_STALE", "SUBMITTED", "STALE",
@@ -272,6 +296,9 @@ public class MesReportReverseRequestServiceImpl
             reverseCommand.setRequestId(childRequestId);
             reverseCommand.setReason(command.getReason().trim());
             reverseCommand.setCorrectionQuantity(request.getCorrectionQuantity());
+            if (current.inspected() != null) {
+                inspectedCorrection.allocate(step.report(), request.getId(), current.inspected(), request.getCorrectionQuantity());
+            }
             reverseService.reversePartial(reverseCommand, request.getId(), request.getEvidenceFingerprint());
             MesTaskReportEntity corrected = reportService.getById(step.report().getId());
             require(corrected != null && ReportStatusEnum.EFFECTIVE.name().equals(corrected.getStatus())
@@ -368,7 +395,35 @@ public class MesReportReverseRequestServiceImpl
         return request;
     }
 
-    private EvidenceSnapshot evidence(Long reportId, String factory, boolean lock) {
+    /** 批量核对本报告有效分配，预览指明首条错配原行；审批执行在原投料行锁内再次核对。 */
+    private void addFeedSourceBlocker(MesTaskReportEntity report, List<MesReportMaterialConsumeEntity> consumes,
+                                      List<String> blockers) {
+        var active = consumes.stream()
+                .filter(row -> ReportStatusEnum.EFFECTIVE.name().equals(row.getStatus()))
+                .toList();
+        if (active.isEmpty()) {
+            return;
+        }
+        var ids = active.stream().map(MesReportMaterialConsumeEntity::getFeedId)
+                .filter(Objects::nonNull).distinct().toList();
+        Map<Long, MesWarehouseFeedEntity> feeds = new HashMap<>();
+        if (!ids.isEmpty()) {
+            feedService.list(new LambdaQueryWrapper<MesWarehouseFeedEntity>()
+                    .eq(MesWarehouseFeedEntity::getTenantId, report.getTenantId())
+                    .eq(MesWarehouseFeedEntity::getFactoryCode, report.getFactoryCode())
+                    .in(MesWarehouseFeedEntity::getId, ids))
+                    .forEach(feed -> feeds.put(feed.getId(), feed));
+        }
+        for (var row : active) {
+            String issue = MesReportFeedCorrectionSource.issue(report, row, feeds.get(row.getFeedId()));
+            if (issue != null) {
+                blockers.add(issue);
+                return;
+            }
+        }
+    }
+
+    private EvidenceSnapshot evidence(Long reportId, String factory, boolean lock, boolean inspectPartial) {
         require(reportId != null, "请选择原报工记录");
         Long tenantId = TenantContextHolder.getTenantId();
         if (lock) {
@@ -382,6 +437,9 @@ public class MesReportReverseRequestServiceImpl
                 .eq(MesTaskReportEntity::getId, reportId).eq(MesTaskReportEntity::getTenantId, tenantId)
                 .eq(MesTaskReportEntity::getFactoryCode, factory).last(lock ? "FOR UPDATE" : ""), false);
         require(report != null, "当前租户和工厂下不存在该报工记录");
+        // 只按本次已锁定的原件和派工认定模式，旧申请复核仍沿原办理方式。
+        inspectPartial = inspectPartial && MesInspectedCorrection.pending(report)
+                && quantityMode(report, factory);
         MesIdentifierBindingInverseCoordinator.Evidence dynamic = bindingInverse.evidence(report, lock);
         if (dynamic == null) identifierBindings.assertLegacyCorrectionAllowed(report);
         MesTaskEntity task = taskService.getOne(new LambdaQueryWrapper<MesTaskEntity>()
@@ -411,6 +469,9 @@ public class MesReportReverseRequestServiceImpl
                 .last(lock ? "LIMIT 1001 FOR UPDATE" : "LIMIT 1001"));
         List<String> blockers = new ArrayList<>();
         if (dynamic != null) blockers.addAll(dynamic.blockers());
+        if (consumes.size() <= 1000) {
+            addFeedSourceBlocker(report, consumes, blockers);
+        }
         if (stocks.size() > 1000 || consumes.size() > 1000 || wraps.size() > 1000 || flows.size() > 2000) {
             blockers.add("报工关联事实超过安全取证上限，禁止截断冲销");
         }
@@ -426,8 +487,8 @@ public class MesReportReverseRequestServiceImpl
                 .map(MesTaskInWmsReceiptDetailEntity::getAllocatedQuantity)
                 .filter(Objects::nonNull).reduce(BigDecimal.ZERO, BigDecimal::add);
         if (reportInbound.signum() > 0) {
-            blockers.add("该报工已有成品入库分配数量" + reportInbound.stripTrailingZeros().toPlainString()
-                    + "，须先完成WMS成品入库红冲");
+            blockers.add("该报工仍有成品入库申请占用 " + reportInbound.stripTrailingZeros().toPlainString()
+                    + "，请在原通知核对登记和实收；已过账数量按原入库单办理红冲");
         }
         if (!ReportStatusEnum.EFFECTIVE.name().equals(report.getStatus())) {
             blockers.add("只有新版有效报工可申请冲销，当前状态=" + report.getStatus());
@@ -435,10 +496,10 @@ public class MesReportReverseRequestServiceImpl
         if (MesIdentifierRouteReturnCoordinator.ROUTE_RETURN.equals(report.getExecutionKind())) {
             blockers.add("该记录属于已批准的逐标识路线版本，不能脱离整段路线单独冲销；需重新申请下一路线版本复核执行");
         }
-        if (!QualityQuantityStatusEnum.NOT_REQUIRED.name().equals(report.getQualityQuantityStatus())) {
+        if (!inspectPartial && !QualityQuantityStatusEnum.NOT_REQUIRED.name().equals(report.getQualityQuantityStatus())) {
             blockers.add("该报工已进入质量数量判定，须先完成QMS判定逆向，不能直接冲销");
         }
-        if (qualityStockProofMapper.selectCount(new LambdaQueryWrapper<MesQualityStockProofEntity>()
+        if (!inspectPartial && qualityStockProofMapper.selectCount(new LambdaQueryWrapper<MesQualityStockProofEntity>()
                 .eq(MesQualityStockProofEntity::getSourceReportId, reportId)) > 0) {
             blockers.add("该报工已形成质量库存变更证据，须走质量逆向流程");
         }
@@ -463,6 +524,23 @@ public class MesReportReverseRequestServiceImpl
                 report.getEffectiveReportNum(), report.getCorrectedReportNum(), report.getLastCorrectionTime(),
                 report.getReportMode(), report.getTransferCode(), report.getQualityQuantityStatus(),
                 report.getQualityReleasedNum(), report.getQualityPendingNum(), report.getQualityRejectedNum()));
+        if (inspectPartial) {
+            facts.put("inspectionEvidence", report.getQualityEvidenceFingerprint());
+            facts.put("pendingStock", stocks.stream().map(item -> Arrays.asList(item.getId(), item.getMatCode(),
+                    item.getMatUnit(), item.getDispositionHoldId())).toList());
+            if (stocks.stream().anyMatch(item -> item.getDispositionHoldId() != null)) {
+                blockers.add("原报工库存已由质量处置保全，请先核对原处置申请");
+            }
+            BigDecimal pendingStock = stocks.stream()
+                    .filter(item -> "PENDING".equals(item.getInspectionStatus()) || "PARTIAL".equals(item.getInspectionStatus()))
+                    .filter(item -> Objects.equals(report.getMatCode(), item.getMatCode())
+                            && Objects.equals(report.getReportUnit(), item.getMatUnit()))
+                    .map(MesWarehouseLiveStockEntity::getNum).filter(Objects::nonNull)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add);
+            if (report.getQualityPendingNum() == null || pendingStock.compareTo(report.getQualityPendingNum()) != 0) {
+                blockers.add("原报工待判量与同物料、同单位的待判库存未核平");
+            }
+        }
         facts.put("taskInbound", Arrays.asList(task.getId(), task.getCode(), task.getInStockNum(),
                 task.getUnInStockNum(), trackedInbound));
         facts.put("inboundAllocations", inboundDetails.stream().limit(10000)
@@ -482,7 +560,29 @@ public class MesReportReverseRequestServiceImpl
         // 仅真实动态分支扩展取证。旧NONE JSON和摘要字节不变，不能追加空字段使待审申请失效。
         if (dynamic != null) facts.put("identifierBindingReverse", dynamic.facts());
         String json = JSONUtil.toJsonStr(facts);
-        return new EvidenceSnapshot(report, blockers, hash(json), json, dynamic, wraps);
+        return new EvidenceSnapshot(report, blockers, hash(json), json, dynamic, wraps, task, inspectPartial);
+    }
+
+    /** 优先采用报工原模式，仅在老报工缺少该字段时读取同组织的原派工。 */
+    private boolean quantityMode(MesTaskReportEntity report, String factory) {
+        try {
+            ReportModeEnum mode;
+            if (StrUtil.isNotBlank(report.getReportMode())) {
+                mode = ReportModeEnum.fromCode(report.getReportMode());
+            } else {
+                MesTaskArrangeEntity arrange = arrangeService.getOne(new LambdaQueryWrapper<MesTaskArrangeEntity>()
+                        .eq(MesTaskArrangeEntity::getTenantId, report.getTenantId())
+                        .eq(MesTaskArrangeEntity::getFactoryCode, factory)
+                        .eq(MesTaskArrangeEntity::getCode, report.getArrangeCode()));
+                if (arrange == null) {
+                    return false;
+                }
+                mode = MesReportPackagingCorrection.mode(report, arrange);
+            }
+            return mode == ReportModeEnum.QUANTITY || mode == ReportModeEnum.PACKAGE_QUANTITY;
+        } catch (IllegalArgumentException unknownMode) {
+            return false;
+        }
     }
 
     /**
@@ -501,10 +601,15 @@ public class MesReportReverseRequestServiceImpl
      */
     private CorrectionEvidence correctionEvidence(Long reportId, String factory, boolean lock,
                                                   String requestedMode, String originalVersion) {
-        EvidenceSnapshot anchor = evidence(reportId, factory, lock);
-        ChainPlan plan = chainPlan(anchor.report(), factory, originalVersion);
         String normalized = normalizeCorrectionMode(requestedMode, true);
-        String mode = normalized == null
+        boolean considerSignedReturns = "PARTIAL_QUANTITY".equals(normalized)
+                || normalized == null && originalVersion == null;
+        EvidenceSnapshot anchor = evidence(reportId, factory, lock, considerSignedReturns);
+        boolean inspectPartial = anchor.inspectPartial();
+        ChainPlan plan = chainPlan(anchor.report(), factory, originalVersion);
+        boolean whole = MesFinalOutputQuantity.wholeRequired(anchor.task(), plan.anchor().processLast(),
+                plan.anchor().arrange().getLastRoute());
+        String mode = inspectPartial ? "PARTIAL_QUANTITY" : normalized == null
                 ? (plan.downstream().isEmpty() ? "SINGLE" : "IDENTIFIER_CHAIN") : normalized;
         List<String> blockers = new ArrayList<>();
         List<ChainCandidate> selectedCandidates;
@@ -523,16 +628,17 @@ public class MesReportReverseRequestServiceImpl
                         + "笔有效下游报工，单笔纠正会破坏工序链；须先纠正真实下游范围");
             }
             if ("PARTIAL_QUANTITY".equals(mode)) {
-                appendPartialCorrectionBlockers(anchor, plan.anchor().arrange(), blockers);
+                appendPartialCorrectionBlockers(anchor, plan.anchor().arrange(), whole, blockers);
             }
         }
         blockers.addAll(plan.blockers());
         List<ChainStep> steps = new ArrayList<>();
         for (ChainCandidate candidate : selectedCandidates) {
             EvidenceSnapshot snapshot = Objects.equals(candidate.report().getId(), anchor.report().getId())
-                    ? anchor : evidence(candidate.report().getId(), factory, lock);
+                    ? anchor : evidence(candidate.report().getId(), factory, lock, false);
+            String routeLabel = StrUtil.blankToDefault(candidate.arrange().getRouteName(), candidate.arrange().getRouteCode());
             blockers.addAll(snapshot.blockers().stream()
-                    .map(message -> "工序[" + candidate.arrange().getRouteName() + "]：" + message).toList());
+                    .map(message -> "工序[" + routeLabel + "]：" + message).toList());
             steps.add(new ChainStep(snapshot.report(), candidate.arrange(), candidate.depth(), snapshot));
         }
         Set<Long> coveredReports = steps.stream().map(step -> step.report().getId())
@@ -584,15 +690,33 @@ public class MesReportReverseRequestServiceImpl
                 return scopeSnapshot;
             }).toList());
         }
+        MesInspectedCorrection.Basis inspected = null;
+        if (inspectPartial) {
+            try {
+                inspected = inspectedCorrection.capture(anchor.report(), plan.anchor().arrange(), lock);
+                facts.put("inspectedReturnBasis", MesInspectedCorrection.frozen(inspected));
+                if (whole && effectiveQuantity(anchor.report()).stripTrailingZeros().scale() > 0) {
+                    blockers.add("整件签收无法抵消原报工的小数尾量，请先核对原含检报工及实物");
+                }
+                if (inspected.limit() < 1 || effectiveQuantity(anchor.report()).compareTo(BigDecimal.ONE) <= 0) {
+                    blockers.add("没有各检验阶段均已签收且仍可部分核减的整件");
+                }
+            } catch (CheckedException unavailable) {
+                if (lock && unavailable instanceof MesInspectedCorrection.Unavailable) {
+                    throw unavailable;
+                }
+                blockers.add(unavailable.getMessage());
+            }
+        }
         String json = JSONUtil.toJsonStr(facts);
-        require(!(bindingChain || plan.nodeEvidence()) || json.getBytes(StandardCharsets.UTF_8).length <= 16 * 1024 * 1024,
+        require(!(bindingChain || plan.nodeEvidence() || inspectPartial) || json.getBytes(StandardCharsets.UTF_8).length <= 16 * 1024 * 1024,
                 "完整批准事实超过16MiB核对上限，禁止截断；请治理历史并人工核定范围");
-        return new CorrectionEvidence(anchor, mode, List.copyOf(steps), List.copyOf(blockers), hash(json), json);
+        return new CorrectionEvidence(anchor, mode, List.copyOf(steps), List.copyOf(blockers), hash(json), json, inspected, whole);
     }
 
     /** 按本次取证读取的同一组箱内明细核对有效量，预览和批准不再另查一份可能变化的明细。 */
     private void appendPartialCorrectionBlockers(EvidenceSnapshot evidence, MesTaskArrangeEntity arrange,
-                                                 List<String> blockers) {
+                                                 boolean whole, List<String> blockers) {
         MesTaskReportEntity report = evidence.report();
         if (report.getEffectiveReportNum() == null || report.getCorrectedReportNum() == null) {
             blockers.add("历史报工未冻结有效数量和累计纠正谱系，禁止按输入数量猜测部分冲减");
@@ -600,6 +724,8 @@ public class MesReportReverseRequestServiceImpl
         }
         if (report.getEffectiveReportNum().signum() <= 0) {
             blockers.add("当前没有可纠正的有效报工数量");
+        } else if (whole && report.getEffectiveReportNum().compareTo(BigDecimal.ONE) <= 0) {
+            blockers.add("本笔有效量不超过一件，部分纠正后无法保留整件，请核对完整冲销条件");
         }
         ReportModeEnum mode;
         try {
@@ -710,7 +836,7 @@ public class MesReportReverseRequestServiceImpl
             blockers.add("逐标识链式撤回缺少规范生产标识");
         }
 
-        ChainCandidate anchor = new ChainCandidate(anchorReport, anchorArrange, 0);
+        ChainCandidate anchor = new ChainCandidate(anchorReport, anchorArrange, 0, anchorTask.getLastRoute());
         if (depth.isEmpty()) {
             return new ChainPlan(anchor, List.of(), supported, blockers, nodeEvidence, executionNodes);
         }
@@ -823,7 +949,7 @@ public class MesReportReverseRequestServiceImpl
                     .filter(item -> Objects.equals(item.getCode(), report.getProduceTaskCode())).findFirst().orElse(null);
             downstream.add(new ChainCandidate(report, arrange,
                     task == null ? Integer.MAX_VALUE : depth.getOrDefault(
-                            nodeEvidence ? task.getCode() : task.getRouteCode(), Integer.MAX_VALUE)));
+                            nodeEvidence ? task.getCode() : task.getRouteCode(), Integer.MAX_VALUE), task == null ? null : task.getLastRoute()));
         }
         Comparator<ChainCandidate> order = Comparator.comparingInt(ChainCandidate::depth).reversed();
         if (!nodeEvidence) {
@@ -894,15 +1020,38 @@ public class MesReportReverseRequestServiceImpl
                                                            MesReportReverseRequestEntity active,
                                                            List<String> blockers) {
         MesTaskReportEntity report = selected.anchor().report();
-        boolean supported = report.getEffectiveReportNum() != null && report.getCorrectedReportNum() != null;
+        // 链式撤回按下游到上游排列，模式必须取锚点派工，不能取列表首行。
+        MesTaskArrangeEntity arrange = selected.steps().get(selected.steps().size() - 1).arrange();
+        ReportModeEnum mode = null;
         try {
-            ReportModeEnum mode = MesReportPackagingCorrection.mode(report, selected.steps().get(0).arrange());
-            supported = supported && (mode == ReportModeEnum.QUANTITY || mode == ReportModeEnum.PACKAGE_QUANTITY);
-        } catch (Exception exception) {
-            supported = false;
+            mode = MesReportPackagingCorrection.mode(report, arrange);
+        } catch (IllegalArgumentException ignored) {
+            // 历史派工的模式不可识别时，仅保留原单核对入口。
+        }
+        boolean supported = report.getEffectiveReportNum() != null && report.getCorrectedReportNum() != null
+                && (mode == ReportModeEnum.QUANTITY || mode == ReportModeEnum.PACKAGE_QUANTITY);
+        List<String> partialBlockers = new ArrayList<>();
+        appendPartialCorrectionBlockers(selected.anchor(), arrange, selected.wholeFinalOutput(), partialBlockers);
+        boolean partialAvailable = supported && active == null && blockers.isEmpty()
+                && selected.steps().size() == 1 && partialBlockers.isEmpty();
+        String partialMessage = "本笔报工当前不能部分纠正";
+        if (partialAvailable) {
+            partialMessage = selected.inspected() == null ? "纠正数量须大于零且小于当前有效数量"
+                    : "各检验阶段共同可核减 " + selected.inspected().limit() + " 件，须小于当前有效报工量";
+            if (selected.wholeFinalOutput()) {
+                partialMessage += "，纠正后须保留整件";
+            }
+        } else if (!partialBlockers.isEmpty()) {
+            partialMessage = partialBlockers.get(0);
         }
         BigDecimal effective = effectiveQuantity(report);
+        var output = MesBoxReportSources.currentReport(report);
         return new MesReportReverseRequestDTO.Evidence().setReport(report)
+                .setOutputBalance(output)
+                .setPackingBalance(MesReportPackagingCorrection.currentPacking(report, selected.anchor().wraps(), mode,
+                        output.effective()))
+                .setTaskId(selected.anchor().task().getId().toString())
+                .setArrangeId(arrange.getId().toString())
                 .setCorrectionMode(selected.mode())
                 .setChainReports(selected.steps().stream().map(step -> new MesReportReverseRequestDTO.ChainReport()
                         .setReportId(step.report().getId()).setArrangeCode(step.report().getArrangeCode())
@@ -915,11 +1064,11 @@ public class MesReportReverseRequestServiceImpl
                 .setEvidenceFingerprint(selected.fingerprint()).setEligible(blockers.isEmpty())
                 .setBlockers(blockers).setActiveRequest(active)
                 .setEffectiveQuantity(effective)
-                .setMaxPartialCorrectionQuantity(supported ? effective : BigDecimal.ZERO)
+                .setWholeFinalOutput(selected.wholeFinalOutput())
+                .setInspectedReturnLimit(selected.inspected() == null ? null : selected.inspected().limit())
+                .setMaxPartialCorrectionQuantity(partialAvailable ? effective : BigDecimal.ZERO)
                 .setPartialCorrectionSupported(supported)
-                .setPartialCorrectionMessage(supported
-                        ? "允许申请小于当前有效数量的部分纠正；包装数量报工须先拆箱"
-                        : "当前记录不是带有效数量谱系的数量/包装数量报工");
+                .setPartialCorrectionMessage(partialMessage);
     }
 
     /**
@@ -1040,10 +1189,10 @@ public class MesReportReverseRequestServiceImpl
 
     private record EvidenceSnapshot(MesTaskReportEntity report, List<String> blockers,
                                     String fingerprint, String json,
-                                    MesIdentifierBindingInverseCoordinator.Evidence dynamic, List<MesWrapRecordEntity> wraps) {
+                                    MesIdentifierBindingInverseCoordinator.Evidence dynamic, List<MesWrapRecordEntity> wraps, MesTaskEntity task, boolean inspectPartial) {
     }
 
-    private record ChainCandidate(MesTaskReportEntity report, MesTaskArrangeEntity arrange, int depth) {
+    private record ChainCandidate(MesTaskReportEntity report, MesTaskArrangeEntity arrange, int depth, Boolean processLast) {
     }
 
     private record ChainPlan(ChainCandidate anchor, List<ChainCandidate> downstream,
@@ -1061,7 +1210,8 @@ public class MesReportReverseRequestServiceImpl
     }
 
     private record CorrectionEvidence(EvidenceSnapshot anchor, String mode, List<ChainStep> steps,
-                                      List<String> blockers, String fingerprint, String json) {
+                                      List<String> blockers, String fingerprint, String json, MesInspectedCorrection.Basis inspected,
+                                      boolean wholeFinalOutput) {
         private List<Long> reportIds() {
             return steps.stream().map(step -> step.report().getId()).toList();
         }

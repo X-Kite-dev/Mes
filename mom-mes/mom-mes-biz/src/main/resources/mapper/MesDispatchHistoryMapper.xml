@@ -36,4 +36,199 @@
     <select id="total" resultType="long" useCache="false">
         SELECT COUNT(*) FROM mom_mes.mes_task_arrange a WHERE <include refid="filter"/>
     </select>
+	<select id="uniqueReportSource" resultType="boolean" useCache="false">
+		SELECT
+			(SELECT COUNT(*) FROM mom_mes.mes_task
+			 WHERE tenant_id = #{a.tenantId} AND factory_code = #{a.factoryCode} AND del_flag = '0'
+			   AND code = #{a.taskCode}) = 1
+			AND (SELECT COUNT(*) FROM mom_mes.mes_produce_task
+				 WHERE tenant_id = #{a.tenantId} AND factory_code = #{a.factoryCode} AND del_flag = '0'
+				   AND task_code = #{a.taskCode} AND code = #{a.produceTaskCode}) = 1
+			AND (SELECT COUNT(*) FROM mom_mes.mes_task_arrange
+				 WHERE tenant_id = #{a.tenantId} AND factory_code = #{a.factoryCode} AND del_flag = '0'
+				   AND task_code = #{a.taskCode} AND produce_task_code = #{a.produceTaskCode} AND code = #{a.code}) = 1
+	</select>
+	<!-- 每条主报工只出现一次。已冲销量以最终状态为准；部分纠正必须与原量守恒。
+	     历史有效报工未写有效量、也没有纠正时，沿用末序来源核定的原量口径。 -->
+	<sql id="dispatchReportScope">
+		FROM mom_mes.mes_task_report r
+		WHERE r.tenant_id = #{a.tenantId} AND r.factory_code = #{a.factoryCode} AND r.del_flag = '0'
+			AND r.task_code = #{a.taskCode} AND r.produce_task_code = #{a.produceTaskCode}
+			AND r.arrange_code = #{a.code}
+	</sql>
+	<sql id="dispatchReportQuantities">
+		COALESCE(NULLIF(btrim(r.execution_kind), ''), 'NORMAL') AS kind,
+		CASE WHEN r.report_num &gt;= 0 THEN r.report_num END AS original,
+		CASE
+			WHEN r.status = 'REVERSED' THEN 0
+			WHEN r.status = 'EFFECTIVE' AND r.report_num &gt;= 0 THEN
+				CASE
+					WHEN r.effective_report_num IS NULL AND COALESCE(r.corrected_report_num, 0) = 0 THEN r.report_num
+					WHEN r.effective_report_num BETWEEN 0 AND r.report_num AND
+						(r.corrected_report_num = r.report_num - r.effective_report_num OR
+						 (r.corrected_report_num IS NULL AND r.effective_report_num = r.report_num))
+						THEN r.effective_report_num
+				END
+		END AS effective
+	</sql>
+	<!-- 免检报工按纠正后的有效量放行。需检报工必须核平三个质量分量；重新过站没有第二份产出。 -->
+	<sql id="dispatchQualityAmounts">
+		WITH reports AS (
+			SELECT r.id, r.mat_code, r.report_unit, r.status, r.quality_quantity_status,
+				r.effective_report_num IS NULL AND COALESCE(r.corrected_report_num,0)=0 AS legacy_quantity,
+				r.quality_released_num, r.quality_pending_num, r.quality_rejected_num, r.quality_sync_time,
+				r.transfer_code, r.worker_name, r.worker_code, r.report_time, r.report_mode, r.type,
+				r.reverse_time, r.last_correction_time, r.reverse_reason,
+				NULLIF(btrim(r.mat_code),'') IS NOT NULL AND NULLIF(btrim(r.report_unit),'') IS NOT NULL AS measured,
+				<include refid="dispatchReportQuantities"/>
+			<include refid="dispatchReportScope"/>
+		), quantities AS (
+			SELECT reports.*, CASE
+				WHEN kind &lt;&gt; 'NORMAL' OR effective IS NULL OR original IS NULL OR NOT measured THEN false
+				WHEN status='REVERSED' THEN true
+				WHEN quality_quantity_status='NOT_REQUIRED' THEN
+					COALESCE(quality_pending_num,0)=0 AND COALESCE(quality_rejected_num,0)=0
+					AND (quality_released_num IS NULL OR quality_released_num IN (original,effective)
+						OR (legacy_quantity AND quality_released_num=0))
+				WHEN quality_released_num &gt;= 0 AND quality_pending_num &gt;= 0 AND quality_rejected_num &gt;= 0
+					AND effective=quality_released_num+quality_pending_num+quality_rejected_num THEN
+					CASE quality_quantity_status
+						WHEN 'PENDING' THEN quality_pending_num=effective
+						WHEN 'RELEASED' THEN quality_released_num=effective
+						WHEN 'REJECTED' THEN quality_rejected_num=effective
+						WHEN 'PARTIAL' THEN (quality_released_num&gt;0)::integer
+							+(quality_pending_num&gt;0)::integer+(quality_rejected_num&gt;0)::integer &gt;= 2
+						ELSE false
+					END
+				ELSE false END AS quality_known
+			FROM reports
+		), balances AS (
+			SELECT quantities.*,
+				CASE WHEN quality_known THEN CASE WHEN status='REVERSED' THEN 0
+					WHEN quality_quantity_status='NOT_REQUIRED' THEN effective ELSE quality_released_num END END AS released,
+				CASE WHEN quality_known THEN CASE WHEN status='REVERSED' OR quality_quantity_status='NOT_REQUIRED'
+					THEN 0 ELSE quality_pending_num END END AS pending,
+				CASE WHEN quality_known THEN CASE WHEN status='REVERSED' OR quality_quantity_status='NOT_REQUIRED'
+					THEN 0 ELSE quality_rejected_num END END AS rejected
+			FROM quantities
+		)
+	</sql>
+	<select id="reportTotals" resultType="com.kitex.mom.mes.dto.MesDispatchReportOutputDTO$Summary" useCache="false">
+		<include refid="dispatchQualityAmounts"/>
+		SELECT mat_code AS material_code, report_unit AS unit, kind, COUNT(*) AS count,
+			CASE WHEN COUNT(original) = COUNT(*) AND BOOL_AND(measured)
+				THEN SUM(original)::text END AS original_quantity,
+			CASE WHEN COUNT(original - effective) = COUNT(*) AND BOOL_AND(measured)
+				THEN SUM(original - effective)::text END AS deducted_quantity,
+			CASE WHEN COUNT(effective) = COUNT(*) AND BOOL_AND(measured)
+				THEN SUM(effective)::text END AS effective_quantity,
+			CASE WHEN BOOL_AND(quality_known) THEN SUM(released)::text END AS released_quantity,
+			CASE WHEN BOOL_AND(quality_known) THEN SUM(pending)::text END AS pending_quantity,
+			CASE WHEN BOOL_AND(quality_known) THEN SUM(rejected)::text END AS rejected_quantity
+		FROM balances
+		GROUP BY mat_code, report_unit, kind
+		ORDER BY mat_code, report_unit, kind
+	</select>
+	<select id="reportPage" resultType="com.kitex.mom.mes.dto.MesDispatchReportOutputDTO$Entry" useCache="false">
+		<include refid="dispatchQualityAmounts"/>
+		SELECT id::text AS id, transfer_code AS identifier, COALESCE(NULLIF(worker_name, ''), worker_code) AS worker,
+			report_time::text AS reported_at, report_mode AS mode, type AS channel, mat_code AS material_code,
+			report_unit AS unit, kind, status,
+			original::text AS original_quantity, (original - effective)::text AS deducted_quantity,
+			effective::text AS effective_quantity, COALESCE(reverse_time, last_correction_time)::text AS correction_time,
+			reverse_reason, quality_quantity_status AS quality_status, released::text AS released_quantity,
+			pending::text AS pending_quantity, rejected::text AS rejected_quantity, quality_sync_time::text AS quality_synced_at
+		FROM balances
+		ORDER BY report_time DESC NULLS LAST, balances.id DESC
+		LIMIT #{limit} OFFSET #{offset}
+	</select>
+	<!-- 当前报工与分页行使用同一组来源和余额字段，翻页时仍可对照入口报工。 -->
+	<sql id="inspectionReportFields">
+		r.id, r.tenant_id, r.factory_code, r.task_code, r.produce_task_code, r.arrange_code,
+		r.mat_code, r.report_unit, r.report_time,
+		r.execution_kind, r.status, r.report_num, r.effective_report_num, r.corrected_report_num,
+		r.quality_quantity_status, r.quality_released_num, r.quality_pending_num, r.quality_rejected_num,
+		r.quality_task_ids, r.quality_evidence_snapshot, r.quality_evidence_fingerprint
+	</sql>
+	<select id="reportQualitySource" resultType="com.kitex.mom.mes.entity.MesTaskReportEntity" useCache="false">
+		SELECT <include refid="inspectionReportFields"/>
+		<include refid="dispatchReportScope"/>
+		AND r.id=#{reportId}
+	</select>
+	<select id="scopedQualityRecords" resultType="com.kitex.mom.mes.entity.MesInspectionGenRecordEntity" useCache="false">
+		SELECT id, inspection_id, inspection_type, source_request_id
+		FROM mom_mes.mes_inspection_gen_record
+		WHERE tenant_id=#{tenant} AND factory_code=#{factory} AND task_code=#{taskCode}
+			AND produce_task_code=#{operationCode} AND del_flag='0' AND gen_flag='1'
+			AND id IN <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+	</select>
+	<!-- 从原任务号生成整数边界表达式，只筛候选。历史缺指纹或仅任务号相同不能证明是同次报检。 -->
+	<select id="inspectionOrigins" resultType="com.kitex.mom.mes.entity.MesInspectionGenRecordEntity" useCache="false">
+		SELECT id, tenant_id, factory_code, task_code, produce_task_code, inspection_id, inspection_type, source_request_id
+		FROM mom_mes.mes_inspection_gen_record
+		WHERE tenant_id = #{tenant} AND factory_code = #{factory} AND inspection_id = #{inspectionId}
+		  AND del_flag = '0' AND gen_flag = '1'
+		ORDER BY id
+		LIMIT 2
+	</select>
+	<sql id="inspectionOperationReports">
+		SELECT <include refid="inspectionReportFields"/>
+		<include refid="inspectionOperationScope"/>
+	</sql>
+	<sql id="inspectionOperationScope">
+		FROM mom_mes.mes_task_report r
+		WHERE r.tenant_id = #{a.tenantId} AND r.factory_code = #{a.factoryCode} AND r.del_flag = '0'
+		  AND r.task_code = #{a.taskCode} AND r.produce_task_code = #{a.produceTaskCode}
+	</sql>
+	<!-- 先按报工分页，再读取唯一原派工的班次。缺少派工或归属有歧义的历史报工仍可核查数量。 -->
+	<sql id="inspectionCandidatePage">
+		SELECT page.*, shift.shift_code, shift.shift_name
+		FROM (
+			<include refid="inspectionOperationReports"/>
+			  AND r.id &gt; #{after} AND r.quality_task_ids ~ #{idPattern}
+			ORDER BY r.id
+			LIMIT #{limit}
+		) page
+		<include refid="inspectionDispatchShift"/>
+		ORDER BY page.id
+	</sql>
+	<sql id="inspectionDispatchShift">
+		LEFT JOIN LATERAL (
+			SELECT MAX(a.shift_code) AS shift_code, MAX(a.shift_name) AS shift_name
+			FROM mom_mes.mes_task_arrange a
+			WHERE a.tenant_id = page.tenant_id AND a.factory_code = page.factory_code
+			  AND a.task_code = page.task_code AND a.produce_task_code = page.produce_task_code
+			  AND a.code = page.arrange_code AND a.del_flag = '0'
+			HAVING COUNT(*) = 1
+		) shift ON TRUE
+	</sql>
+	<!-- 先查本次报检的全量范围。优先有效报工，同码重报可区分有效原件与已冲销旧行。 -->
+	<select id="inspectionPieceReports" resultType="com.kitex.mom.mes.mapper.MesDispatchHistoryMapper$InspectionCandidate" useCache="false">
+		SELECT page.*, shift.shift_code, shift.shift_name
+		FROM (
+			SELECT <include refid="inspectionReportFields"/>,
+			       r.request_id, r.report_mode, r.transfer_code, r.submitted_identifier,
+			       r.identifier_resolution_snapshot, r.identifier_binding_snapshot,
+			       bool_and(r.transfer_code IS NOT DISTINCT FROM #{identifier}) OVER () AS canonical_match_only
+			<include refid="inspectionOperationScope"/>
+			  AND r.quality_task_ids ~ #{idPattern}
+			  AND r.report_mode IN ('ONE_CODE', 'PACKAGE_ONE_CODE')
+			  AND (r.transfer_code = #{identifier} OR r.submitted_identifier = #{identifier})
+			  AND (r.execution_kind IS NULL OR r.execution_kind IN ('', 'NORMAL'))
+			ORDER BY CASE WHEN r.status = 'REVERSED' THEN 1 ELSE 0 END, r.id
+			LIMIT 2
+		) page
+		<include refid="inspectionDispatchShift"/>
+		ORDER BY CASE WHEN page.status = 'REVERSED' THEN 1 ELSE 0 END, page.id
+	</select>
+	<select id="inspectionReports" resultType="com.kitex.mom.mes.mapper.MesDispatchHistoryMapper$InspectionCandidate" useCache="false">
+		<include refid="inspectionCandidatePage"/>
+	</select>
+	<select id="inspectionTaskCandidates" resultType="com.kitex.mom.mes.mapper.MesDispatchHistoryMapper$InspectionCandidate" useCache="false">
+		<include refid="inspectionCandidatePage"/>
+	</select>
+	<select id="inspectionTaskReport" resultType="com.kitex.mom.mes.entity.MesTaskReportEntity" useCache="false">
+		<include refid="inspectionOperationReports"/>
+		  AND r.id = #{reportId}
+	</select>
 </mapper>

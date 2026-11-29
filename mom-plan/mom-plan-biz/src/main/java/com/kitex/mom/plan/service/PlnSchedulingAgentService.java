@@ -4,6 +4,7 @@ import com.kitex.mom.plan.agent.dto.PlanProductionScheduleCommitmentDTO;
 import com.kitex.mom.plan.dto.PlanSchedulingAgentDTO;
 import com.kitex.mom.plan.dto.PlnApsDecisionDTO;
 import com.kitex.mom.plan.dto.PlnSchedulingScenarioRunDTO;
+import com.kitex.mom.plan.entity.PlnApsA3ApprovalEntity;
 
 /**
  * 智能排产 Agent 的受控业务入口。
@@ -65,4 +66,13 @@ public interface PlnSchedulingAgentService {
      * 在重新校验正式计划与执行事实后发布已选候选。
      */
     PlanSchedulingAgentDTO.PublishReceipt publish(PlanSchedulingAgentDTO.PublishCommand command);
+
+    /**
+     * 读取已消费审批的实际发布回执。原情景、审批载荷和 MES 下达指纹须一致。
+     *
+     * @param approval 当前租户和工厂内已核验的原审批
+     * @param publicationFingerprint 原下达单冻结的发布指纹
+     * @return 原发布时间、操作人、情景及选中的候选
+     */
+    PlanSchedulingAgentDTO.PublishReceipt readPublished(PlnApsA3ApprovalEntity approval, String publicationFingerprint);
 }

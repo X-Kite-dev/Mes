@@ -6,6 +6,7 @@ import com.kitex.common.core.entity.SearchPage;
 import com.kitex.mom.mdm.dto.MdmFactoryPlanningPolicyDTO;
 import com.kitex.mom.plan.dto.PlnApsCaseCommand;
 import com.kitex.mom.plan.dto.PlnApsCaseDTO;
+import com.kitex.mom.plan.dto.PlnApsMesDispatchDTO;
 import com.kitex.mom.plan.dto.PlnFormalPlanContractDTO;
 import com.kitex.mom.plan.entity.PlnApsCaseEntity;
 
@@ -25,6 +26,12 @@ public interface PlnApsCaseService extends IService<PlnApsCaseEntity> {
      * 查询当前工厂内的案件详情。
      */
     PlnApsCaseDTO detail(Long caseId);
+
+    /** 按一种原号核对唯一的下达来源，要求实名工厂读权限；未找到和归属歧义分别提示。 */
+    PlnApsMesDispatchDTO.Origin findDispatchOrigin(String publishRequestId, Long outboxId);
+
+    /** 在当前授权工厂按案件的正式情景、选案及发布记录找到唯一 MES 下达单，历史归属不清时拒绝代选。 */
+    PlnApsMesDispatchDTO.Origin findCurrentDispatchOrigin(Long caseId);
 
     /**
      * 分页查询当前工厂案件。

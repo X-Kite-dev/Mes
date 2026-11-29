@@ -36,6 +36,10 @@ public class MesReportCommandReceiptDTO {
     @Schema(description = "报工当前有效状态")
     private String currentReportStatus;
 
+    /** 查询时原报工尚有效的数量，单位同原报工；历史未记录或原报工不可读时为空。 */
+    @Schema(description = "当前有效报工数量，原报工单位的十进制文本")
+    private String currentEffectiveQuantity;
+
     /**
      * 首次成功冻结的结果JSON。
      */

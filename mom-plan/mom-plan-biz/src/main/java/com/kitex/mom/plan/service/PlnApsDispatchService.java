@@ -22,6 +22,9 @@ public interface PlnApsDispatchService extends IService<PlnApsMesDispatchOutboxE
      */
     PlnApsMesDispatchDTO.DispatchView detail(Long caseId);
 
+    /** 计划员按原发布号或原下达号核对逐项 MES 接单回执，包含已归档案件。 */
+    PlnApsMesDispatchDTO.OriginalDispatch readOriginal(String publishRequestId, Long outboxId);
+
     /**
      * 由有权限的计划员将人工处理或死信项重新置为待发送。
      */

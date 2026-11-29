@@ -51,6 +51,8 @@ public class MesDispatchAllocationLedger {
 
 	private final MesDispatchAllocationMapper mapper;
 	private final MesDispatchCorrectionMapper corrections;
+	private final MesDispatchWorksites worksites;
+	private final MesSplitToolingSettlement splitToolingSettlement;
 
 	/** 新协议只在第400节表及守卫完整就绪时开放；未部署或守卫漂移均明确拒绝。 */
 	public void requireReady() {
@@ -68,6 +70,11 @@ public class MesDispatchAllocationLedger {
 	 * 未核定的旧全量派工使余额未知；严格无执行且CLOSE的历史不占用新额度。
 	 */
 	public List<MesDispatchAllocationVO.Balance> balances(String taskCode) {
+		return balances(taskCode, true);
+	}
+
+	/** 管理端读取当前候选，命令的数量核算仅查本地账，实际落派工前统一重验位置。 */
+	private List<MesDispatchAllocationVO.Balance> balances(String taskCode, boolean includeWorksites) {
 		Source source = source(taskCode);
 		var dispatches = mapper.arrangements(tenant(), factory(), taskCode);
 		var allocations = mapper.allocations(tenant(), factory(), taskCode);
@@ -123,6 +130,7 @@ public class MesDispatchAllocationLedger {
 			}
 		}
 		List<MesDispatchAllocationVO.Balance> result = new ArrayList<>();
+		MesDispatchWorksites.Catalog catalog = null;
 		for (var operation : source.orderedOperations()) {
 			var row = new MesDispatchAllocationVO.Balance();
 			row.setTaskCode(taskCode);
@@ -144,6 +152,12 @@ public class MesDispatchAllocationLedger {
 			row.setSplitAllowed(!dynamic);
 			String blocked = invalid.get(operation.getCode());
 			boolean knownQuantity = blocked == null;
+			try {
+				row.setWholeFinalOutput(MesFinalOutputQuantity.wholeRequired(source.task(), operation.getLastRoute()));
+			} catch (CheckedException failure) {
+				// 历史末道缺少计量依据时仍展示其真实余额，其他工序可独立派工。
+				blocked = Objects.requireNonNullElse(blocked, failure.getMessage());
+			}
 			if (blocked == null && (terminal(source.task().getStatus()) || terminal(operation.getStatus()))) {
 				blocked = "已关闭或完工的工单、工序不能由配额补派重新打开";
 			}
@@ -167,6 +181,28 @@ public class MesDispatchAllocationLedger {
 			if (blocked == null && used.compareTo(operation.getNoticeNum()) == 0) {
 				blocked = "原工序可分配配额已全部占用";
 			}
+			if (blocked == null && Boolean.TRUE.equals(row.getWholeFinalOutput())) {
+				BigDecimal available = operation.getNoticeNum().subtract(used);
+				if (available.compareTo(BigDecimal.ONE) < 0) {
+					blocked = "剩余配额不足一整件，请核对原派工数量";
+				} else if (dynamic && available.stripTrailingZeros().scale() > 0) {
+					blocked = "整组全量配额含小数，请核对原工序需求";
+				}
+			}
+			if (blocked == null && includeWorksites) {
+				if (catalog == null) {
+					catalog = worksites.load(source.task());
+				}
+				try {
+					row.setEligibleWorksites(worksites.eligible(catalog, operation));
+					if (row.getEligibleWorksites().isEmpty()) {
+						blocked = "原工序没有可派的启用工位，请核对工厂建模、工单车间与 APS 资源";
+					}
+				} catch (CheckedException failure) {
+					// 一个历史节点的冻结资料有歧义时，保留其数量并允许其他可核验工序继续派工。
+					blocked = failure.getMessage();
+				}
+			}
 			row.setAllocationAllowed(blocked == null);
 			row.setBlockReason(blocked);
 			if (knownQuantity) {
@@ -181,7 +217,7 @@ public class MesDispatchAllocationLedger {
 	/** 同ROOT锁内核验全部请求量总和；同工序多行必须一起守恒，不能逐行各读一次旧余额。 */
 	public void requireAvailable(MesDispatchAllocationDTO.Command command) {
 		Map<String, MesDispatchAllocationVO.Balance> balances = new HashMap<>();
-		for (var balance : balances(command.getTaskCode())) {
+		for (var balance : balances(command.getTaskCode(), false)) {
 			balances.put(balance.getProduceTaskCode(), balance);
 		}
 		Source source = source(command.getTaskCode());
@@ -227,6 +263,7 @@ public class MesDispatchAllocationLedger {
 		for (var row : rows) {
 			assertAllocatedDispatch(row);
 		}
+		allocateTooling(source, rows);
 		var receipt = receipt("ACCEPTED", command, rows);
 		MesDispatchCommandEntity original = commandRow(command, receipt, null);
 		require(mapper.insertCommand(original) == 1, "派工永久原命令必要写失败，整笔派工回滚");
@@ -280,6 +317,41 @@ public class MesDispatchAllocationLedger {
 			require(mapper.insertAllocation(allocation) == 1, "真实派工出生配额必要写失败，整笔派工回滚");
 		}
 		return receipt;
+	}
+
+	/** 在配额与派工共同出生前分配寿命。只释放经原配额账确认未执行退派的用量。 */
+	private void allocateTooling(Source source, List<MesTaskArrangeEntity> rows) {
+		Map<String, MesDispatchToolingBudget> budgets = new HashMap<>();
+		for (var row : rows) {
+			var operation = source.operations().get(row.getProduceTaskCode());
+			if (operation != null && operation.getPlannedToolingCodes() != null
+					&& !operation.getPlannedToolingCodes().isBlank()
+					&& row.getNoticeNum().compareTo(operation.getNoticeNum()) < 0) {
+				budgets.computeIfAbsent(operation.getCode(), ignored -> new MesDispatchToolingBudget(operation));
+			}
+		}
+		if (budgets.isEmpty()) {
+			return;
+		}
+		String taskCode = source.task().getCode();
+		Set<Long> occupied = new HashSet<>();
+		for (var allocation : mapper.allocations(tenant(), factory(), taskCode)) {
+			if (allocation.getOccupiedQuantity().signum() > 0) {
+				occupied.add(allocation.getArrangeId());
+			}
+		}
+		for (var prior : mapper.arrangements(tenant(), factory(), taskCode)) {
+			var budget = budgets.get(prior.getProduceTaskCode());
+			if (budget != null && occupied.contains(prior.getId())) {
+				budget.reserveExisting(prior);
+			}
+		}
+		for (var row : rows) {
+			var budget = budgets.get(row.getProduceTaskCode());
+			if (budget != null) {
+				budget.assign(row);
+			}
+		}
 	}
 
 	/**
@@ -388,6 +460,9 @@ public class MesDispatchAllocationLedger {
 		}
 		require(mapper.settle(tenant(), factory(), allocation.getId(), occupied, status, LocalDateTime.now(),
 				SecurityUtils.getUser().getUsername()) == 1, "派工终止配额结算未保存，原终止操作回滚");
+		if ("UNEXECUTED_CLOSED".equals(status)) {
+			splitToolingSettlement.reconcileClosed(terminal);
+		}
 	}
 
 	/** 构建同组织同操作人的永久原件；调用者已持有原号锁。 */

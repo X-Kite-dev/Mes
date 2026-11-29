@@ -33,7 +33,11 @@ public interface MesWrapService extends IService<MesWrapEntity> {
 
     void unpack(MesWrapUnpackCommand command);
 
+    /** 按原申请转移已拆内容，校验质量与入库占用，返回实际目标箱码。 */
     String repack(MesWrapRepackCommand command);
+
+    /** 在原请求号锁内核对工厂、原因及分配，仅读回已办理的目标箱。 */
+    MesWrapRepackCommand.Receipt repackReceipt(MesWrapRepackCommand command);
 
     void registerQuantityPackage(MesWrapEntity wrap, Long reportId, String transferCode, BigDecimal quantity);
 

@@ -26,6 +26,10 @@ import java.time.LocalDate;
 @Schema(description = "wms_in_notice_detail")
 public class WmsInNoticeDetailEntity extends BaseEntity<WmsInNoticeDetailEntity> {
 
+    /** MES 退回的原签收单件码；仓管按实物扫码，标准数量为一件。 */
+    @Schema(description = "生产退料要求实收的原序列号")
+    private String returnPieceBarcode;
+
     @Schema(description = "库存货权：OWNED/CUSTOMER_SUPPLIED/CONSIGNED")
     private String stockOwnerType;
 

@@ -126,6 +126,20 @@ public interface MesTaskService extends IService<MesTaskEntity> {
     MesTaskInWmsSourceDTO previewInWmsSource(MesTaskInWmsDTO mesTaskInWmsDTO);
 
     /**
+     * 按当前工单待入库量和末序报工可用余额预览整笔申请。零余额返回空来源，预览不占用数量。
+     * @param taskId 实际工厂内的工单主键
+     * @return 与正式提交使用相同规则的分配和来源指纹，历史账或质量依据异常时拒绝预览
+     */
+    MesTaskInWmsSourceDTO previewAvailableInWms(Long taskId);
+
+    /**
+     * 查询当前组织一笔末序报工的放行、净占用与按工单顺序可申请的数量。
+     * @param reportId 有效末序报工主键
+     * @return 本笔报工的精确数量和当前办理限制
+     */
+    MesReportInboundBalance reportInboundBalance(Long reportId);
+
+    /**
      * 将MES整批完工状态按APS批次来源账回传给全部原计划。
      */
     void feedbackPlanCompletion(MesTaskEntity task, BigDecimal completeNum);

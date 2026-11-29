@@ -36,6 +36,11 @@ public class MesReportQuantityCorrectionLineEntity extends BaseEntity<MesReportQ
     private String allocationType;
     @Schema(description = "原始事实行ID")
     private Long sourceId;
+
+    /** 倒冲恢复时同事务生成的入库流水主键。历史未留存及其他分配类别为空。 */
+    @Schema(description = "本次原料恢复的实际入库流水ID")
+    private Long restoreInflowId;
+
     @Schema(description = "原始事实编码，如箱码、批次或库存流水号")
     private String sourceCode;
     @Schema(description = "原始事实数量")

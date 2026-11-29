@@ -39,6 +39,7 @@ public class MesAutoReportProcessorImpl implements MesAutoReportProcessor {
     private final org.mybatis.spring.SqlSessionTemplate sqlSession;
     private final MesAutoReportCaptureService captures;
     private final MesExecutionTemplateService templates;
+    private final MesDeviceSamplingWindow samplingWindow;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -99,8 +100,12 @@ public class MesAutoReportProcessorImpl implements MesAutoReportProcessor {
                 throw new CheckedException("累计计数缺少已批准的派工基线；请停用规则并完成真实事件基线交接，不能自动补记历史量");
             if (event.getSourceEventTime().isAfter(rule.getLastEventTime())) {
                 arrange = resolveArrange(event, rule);
-                if (!Objects.equals(rule.getCounterArrangeCode(), arrange.getCode()))
+                if (!Objects.equals(rule.getCounterArrangeCode(), arrange.getCode())) {
                     throw new CheckedException("设备已切换派工，旧计数不能记到新工单；须停用并独立批准新基线");
+                }
+                // 原批准边界才证明交接完成。历史规则可能已推进过普通读数，不能用该读数掩盖中途的人工接管。
+                samplingWindow.requireAfterManualTakeover(arrange.getTenantId(), arrange.getFactoryCode(),
+                        arrange.getCode(), baseline.getEventTime());
             }
         }
         QuantityResolution resolution = resolveQuantity(event, rule);
@@ -272,6 +277,8 @@ public class MesAutoReportProcessorImpl implements MesAutoReportProcessor {
         if (!MesWorksiteTriggerProjection.allowsDeviceRule(arrange, rule)) {
             throw new CheckedException("请核对实际开工工位的自动报工方式，以及规则限定的工序和工位");
         }
+        LocalDateTime previous = "CUMULATIVE".equals(rule.getQuantityMode()) ? rule.getLastEventTime() : null;
+        samplingWindow.require(arrange, event.getSourceEventTime(), previous, false);
     }
 
     private void updateRuleState(MesAutoReportRuleEntity rule, MesAutoReportEventEntity event) {

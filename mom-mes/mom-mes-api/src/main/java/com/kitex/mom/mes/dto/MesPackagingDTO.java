@@ -29,12 +29,32 @@ public final class MesPackagingDTO {
 	 * @param recordId 当前视图对应的原装箱记录主键，十进制文本
 	 * @param identifier 报工时的规范单件码或容器码
 	 * @param quantity 该明细的报工基本单位数量，十进制原文
+	 * @param source 与本成员归属一致的原报工及其当前数量，缺少可靠来源时为空
 	 */
 	@Schema(description = "单条包装内容")
-	public record BoxItem(String recordId, String identifier, String quantity) {}
+	public record BoxItem(String recordId, String identifier, String quantity, BoxReport source) {
+		/** 兼容原箱单调用方，未读取原报工时保留空来源。 */
+		public BoxItem(String recordId, String identifier, String quantity) {
+			this(recordId, identifier, quantity, null);
+		}
+	}
+
+	/**
+	 * 原报工当前余额。重组后多条箱内明细可共享同一报工，各分量按整笔报工展示。
+	 * @param reportId 原报工主键，十进制文本
+	 * @param unit 报工基本单位
+	 * @param effective 纠正后的有效报工量
+	 * @param released 当前可用量，含免检产出
+	 * @param pending 待判量
+	 * @param rejected 判退量
+	 */
+	@Schema(description = "整笔原报工当前余额，未核清的数量为空")
+	public record BoxReport(String reportId, String unit, String effective, String released, String pending,
+			String rejected) {}
 
 	/**
 	 * 实际工厂下指定箱码的核对结果，数量均按报工基本单位。历史箱缺少的依据返回空值。
+	 * @param tenantId 查询所属租户的十进制主键文本
 	 * @param factoryCode 实际工厂编码
 	 * @param wrapCode 查询命中的完整箱码
 	 * @param taskCode 原工单编码
@@ -51,9 +71,37 @@ public final class MesPackagingDTO {
 	 * @param items 本页内容，以持久记录顺序排列
 	 */
 	@Schema(description = "生产包装核对")
-	public record BoxContents(String factoryCode, String wrapCode, String taskCode, String arrangeCode,
+	public record BoxContents(String tenantId, String factoryCode, String wrapCode, String taskCode, String arrangeCode,
 			Integer capacity, String sealMode, String sealedQuantity, String currentStatus, String currentQuantity,
 			ContentView view, String identifier, int page, long total, List<BoxItem> items) {}
+
+	/**
+	 * 一笔原报工当前的实物分布行。
+	 * @param recordId 装箱记录主键，十进制文本
+	 * @param wrapCode 实物当前所在的生产箱，已拆出待装时为空
+	 * @param quantity 已装入该箱或拆出待装的数量，使用报工基本单位
+	 */
+	@Schema(description = "原报工当前装箱或拆出余量")
+	public record MemberLocation(String recordId, String wrapCode, String quantity) {}
+
+	/**
+	 * 按一行原箱单定位同一报工及成员的所有当前去向，拆成多行时分别计量。
+	 * @param tenantId 实际租户主键文本
+	 * @param factoryCode 实际工厂
+	 * @param sourceWrapCode 本次扫码的来源箱码
+	 * @param sourceRecordId 本次选中的装箱行主键文本
+	 * @param reportId 原始生产报工主键文本
+	 * @param identifier 原成员码或数量容器码
+	 * @param currentOnly 来源行是否要求仍在原箱
+	 * @param unit 原报工的基本单位，历史未记录时为空
+	 * @param page 当前页码，从一开始
+	 * @param total 在箱及已拆出待装的明细总行数
+	 * @param items 按持久装箱记录主键排列的本页明细
+	 */
+	@Schema(description = "原报工实物去向分页")
+	public record MemberLocations(String tenantId, String factoryCode, String sourceWrapCode, String sourceRecordId,
+			String reportId, String identifier, boolean currentOnly, String unit, int page, long total,
+			List<MemberLocation> items) {}
 
 	/** 历史派工显式采用命令，不改原派工和历史报工。 */
 	@Data
@@ -257,6 +305,20 @@ public final class MesPackagingDTO {
 	public record PendingContainer(String factoryCode, String arrangeCode, Integer capacity, Pending member) {
 	}
 
+	/**
+	 * 数量包装扫码回执。仅首次可报状态会向 WMS 核对外部容器资格。
+	 * @param tenantId 原组织租户主键文本
+	 * @param factoryCode 实际授权工厂
+	 * @param containerCode 核对的外部容器码
+	 * @param state AVAILABLE 可采集，STAGED 已报待封，SEALED 已有永久初封
+	 * @param staged 待封时的原报工及质量分量
+	 * @param initial 已封时的初封成员，拆箱后仍指向原报工
+	 */
+	@Schema(description = "数量容器的报工及初封来源")
+	public record QuantityContainer(String tenantId, String factoryCode, String containerCode, String state,
+			PendingContainer staged, BoxContents initial) {
+	}
+
 	/** 原封箱命令及结果，当前包装状态独立列示。 */
 	@Data
 	@Accessors(chain = true)
@@ -334,6 +396,18 @@ public final class MesPackagingDTO {
 	@Accessors(chain = true)
 	@Schema(description = "精确派工当前包装工作区")
 	public static class Progress {
+
+		/** 包装派工所属租户主键，以十进制文本传输。 */
+		@Schema(description = "包装派工所属租户主键文本")
+		private String tenantId;
+
+		/** 查询时核实的实际工厂编码。 */
+		@Schema(description = "实际工厂编码")
+		private String factoryCode;
+
+		/** 本次派工的原始主键，供终端区分同码记录。 */
+		@Schema(description = "派工主键文本")
+		private String arrangeId;
 
 		/** 实际派工编码。 */
 		@Schema(description = "实际派工编码")

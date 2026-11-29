@@ -4,6 +4,7 @@ import com.kitex.common.core.entity.SearchPage;
 import com.kitex.common.core.util.R;
 import com.kitex.common.log.annotation.SysLog;
 import com.kitex.mom.mes.dto.MesMaterialReceiptCommand;
+import com.kitex.mom.mes.dto.MesPickingHandoverDTO;
 import com.kitex.mom.mes.exception.MesMaterialReceiptDestinationRejectedException;
 import com.kitex.mom.mes.service.impl.MesMaterialReceiptService;
 import lombok.RequiredArgsConstructor;
@@ -30,6 +31,20 @@ public class MesMaterialReceiptController {
     @PreAuthorize("@pms.hasPermission('mes_materialReceipt_view')")
     public R<?> notices(@PathVariable Long id) {
         return R.ok(service.notices(id));
+    }
+
+    /** 按原领料单与收料通知查 MES 签收履历，部分接收和冲销均保留。 */
+    @GetMapping("/picking/{pickingId}/handover/{noticeId}")
+    @PreAuthorize("@pms.hasPermission('mes_materialReceipt_view')")
+    public R<MesPickingHandoverDTO> handover(@PathVariable Long pickingId, @PathVariable Long noticeId) {
+        return R.ok(service.pickingHandover(pickingId, noticeId));
+    }
+
+    /** 独立回读同一行的仓库配送进度，WMS 暂不可用时 MES 原履历仍可查。 */
+    @GetMapping("/picking/{pickingId}/handover/{noticeId}/delivery")
+    @PreAuthorize("@pms.hasPermission('mes_materialReceipt_view')")
+    public R<MesPickingHandoverDTO.Delivery> delivery(@PathVariable Long pickingId, @PathVariable Long noticeId) {
+        return R.ok(service.pickingDelivery(pickingId, noticeId));
     }
 
     @GetMapping("/{id}")

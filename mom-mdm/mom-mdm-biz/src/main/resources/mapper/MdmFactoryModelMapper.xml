@@ -84,6 +84,66 @@
         ORDER BY node.sort ASC, node.create_time ASC, node.id ASC
     </select>
 
+    <!-- 工位归属由启用的真实父节点确定，组织和位置在同一次查询中读取。 -->
+    <sql id="activeDispatchStationPath">
+        FROM mom_mdm.mdm_factory_model f
+        JOIN mom_mdm.mdm_factory_model w ON w.parent_id = f.id AND w.tenant_id = f.tenant_id
+        JOIN mom_mdm.mdm_factory_model l ON l.parent_id = w.id AND l.tenant_id = f.tenant_id
+        JOIN mom_mdm.mdm_factory_model s ON s.parent_id = l.id AND s.tenant_id = f.tenant_id
+        WHERE f.id = #{factoryId} AND f.tenant_id = #{tenantId}
+          AND f.type = 'FACTORY' AND f.level = 2 AND f.status AND f.del_flag = '0'
+          AND w.type = 'WORKSHOP' AND w.level = 3 AND w.status AND w.del_flag = '0'
+          AND l.type = 'LINE' AND l.level = 4 AND l.status AND l.del_flag = '0'
+          AND s.type = 'STATION' AND s.level = 5 AND s.status AND s.del_flag = '0'
+    </sql>
+
+    <!-- 仅从已授权的工厂根和同组织启用档案选码；保留重码各行，准确判断编码歧义。 -->
+    <select id="reportRuleOptions" resultType="com.kitex.mom.mdm.dto.MdmReportRuleOption">
+        SELECT items.code, items.name, #{factoryCode} AS "factoryCode"
+        FROM (
+            <choose>
+                <when test="kind == 'DEVICE'">
+                    SELECT id, device_code AS code, device_name AS name
+                    FROM mom_mdm.mdm_device
+                    WHERE tenant_id = #{tenantId} AND factory_code = #{factoryCode}
+                      AND del_flag = '0' AND status::text IN ('true', '1') AND device_state::text &lt;&gt; '3'
+                </when>
+                <when test="kind == 'PROCESS'">
+                    SELECT id, process_code AS code, process_name AS name
+                    FROM mom_mdm.mdm_procedure
+                    WHERE tenant_id = #{tenantId} AND factory_code = #{factoryCode}
+                      AND del_flag = '0' AND status::text IN ('true', '1')
+                </when>
+                <otherwise>
+                    SELECT s.id, s.code, s.name
+                    <include refid="activeDispatchStationPath"/>
+                </otherwise>
+            </choose>
+        ) items
+        WHERE items.code IS NOT NULL AND btrim(items.code) &lt;&gt; ''
+        <choose>
+            <when test="exact">AND items.code = #{keyword}</when>
+            <when test="keyword != ''">
+                AND (strpos(lower(items.code), lower(#{keyword})) > 0
+                     OR strpos(lower(items.name), lower(#{keyword})) > 0)
+            </when>
+        </choose>
+        ORDER BY items.code, items.id
+        LIMIT 51
+    </select>
+
+    <select id="selectDispatchStations" resultType="com.kitex.mom.mdm.vo.MdmFactoryModelAncestorVO">
+        SELECT f.id AS "factoryId", f.code AS "factoryCode", f.name AS "factoryName",
+               w.id AS "workshopId", w.code AS "workshopCode", w.name AS "workshopName",
+               l.id AS "lineId", l.code AS "lineCode", l.name AS "lineName",
+               s.id AS "stationId", s.code AS "stationCode", s.name AS "stationName"
+        <include refid="activeDispatchStationPath"/>
+        <if test="stationCode != null">
+          AND s.code = #{stationCode}
+        </if>
+        ORDER BY w.sort, w.id, l.sort, l.id, s.sort, s.id
+    </select>
+
     <!-- 根据节点ID查询所有子孙节点 -->
     <select id="selectDescendants" resultMap="BaseResultMap">
         WITH RECURSIVE descendants AS (SELECT m.id,

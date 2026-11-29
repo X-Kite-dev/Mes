@@ -1,29 +1,29 @@
 package com.kitex.mom.tpm.service.impl;
 
 import cn.hutool.core.collection.CollUtil;
-import cn.hutool.core.util.ObjectUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.kitex.common.core.entity.BaseCore;
+import com.kitex.common.core.exception.CheckedException;
 import com.kitex.mom.mdm.entity.MdmDeviceClassEntity;
 import com.kitex.mom.mdm.entity.MdmDeviceEntity;
 import com.kitex.mom.mdm.feign.RemoteDeviceClassService;
 import com.kitex.mom.mdm.feign.RemoteDeviceService;
 import com.kitex.mom.tpm.entity.TpmCheckPlanEntity;
-import com.kitex.mom.tpm.entity.TpmDeviceItemEntity;
+import com.kitex.mom.tpm.enums.CheckTypeEnum;
 import com.kitex.mom.tpm.enums.PlanExecuteStateEnum;
 import com.kitex.mom.tpm.mapper.TpmCheckPlanMapper;
+import com.kitex.mom.tpm.mapper.TpmDeviceItemMapper;
 import com.kitex.mom.tpm.service.TpmCheckPlanService;
-import com.kitex.mom.tpm.service.TpmDeviceItemService;
 import lombok.AllArgsConstructor;
 import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.*;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
@@ -39,7 +39,8 @@ public class TpmCheckPlanServiceImpl extends ServiceImpl<TpmCheckPlanMapper, Tpm
     //设备
     private final RemoteDeviceClassService remoteDeviceClassService;
     private final RemoteDeviceService remoteDeviceService;
-    private final TpmDeviceItemService tpmDeviceItemService;
+    private final TpmDeviceItemMapper deviceItems;
+    private final TpmInspectionAccess inspectionAccess;
 
     /**
      * 查询所有设备以及设备结构
@@ -129,33 +130,56 @@ public class TpmCheckPlanServiceImpl extends ServiceImpl<TpmCheckPlanMapper, Tpm
      */
     @Override
     public Boolean savePlan(TpmCheckPlanEntity tpmCheckPlan) {
-        String deviceCode = tpmCheckPlan.getDeviceCode();
-        List<String> deviceCodes = Arrays.asList(deviceCode.split(","));
-        List<TpmDeviceItemEntity> deviceItemList = tpmDeviceItemService.list(new LambdaQueryWrapper<TpmDeviceItemEntity>()
-                .in(TpmDeviceItemEntity::getDeviceCode, deviceCodes)
-                .eq(TpmDeviceItemEntity::getType, tpmCheckPlan.getType()));
-        List<String> bandingCodes = deviceItemList.stream().map(TpmDeviceItemEntity::getDeviceCode).distinct().toList();
-        //校验
-        List<String> unBandingCodes = deviceCodes.stream().filter(item -> !bandingCodes.contains(item)).toList();
-        if (CollUtil.isNotEmpty(unBandingCodes)) {
-            throw new RuntimeException(String.format("以下设备未绑定检项，请前往设备台账中配置项目！未绑定的设备:【%s】", String.join(",", unBandingCodes)));
+        var scope = inspectionAccess.current(true);
+        if (StrUtil.isBlank(tpmCheckPlan.getDeviceCode()) || CheckTypeEnum.getNameByCode(tpmCheckPlan.getType()) == null) {
+            throw new CheckedException("请选择实际设备及点检或巡检类型");
         }
-        List<MdmDeviceEntity> deviceList = remoteDeviceService.getAllMdmDeviceList().getData();
-        if (CollUtil.isEmpty(deviceList)) {
-            throw new RuntimeException("访问设备数据失败！");
-        }
-        Map<String, MdmDeviceEntity> deviceMap = deviceList.stream().collect(Collectors.toMap(MdmDeviceEntity::getDeviceCode, Function.identity(), (k1, k2) -> k1));
-
+        List<String> deviceCodes = Arrays.stream(tpmCheckPlan.getDeviceCode().split(",", -1))
+                .map(String::trim).distinct().toList();
+        Map<String, MdmDeviceEntity> devices = inspectionAccess.requireDevices(scope, deviceCodes);
         List<TpmCheckPlanEntity> results = new ArrayList<>();
         for (String code : deviceCodes) {
+            if (deviceItems.forDevice(scope.tenant(), scope.factory(), code, tpmCheckPlan.getType()).isEmpty()) {
+                throw new CheckedException("设备【" + code + "】在当前工厂未绑定对应检项");
+            }
             TpmCheckPlanEntity entity = new TpmCheckPlanEntity();
-            BeanUtils.copyProperties(tpmCheckPlan, entity, "id");
+            BeanUtils.copyProperties(tpmCheckPlan, entity, "id", "tenantId", "factoryCode");
+            entity.setTenantId(scope.tenant());
+            entity.setFactoryCode(scope.factory());
             entity.setExecuteState(PlanExecuteStateEnum.ING.getCode());
             entity.setDeviceCode(code);
-            MdmDeviceEntity mdmDevice = deviceMap.get(code);
-            entity.setDeviceName(ObjectUtil.isEmpty(mdmDevice) ? null : mdmDevice.getDeviceName());
+            entity.setDeviceName(devices.get(code).getDeviceName());
             results.add(entity);
         }
         return this.saveBatch(results);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public boolean updatePlan(TpmCheckPlanEntity change) {
+        var scope = inspectionAccess.current(true);
+        TpmCheckPlanEntity original = getOne(new LambdaQueryWrapper<TpmCheckPlanEntity>()
+                .eq(TpmCheckPlanEntity::getId, change.getId())
+                .eq(TpmCheckPlanEntity::getTenantId, scope.tenant())
+                .eq(TpmCheckPlanEntity::getFactoryCode, scope.factory()).last("FOR UPDATE"));
+        if (original == null) {
+            throw new CheckedException("当前工厂没有所选点巡检计划");
+        }
+        String code = change.getDeviceCode() == null ? original.getDeviceCode() : change.getDeviceCode();
+        String type = change.getType() == null ? original.getType() : change.getType();
+        if (!Objects.equals(original.getDeviceCode(), code) || !Objects.equals(original.getType(), type)
+                || (!PlanExecuteStateEnum.ING.getCode().equals(original.getExecuteState())
+                    && PlanExecuteStateEnum.ING.getCode().equals(change.getExecuteState()))) {
+            var device = inspectionAccess.requireDevices(scope, Collections.singletonList(code)).get(code);
+            if (CheckTypeEnum.getNameByCode(type) == null || deviceItems.forDevice(scope.tenant(), scope.factory(), code, type).isEmpty()) {
+                throw new CheckedException("当前工厂设备未维护所选类型的检项");
+            }
+            change.setDeviceName(device.getDeviceName());
+        }
+        change.setTenantId(scope.tenant());
+        change.setFactoryCode(scope.factory());
+        // 上一执行时刻属于调度记录，页面编辑不能覆盖后台已生成任务的进度。
+        change.setLastTime(original.getLastTime());
+        return updateById(change);
     }
 }

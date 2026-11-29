@@ -8,6 +8,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.data.orgFilter.FactoryContextHolder;
+import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.service.MomUser;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.qms.dto.QmsFinishedGoodsDecisionReversalDTO;
@@ -23,6 +24,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 
 /**
@@ -49,6 +51,7 @@ public class QmsFinishedGoodsDecisionReversalServiceImpl
     private final QmsMrbProposalMapper mrbProposalMapper;
     private final QmsReworkOrderMapper reworkOrderMapper;
     private final ObjectMapper objectMapper;
+    private final QmsProcedureDispositionService dispositions;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -77,6 +80,7 @@ public class QmsFinishedGoodsDecisionReversalServiceImpl
         QmsFinishedGoodsDecisionReversalEntity active = getOne(
                 new LambdaQueryWrapper<QmsFinishedGoodsDecisionReversalEntity>()
                         .eq(QmsFinishedGoodsDecisionReversalEntity::getWmsNoticeId, command.getWmsNoticeId())
+                        .eq(QmsFinishedGoodsDecisionReversalEntity::getFactoryCode, factory)
                         .eq(QmsFinishedGoodsDecisionReversalEntity::getSourceQualityEvidenceFingerprint,
                                 sourceFingerprint)
                         .notIn(QmsFinishedGoodsDecisionReversalEntity::getStatus, CLOSED)
@@ -85,10 +89,7 @@ public class QmsFinishedGoodsDecisionReversalServiceImpl
                 && active.getAuthorizationExpiresAt() != null
                 && !active.getAuthorizationExpiresAt().isAfter(LocalDateTime.now())) {
             LocalDateTime expiredTime = LocalDateTime.now();
-            active.setStatus("STALE").setAuthorizationExpiredTime(expiredTime)
-                    .setAuthorizationCode(null).setAuthorizationExpiresAt(null)
-                    .setApprovedQmsEvidenceFingerprint(null);
-            require(updateById(active), "过期质量逆向授权关闭失败");
+            closeExpiredAuthorization(active, expiredTime);
             operation(active, "EXPIRE:" + active.getId(), hash("EXPIRE|" + active.getId()),
                     "EXPIRE", "APPROVED", "STALE", "质量逆向授权已过期，须重新申请",
                     new Actor("SYSTEM", "系统"), expiredTime);
@@ -96,7 +97,7 @@ public class QmsFinishedGoodsDecisionReversalServiceImpl
         }
         require(active == null, "该成品质量来源已有待处理逆向申请");
 
-        TaskEvidence evidence = taskEvidence(taskIds, factory);
+        TaskEvidence evidence = taskEvidence(taskIds, factory, null);
         Actor applicant = actor();
         LocalDateTime now = LocalDateTime.now();
         QmsFinishedGoodsDecisionReversalEntity row = new QmsFinishedGoodsDecisionReversalEntity()
@@ -143,7 +144,8 @@ public class QmsFinishedGoodsDecisionReversalServiceImpl
             return row;
         }
 
-        TaskEvidence fresh = taskEvidence(parseTaskIds(row.getSourceQualityTaskIds()), row.getFactoryCode());
+        TaskEvidence fresh = taskEvidence(parseTaskIds(row.getSourceQualityTaskIds()), row.getFactoryCode(),
+                row.getQmsEvidenceSnapshot());
         if (!Objects.equals(row.getQmsEvidenceFingerprint(), fresh.fingerprint())) {
             row.setStatus("STALE").setReviewerCode(reviewer.code()).setReviewerName(reviewer.name())
                     .setReviewRemark("QMS任务事实已变化，必须重新申请").setReviewedTime(now);
@@ -234,7 +236,7 @@ public class QmsFinishedGoodsDecisionReversalServiceImpl
                             && row.getAuthorizationExpiresAt().isAfter(LocalDateTime.now()),
                     "当前WMS红冲申请消费的质量逆向授权已经过期，须关闭原申请后重新申请");
             TaskEvidence replayEvidence = taskEvidence(
-                    parseTaskIds(row.getSourceQualityTaskIds()), row.getFactoryCode());
+                    parseTaskIds(row.getSourceQualityTaskIds()), row.getFactoryCode(), row.getQmsEvidenceSnapshot());
             require(Objects.equals(row.getApprovedQmsEvidenceFingerprint(), replayEvidence.fingerprint()),
                     "当前WMS红冲申请消费授权后QMS任务事实已变化，禁止执行实物红冲");
             return authorization(row, correctionRequestId);
@@ -243,7 +245,8 @@ public class QmsFinishedGoodsDecisionReversalServiceImpl
         require(row.getAuthorizationExpiresAt() != null
                         && row.getAuthorizationExpiresAt().isAfter(LocalDateTime.now()),
                 "质量逆向授权已经过期，请重新申请并复核");
-        TaskEvidence fresh = taskEvidence(parseTaskIds(row.getSourceQualityTaskIds()), row.getFactoryCode());
+        TaskEvidence fresh = taskEvidence(parseTaskIds(row.getSourceQualityTaskIds()), row.getFactoryCode(),
+                row.getQmsEvidenceSnapshot());
         require(Objects.equals(row.getApprovedQmsEvidenceFingerprint(), fresh.fingerprint()),
                 "批准后的QMS任务事实已变化，禁止消费原授权");
         LocalDateTime now = LocalDateTime.now();
@@ -293,7 +296,8 @@ public class QmsFinishedGoodsDecisionReversalServiceImpl
             return executionReceipt(row);
         }
 
-        LocalDateTime receivedTime = LocalDateTime.now();
+        // 首次回执和重投回读须使用数据库可原样保存的接收时间。
+        LocalDateTime receivedTime = LocalDateTime.now().truncatedTo(ChronoUnit.MICROS);
         row.setStatus("EXECUTED").setWmsExecutionEventId(event.getEventId())
                 .setWmsExecutionFingerprint(event.getFingerprint())
                 .setWmsCorrectionId(event.getWmsCorrectionId())
@@ -344,15 +348,27 @@ public class QmsFinishedGoodsDecisionReversalServiceImpl
         }
         LocalDateTime expiredTime = LocalDateTime.now();
         LocalDateTime authorizedUntil = row.getAuthorizationExpiresAt();
-        row.setStatus("STALE").setAuthorizationExpiredTime(expiredTime)
-                .setAuthorizationCode(null).setAuthorizationExpiresAt(null)
-                .setApprovedQmsEvidenceFingerprint(null);
-        require(updateById(row), "到期质量逆向授权关闭失败");
+        closeExpiredAuthorization(row, expiredTime);
         operation(row, "EXPIRE:" + row.getId(), hash("EXPIRE|" + row.getId()),
                 "EXPIRE", "APPROVED", "STALE",
                 "授权有效期已于" + authorizedUntil + "结束，系统已自动关闭；须重新申请并异岗复核",
                 new Actor("SYSTEM", "系统"), expiredTime);
         return true;
+    }
+
+    /** 已锁定的批准单到期后，状态与三个授权字段须在同一条更新中清除，满足数据库状态约束。 */
+    private void closeExpiredAuthorization(QmsFinishedGoodsDecisionReversalEntity row, LocalDateTime expiredTime) {
+        boolean closed = lambdaUpdate()
+                .eq(QmsFinishedGoodsDecisionReversalEntity::getId, row.getId())
+                .eq(QmsFinishedGoodsDecisionReversalEntity::getFactoryCode, row.getFactoryCode())
+                .eq(QmsFinishedGoodsDecisionReversalEntity::getStatus, "APPROVED")
+                .set(QmsFinishedGoodsDecisionReversalEntity::getStatus, "STALE")
+                .set(QmsFinishedGoodsDecisionReversalEntity::getAuthorizationExpiredTime, expiredTime)
+                .set(QmsFinishedGoodsDecisionReversalEntity::getAuthorizationExpiresAt, null)
+                .set(QmsFinishedGoodsDecisionReversalEntity::getAuthorizationCode, null)
+                .set(QmsFinishedGoodsDecisionReversalEntity::getApprovedQmsEvidenceFingerprint, null)
+                .update();
+        require(closed, "到期质量逆向授权关闭失败");
     }
 
     private void requireExecutionMatches(QmsFinishedGoodsDecisionReversalEntity row,
@@ -377,20 +393,30 @@ public class QmsFinishedGoodsDecisionReversalServiceImpl
                 .setStatus("ACCEPTED").setAcceptedTime(row.getWmsExecutionReceivedTime());
     }
 
-    private TaskEvidence taskEvidence(List<Long> taskIds, String factory) {
+    /** 复核与消费都重新读取当前质检事实。历史单沿申请时的序列化顺序重算，保持其签发指纹可验证。 */
+    private TaskEvidence taskEvidence(List<Long> taskIds, String factory, String frozenSnapshot) {
+        Long tenant = TenantContextHolder.getTenantId();
+        require(tenant != null && tenant > 0, "质量逆向缺少实际租户");
+        // 与正式检验处置共用任务行锁，按主键升序取整批事实，避免批准到一半时依据变化。
         List<QmsInspectionProcedureTaskEntity> tasks = procedureTaskMapper.selectList(
                 new LambdaQueryWrapper<QmsInspectionProcedureTaskEntity>()
+                        .eq(QmsInspectionProcedureTaskEntity::getTenantId, tenant)
                         .in(QmsInspectionProcedureTaskEntity::getId, taskIds)
                         .eq(QmsInspectionProcedureTaskEntity::getFactoryCode, factory)
-                        .orderByAsc(QmsInspectionProcedureTaskEntity::getId));
+                        .orderByAsc(QmsInspectionProcedureTaskEntity::getId).last("FOR UPDATE"));
         require(tasks.size() == taskIds.size(), "部分QMS质检任务不存在或不属于当前工厂");
         assertNoOpenDisposition(taskIds, factory);
         List<Map<String, Object>> facts = new ArrayList<>();
         for (QmsInspectionProcedureTaskEntity task : tasks) {
-            require(InspectionTaskStatusEnum.FINISHED.name().equals(task.getStatus())
-                            && RELEASE_RESULTS.contains(task.getResult()),
-                    "QMS任务" + task.getId() + "尚未形成可用于成品入库的正式放行结论");
             Map<String, Object> fact = new LinkedHashMap<>();
+            if (!InspectionTaskStatusEnum.FINISHED.name().equals(task.getStatus())) {
+                var head = dispositions.partialReleaseHead(task);
+                fact.put("releaseEventId", head.getId().toString());
+                fact.put("releaseEventFingerprint", head.getFingerprint());
+            } else {
+                require(task.getResult() != null && RELEASE_RESULTS.contains(task.getResult()),
+                        "QMS任务" + task.getId() + "尚未形成可用于成品入库的正式放行结论");
+            }
             fact.put("id", task.getId());
             fact.put("sourceTaskCode", task.getSourceTaskCode());
             fact.put("sourceRequestId", task.getSourceRequestId());
@@ -406,7 +432,18 @@ public class QmsFinishedGoodsDecisionReversalServiceImpl
             fact.put("latestInspectionTime", task.getLatestInspectionTime());
             facts.add(fact);
         }
-        String snapshot = json(Map.of("version", "QMS_FG_DECISION_REVERSAL_V1", "tasks", facts));
+        // 旧 V1 用 Map.of，顶层两键的输出顺序可能因服务实例而异。任务字段和值仍须逐字核平。
+        Map<String, Object> document = new LinkedHashMap<>();
+        document.put("version", "QMS_FG_DECISION_REVERSAL_V1");
+        document.put("tasks", facts);
+        String snapshot = json(document);
+        if (frozenSnapshot != null && !frozenSnapshot.equals(snapshot)) {
+            document.remove("version");
+            document.put("version", "QMS_FG_DECISION_REVERSAL_V1");
+            if (frozenSnapshot.equals(json(document))) {
+                snapshot = frozenSnapshot;
+            }
+        }
         require(snapshot.getBytes(StandardCharsets.UTF_8).length <= 1024 * 1024,
                 "QMS质量证据超过1MB，禁止截断授权");
         return new TaskEvidence(snapshot, hash(snapshot));

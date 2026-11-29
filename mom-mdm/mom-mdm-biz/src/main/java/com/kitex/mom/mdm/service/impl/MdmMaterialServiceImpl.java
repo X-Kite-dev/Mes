@@ -25,6 +25,7 @@ import com.kitex.mom.mdm.dto.MdmMaterialWarningConfigDTO;
 import com.kitex.mom.mdm.entity.MdmMatUnitConversionEntity;
 import com.kitex.mom.mdm.entity.MdmMaterialEntity;
 import com.kitex.mom.mdm.entity.MdmMaterialGroupEntity;
+import com.kitex.mom.mdm.enums.MaterialInboundAllocationMode;
 import com.kitex.mom.mdm.mapper.MdmMatUnitConversionMapper;
 import com.kitex.mom.mdm.mapper.MdmMaterialMapper;
 import com.kitex.mom.mdm.service.MdmMaterialGroupService;
@@ -80,6 +81,9 @@ public class MdmMaterialServiceImpl extends ServiceImpl<MdmMaterialMapper, MdmMa
         requireMaterial(StrUtil.isNotBlank(material.getMaterialCode()) && StrUtil.isNotBlank(material.getMaterialName())
                 && StrUtil.isNotBlank(material.getBasicUnit()), "物料编码、名称及基本单位不能为空");
         validateMaintenanceGroup(material);
+        if (material.getInboundAllocationMode() == null) {
+            material.setInboundAllocationMode(MaterialInboundAllocationMode.PROPORTIONAL.name());
+        }
         MdmMaterialMaintenanceValidator.validate(material);
         requireMaterial(count(new LambdaQueryWrapper<MdmMaterialEntity>()
                 .eq(MdmMaterialEntity::getTenantId, material.getTenantId())
@@ -350,6 +354,10 @@ public class MdmMaterialServiceImpl extends ServiceImpl<MdmMaterialMapper, MdmMa
             }
             // 校验基本单位是否存在
             String materialUnit = materialUnitMap.get(excelVO.getBasicUnit());
+            // 导出保留基本单位编码，导入同时接受字典名称与现有编码。
+            if (materialUnit == null && materialUnitMap.containsValue(excelVO.getBasicUnit())) {
+                materialUnit = excelVO.getBasicUnit();
+            }
             if (StrUtil.isEmpty(materialUnit)) {
                 errorMsg.add(excelVO.getBasicUnit() + "单位不存在");
             } else {
@@ -375,6 +383,7 @@ public class MdmMaterialServiceImpl extends ServiceImpl<MdmMaterialMapper, MdmMa
                 MdmMaterialEntity row = insertExcel(excelVO);
                 applyMaintenanceScope(row);
                 try {
+                    row.setInboundAllocationMode(MaterialInboundAllocationMode.fromExcel(excelVO.getInboundAllocationMode()).name());
                     validateMaintenanceGroup(row);
                     MdmMaterialMaintenanceValidator.validate(row);
                     insertList.add(row);
@@ -419,6 +428,8 @@ public class MdmMaterialServiceImpl extends ServiceImpl<MdmMaterialMapper, MdmMa
                 .map(material -> {
                     MdmMaterialExcelVO materialExcelVO = new MdmMaterialExcelVO();
                     BeanUtils.copyProperties(material, materialExcelVO);
+                    materialExcelVO.setInboundAllocationMode(
+                            MaterialInboundAllocationMode.fromCode(material.getInboundAllocationMode()).getLabel());
                     materialExcelVO.setMaterialAttribute(materialAttributeMap.get(material.getMaterialAttribute()));
                     materialExcelVO.setMaterialType(materialTypeMap.get(material.getMaterialType()));
                     return materialExcelVO;

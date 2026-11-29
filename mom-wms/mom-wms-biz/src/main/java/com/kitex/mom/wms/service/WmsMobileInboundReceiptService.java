@@ -21,6 +21,7 @@ import com.kitex.mom.wms.mapper.WmsInNoticeDetailMapper;
 import com.kitex.mom.wms.mapper.WmsInNoticeMapper;
 import com.kitex.mom.wms.mapper.WmsMobileInboundReceiptMapper;
 import com.kitex.mom.wms.mapper.WmsMobileInboundReceiptMapper.Receipt;
+import com.kitex.mom.wms.service.bill.WmsReceiptReportSources;
 import com.kitex.mom.wms.service.inBill.WmsInBillFactory;
 import com.kitex.mom.wms.service.inNotice.WmsInNoticeFactory;
 import lombok.RequiredArgsConstructor;
@@ -141,11 +142,8 @@ public class WmsMobileInboundReceiptService {
 	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 	public WmsInNoticeEntity sources(Long noticeId) {
 		Scope scope = scope();
-		require(noticeId != null && noticeId > 0, "请指定原入库通知");
-		WmsInNoticeEntity notice = notices.selectById(noticeId);
-		String warehouse = warehouse(notice == null ? null : notice.getWarehouseCode());
-		checkNoticeScope(notice, scope, noticeId, warehouse);
-		checkPermission(notice.getBillType(), warehouse);
+		WmsInNoticeEntity notice = authorizedSource(scope, noticeId);
+		String warehouse = notice.getWarehouseCode();
 		var result = WmsInNoticeFactory.getHandler(notice.getBillType()).selectByIdApp(noticeId);
 		checkNoticeScope(result, scope, noticeId, warehouse);
 		require(Objects.equals(result.getBillType(), notice.getBillType()) && result.getDetailList() != null,
@@ -158,7 +156,22 @@ public class WmsMobileInboundReceiptService {
 							&& Objects.equals(detail.getWarehouseCode(), warehouse),
 					"收货来源明细不属于原通知或当前组织，请重新读取");
 		}
+		result.setReportSources(WmsReceiptReportSources.forMobileNotice(result));
 		return result;
+	}
+
+	/** 只读关联事实时沿移动收货原入口校验岗位、工厂与原仓，避免为查分摊装载整张通知明细。 */
+	public WmsInNoticeEntity authorizedSource(Long noticeId) {
+		return authorizedSource(scope(), noticeId);
+	}
+
+	private WmsInNoticeEntity authorizedSource(Scope scope, Long noticeId) {
+		require(noticeId != null && noticeId > 0, "请指定原入库通知");
+		WmsInNoticeEntity notice = notices.selectById(noticeId);
+		String warehouse = warehouse(notice == null ? null : notice.getWarehouseCode());
+		checkNoticeScope(notice, scope, noticeId, warehouse);
+		checkPermission(notice.getBillType(), warehouse);
+		return notice;
 	}
 
 	/**

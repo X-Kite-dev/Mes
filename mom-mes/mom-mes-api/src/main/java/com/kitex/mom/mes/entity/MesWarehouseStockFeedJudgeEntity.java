@@ -29,6 +29,27 @@ import java.time.LocalDateTime;
 @TableName("mes_warehouse_stock_feed_judge")
 public class MesWarehouseStockFeedJudgeEntity extends BaseEntity<MesWarehouseStockFeedJudgeEntity> {
 
+    /** 操作人选中的原线边库存主键，按组退散料时为空。 */
+    @Schema(description = "指定退回的原线边库存行")
+    private Long sourceStockId;
+
+    /** 原库存行上的实物码，按原签收判定是否为单件。 */
+    @Schema(description = "原线边库存条码")
+    private String returnBarcode;
+
+    /** 原仓储签收已证明是单件，退料和收货数量固定为 1。 */
+    @Schema(description = "是否按原签收序列号整件退回")
+    private Boolean wholePiece;
+
+    /** WMS 已记账的实收原码，短收为零时为空。 */
+    @Schema(description = "仓储实际收回的原序列号")
+    private String receivedPieceBarcode;
+
+    /** 最近实收回执证明的原始 WMS 入库流水号。 */
+    @Schema(description = "仓储单件实收流水")
+    private String receivedPieceFlowId;
+
+
     @Schema(description = "工作流版本；V2为受控退库，LEGACY为升级前历史单")
     private String workflowVersion;
 

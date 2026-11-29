@@ -228,6 +228,9 @@ public class PlnMpsRemainingCommitmentServiceImpl
                     stale = String.join("；", evaluation.getGaps());
                 } else {
                     require(evaluation.getGaps().isEmpty(), "当前执行依据待核，保留待审版本：" + String.join("；", evaluation.getGaps()));
+                    if (calculator.needsNewBaseline(baseline, current)) {
+                        stale = "旧待审版本缺少整件来源口径，须重新采集确认观察并编制分期";
+                    }
                 }
                 try {
                     dates(schedules, baseline, policy);

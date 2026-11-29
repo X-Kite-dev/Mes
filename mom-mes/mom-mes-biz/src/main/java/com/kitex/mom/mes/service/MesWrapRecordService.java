@@ -14,9 +14,9 @@ import java.util.List;
 public interface MesWrapRecordService extends IService<MesWrapRecordEntity> {
 
     /**
-     * 为拆出内容核对原报工模式。重组子行继承原报告，不能从当前目标箱类型推断能否拆量。
+     * 为来源行和目标箱已有成员核对原报工模式、产出及质量余额。部分放行后无法按装箱行定位已放行实物。
      *
-     * @param records 本页或本次命令已读取的内容行，模式填入临时展示字段
+     * @param records 候选页或持有工单锁的命令读取的内容行，带回模式、原报工余额与质量限制
      * @param factory 已授权的实际工厂
      */
     void loadRepackModes(List<MesWrapRecordEntity> records, String factory);
@@ -28,4 +28,6 @@ public interface MesWrapRecordService extends IService<MesWrapRecordEntity> {
      */
     void removeData(Long id);
 
-} 
+    /** 按本页装箱成员读取当前组织下的原报工与质量余额，历史断链保留空值。 */
+    void loadBoxReportSources(List<MesWrapRecordEntity> records, String factory);
+}

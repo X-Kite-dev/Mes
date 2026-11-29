@@ -76,8 +76,9 @@ public class WmsMesMaterialReturnReceiptOutboxService {
 
 	public int processDue(int limit) {
 		int delivered = 0;
-		for (WmsMesMaterialReturnReceiptOutboxEntity candidate : mapper.dueAcrossTenants(
-				Math.min(100, Math.max(1, limit)))) {
+		int batchSize = Math.min(100, Math.max(1, limit));
+		var candidates = mapper.dueAcrossTenants(LocalDateTime.now(), batchSize);
+		for (WmsMesMaterialReturnReceiptOutboxEntity candidate : candidates) {
 			String previous = FactoryContextHolder.getFactoryCode();
 			try {
 				FactoryContextHolder.setFactoryCode(candidate.getFactoryCode());
@@ -235,6 +236,13 @@ public class WmsMesMaterialReturnReceiptOutboxService {
 				.setOverageQuantity(zero(notice.getReturnOverageNum())).setFinalReceipt(finalReceipt)
 				.setReceiptStatus(receiptStatus)
 				.setReceiptTime(bill != null && bill.getInTime() != null ? bill.getInTime() : LocalDateTime.now());
+		var pieces = mapper.piecePostings(notice.getTenantId(), notice.getFactoryCode(), notice.getId());
+		if (!pieces.isEmpty()) {
+			require(pieces.size() == 1, "单件退库实收对应多条仓储流水，请核对原通知");
+			var piece = pieces.get(0);
+			event.setVersion(2).setExpectedPieceBarcode(piece.expectedBarcode()).setReceivedPieceBarcode(piece.actualBarcode())
+					.setReceivedPieceFlowId(piece.flowId() == null ? null : piece.flowId().toString());
+		}
 		event.setFingerprint(event.calculateFingerprint());
 		return event;
 	}

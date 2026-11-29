@@ -28,9 +28,21 @@ public interface MesWarehouseLiveStockService extends IService<MesWarehouseLiveS
     Boolean inStock(MesWarehouseLiveStockInoutDTO mesWarehouseLiveStock);
 
     /**
+     * 在调用方事务中办理线边入库并返回本次实际新增的收发流水主键。
+     * 用于需要把新流水与原出库逐行登记的业务，单据、库存与流水一起提交。
+     *
+     * @param request 已确定物料、数量及业务来源的入库请求
+     * @return 本次入库的 mes_warehouse_inout 主键
+     */
+    Long inStockWithFlowId(MesWarehouseLiveStockInoutDTO request);
+
+    /**
      * 线边库实时库存出库
      */
     Boolean outStock(MesWarehouseLiveStockInoutDTO mesWarehouseLiveStock);
+
+	/** 含检报工批准事务仅从该笔原产出仍待判、未保全的库存扣减，沿正式出库内核生成流水。 */
+	void outPendingCorrection(MesWarehouseLiveStockInoutDTO request);
 
     /**
      * 仅内部原业务事务取得真实逐库存行OUT全集；必须已有事务，不新开HTTP或客户端跳过参数。

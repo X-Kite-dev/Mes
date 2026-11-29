@@ -20,7 +20,10 @@ import com.kitex.mom.mes.dto.MesDispatchHistoryDTO.Detail;
 import com.kitex.mom.mes.dto.MesDispatchHistoryDTO.NoteCommand;
 import com.kitex.mom.mes.dto.MesDispatchHistoryDTO.PrintCommand;
 import com.kitex.mom.mes.dto.MesDispatchHistoryDTO.Query;
+import com.kitex.mom.mes.dto.MesDispatchReportOutputDTO;
 import com.kitex.mom.mes.entity.MesDispatchHistoryNoteEntity;
+import com.kitex.mom.mes.entity.MesTaskArrangeEntity;
+import com.kitex.mom.mes.entity.MesTaskReportEntity;
 import com.kitex.mom.mes.mapper.MesDispatchHistoryMapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -145,6 +148,93 @@ public class MesDispatchHistoryService {
                 (long) (q.getCurrent() - 1) * q.getSize()));
         return result;
     }
+
+	/**
+	 * 从实际派工主键定位报工。历史报工仅保存业务编码，所选工单、工序和派工组合须唯一。
+	 * 原报工、部分纠正及完整冲销取自同一快照，翻页时仍返回整张派工的分组数量。
+	 *
+	 * @param arrangeId 当前租户工厂内的原派工主键文本
+	 * @param current 明细页码，从 1 开始
+	 * @param size 每页明细上限，最多 100 笔
+	 * @return 指定派工的分组总量及当前页原报工
+	 */
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesDispatchReportOutputDTO.View reportOutput(String arrangeId, int current, int size) {
+		var scope = context("read");
+		pageBounds(current, size);
+		var arrange = reportSource(scope, arrangeId);
+		var summaries = mapper.reportTotals(arrange);
+		long total = summaries.stream().mapToLong(MesDispatchReportOutputDTO.Summary::count).sum();
+		var rows = mapper.reportPage(arrange, size, (long) (current - 1) * size);
+		return new MesDispatchReportOutputDTO.View(scope.tenant().toString(), scope.factory(), arrange.getTaskCode(),
+				arrange.getProduceTaskCode(), arrange.getId().toString(), arrange.getCode(), current, size, total, summaries, rows);
+	}
+
+	/** 报工原件的任务号来自当时留存的证据。打开事件明细另须能核到同一工单、工序及请求的原报检。 */
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesDispatchReportOutputDTO.InspectionSource reportInspections(String arrangeId, String reportId) {
+		var scope = context("read");
+		var arrange = reportSource(scope, arrangeId);
+		return inspectionSource(arrange, reportId, mapper.reportQualitySource(arrange, id(reportId)));
+	}
+
+	private MesDispatchReportOutputDTO.InspectionSource inspectionSource(MesTaskArrangeEntity arrange, String reportId,
+			MesTaskReportEntity report) {
+		require(report != null, "当前派工未查到这笔报工");
+		var inspections = MesReportQualityLinks.read(mapper, arrange.getTenantId(), arrange.getFactoryCode(), report);
+		return new MesDispatchReportOutputDTO.InspectionSource(arrange.getTenantId().toString(), arrange.getFactoryCode(),
+				arrange.getTaskCode(), arrange.getProduceTaskCode(), arrange.getId().toString(), reportId, inspections);
+	}
+
+	/**
+	 * 逐笔比对同工序报工引用的原报检。任务送检总量由 QMS 保存，这里只返回每笔 MES 原报工实际可核的余额。
+	 * @param arrangeId 进入核对的派工主键
+	 * @param reportId 选中的原报工主键
+	 * @param recordId 原报工快照及生成记录共同证明的报检主键
+	 * @param after 上一页末笔候选报工号，首页为 0
+	 */
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesDispatchReportOutputDTO.InspectionReports inspectionReports(String arrangeId, String reportId,
+			String recordId, String after) {
+		var arrange = reportSource(context("read"), arrangeId);
+		var selected = mapper.reportQualitySource(arrange, id(reportId));
+		var origin = inspectionSource(arrange, reportId, selected);
+		long record = id(recordId);
+		var matches = origin.inspections().stream().filter(item -> recordId.equals(item.recordId())).toList();
+		require(matches.size() == 1, "原报工未唯一引用该报检，请核对原派工");
+		var inspection = matches.get(0);
+		long task = id(inspection.inspectionId());
+		var candidates = mapper.inspectionReports(arrange, "(^|[^0-9])" + task + "([^0-9]|$)",
+				"0".equals(after) ? 0L : id(after), MesReportQualityLinks.PAGE_SIZE + 1);
+		var source = new MesReportQualityLinks.Origin(task, record, inspection.sourceRequestId(), inspection.stage(),
+				origin.taskCode(), origin.operationCode());
+		var page = MesReportQualityLinks.page(candidates, source);
+		var entry = MesReportQualityLinks.row(selected, arrange.getShiftCode(), arrange.getShiftName());
+		return new MesDispatchReportOutputDTO.InspectionReports(origin, inspection, entry, page.rows(),
+				page.unverified(), page.nextAfter());
+	}
+
+	/** 为质检岗核实本次交接的 MES 来源。仅待判或部分判定的实际产出允许首次交接。 */
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesDispatchReportOutputDTO.HandoverSource handoverSource(String arrangeId, String reportId) {
+		var arrange = reportSource(context("read"), arrangeId);
+		var report = mapper.reportQualitySource(arrange, id(reportId));
+		var origin = inspectionSource(arrange, reportId, report);
+		var row = MesReportQualityLinks.row(report, arrange.getShiftCode(), arrange.getShiftName());
+		boolean awaiting = "EFFECTIVE".equals(report.getStatus())
+				&& ("PENDING".equals(report.getQualityQuantityStatus()) || "PARTIAL".equals(report.getQualityQuantityStatus()))
+				&& row.balance().pending() != null && new BigDecimal(row.balance().pending()).signum() > 0;
+		return new MesDispatchReportOutputDTO.HandoverSource(origin, row, awaiting, report.getQualityEvidenceFingerprint());
+	}
+
+	/** 旧报工只保存业务编码。发生重号时先核原件，禁止将同码派工的报工混在一起。 */
+	private MesTaskArrangeEntity reportSource(Context scope, String arrangeId) {
+		var arrange = mapper.arrange(scope.tenant(), scope.factory(), id(arrangeId));
+		require(arrange != null && !blank(arrange.getCode()) && !blank(arrange.getTaskCode())
+				&& !blank(arrange.getProduceTaskCode()), "当前工厂未找到具有完整工单和工序来源的派工");
+		require(mapper.uniqueReportSource(arrange), "报工对应的工单、工序或派工缺失或不唯一，请核对原件");
+		return arrange;
+	}
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public Detail detail(String arrangeId) {

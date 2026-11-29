@@ -520,6 +520,25 @@ public class PlnMpsService {
     }
 
     /**
+     * 为当前工厂的原需求预览两份可执行桶数量。查询不保存候选，提交时仍复核完整需求和当前策略。
+     * @return 原单位的十进制文本，避免 Web 数字转换改变大数量或小数尾差
+     */
+    public List<String> splitBucket(String factory, Long demandId, BigDecimal quantity) {
+        requireFactoryAccess(factory, "read");
+        PlnProductDemandEntity source = demand(demandId, false);
+        validateSource(source, factory);
+        require(fitsQuantity(quantity) && quantity.signum() > 0 && quantity.compareTo(source.getNeedNum()) <= 0,
+                "拆分数量须为原需求范围内的正数，最多六位小数");
+        String product = source.getProductCode();
+        var catalog = lotSizingService.load(factory, List.of(product));
+        var range = lotSizingService.range(quantity, catalog.policies().get(product), catalog.whole(product));
+        List<BigDecimal> parts = range.splitPair(quantity);
+        require(!parts.isEmpty(), "需求[" + source.getDemandNo() + "] 物料[" + product + "] 数量 "
+                + quantity.stripTrailingZeros().toPlainString() + " 无法按当前物料口径和批量范围拆成两个合法时间桶");
+        return parts.stream().map(value -> value.stripTrailingZeros().toPlainString()).toList();
+    }
+
+    /**
      * OMS交付承诺变更不得绕开已发布MPS版本；须先走MPS受控修订。
      */
     public boolean hasActiveLine(Long demandId) {
@@ -815,7 +834,7 @@ public class PlnMpsService {
                                          PlnMpsLotSizingService.Catalog current) {
         require(lines.stream().allMatch(line -> StrUtil.isNotBlank(line.getLotPolicyEvidenceFingerprint())
                         && Objects.equals(line.getLotPolicyEvidenceFingerprint(), current.evidenceFingerprint())),
-                "生产批量策略目录在复核前已变化，请驳回后重新编制");
+                "生产批量策略或物料整件口径在复核前已变化，请驳回后重新编制");
         for (PlnMpsLineEntity line : lines) {
             MdmProductionLotPolicyEntity policy = current.policies().get(line.getProductCode());
             if (policy == null) {

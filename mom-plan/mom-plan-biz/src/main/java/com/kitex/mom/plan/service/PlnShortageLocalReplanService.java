@@ -90,4 +90,7 @@ public interface PlnShortageLocalReplanService {
      * @return 回退状态、恢复后的完工时间和 MES 回退后指纹
      */
     PlanShortageLocalReplanDTO.PublishReceipt rollback(PlanShortageLocalReplanDTO.RollbackCommand command);
+
+    /** 按原方案、动作及请求号查询计划回执或车间应用记录。查询不修改两端排程。 */
+    PlanShortageLocalReplanDTO.DecisionStatus decisionStatus(Long caseId, String action, String requestId);
 }

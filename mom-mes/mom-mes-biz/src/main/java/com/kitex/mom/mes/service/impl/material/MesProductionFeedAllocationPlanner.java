@@ -68,12 +68,11 @@ public class MesProductionFeedAllocationPlanner {
         List<OutputDemand> outputs = outputs(scope, requestedOutputs);
         BigDecimal processed = amount(outputs.stream().map(OutputDemand::quantity)
                 .reduce(BigDecimal.ZERO, BigDecimal::add), false, "本次全部产出加工总量");
-        List<Cursor> feeds = feeds(scope, lockedFeeds);
+        List<Cursor> feeds = feeds(scope, lockedFeeds, selected == null ? null : selected.keySet());
 		if (selected != null) {
 			var ids = new HashSet<Long>();
 			feeds.forEach(cursor -> ids.add(cursor.feed.getId()));
 			require(ids.containsAll(selected.keySet()), "所选投料来源不在实际派工许可集合内");
-			feeds.removeIf(cursor -> !selected.containsKey(cursor.feed.getId()));
 			for (var cursor : feeds) {
 				BigDecimal quantity = amount(selected.get(cursor.feed.getId()), false, "本件指定实际耗量");
 				require(quantity.compareTo(cursor.remaining()) <= 0, "所选投料当前余额不足");
@@ -204,7 +203,7 @@ public class MesProductionFeedAllocationPlanner {
     /**
      * 只更新独立游标，不能提前修改实体usedNum，让后续必要CAS拿不到真实before。
      */
-    private List<Cursor> feeds(Scope scope, List<MesWarehouseFeedEntity> locked) {
+    private List<Cursor> feeds(Scope scope, List<MesWarehouseFeedEntity> locked, Set<Long> selectedIds) {
         var result = new ArrayList<Cursor>();
         var ids = new HashSet<Long>();
         LocalDate today = LocalDate.now();
@@ -219,10 +218,18 @@ public class MesProductionFeedAllocationPlanner {
                             && Boolean.FALSE.equals(feed.getIsLock())
                             && (feed.getMatValidEndDate() == null || !feed.getMatValidEndDate().isBefore(today)),
                     "投料不是本次实际组织/原工单工序派工的可用来源");
+            // 指定实物报工只分摊所选来源，旁行待核的历史实耗不参与本次计算。
+            if (selectedIds != null && !selectedIds.contains(feed.getId())) {
+                continue;
+            }
             BigDecimal total = amount(feed.getFeedNum(), true, "原实际投料总量");
-            BigDecimal used = amount(Objects.requireNonNullElse(feed.getUsedNum(), BigDecimal.ZERO), true, "原投料已用量");
-            require(used.compareTo(total) <= 0, "原投料已用量超过总量，不能继续分配");
-            result.add(new Cursor(feed, total, used));
+            // 旧账可缺实耗。保留未知值，只有本次确实要计算该来源余额时才要求核清。
+            BigDecimal used = feed.getUsedNum() == null ? null : amount(feed.getUsedNum(), true, "原投料已用量");
+            require(used == null || used.compareTo(total) <= 0, "原投料已用量超过总量，不能继续分配");
+            BigDecimal effective = amount(feed.effectiveFeedQuantity(), true, "扣除撤料的有效投料量");
+            require(effective.compareTo(total) <= 0 && (used == null || used.compareTo(effective) <= 0),
+                    "实耗与已撤数量超过原投料");
+            result.add(new Cursor(feed, total, used, effective));
         }
         result.sort(Comparator.comparing((Cursor cursor) -> cursor.feed.getFeedTime(),
                 Comparator.nullsLast(Comparator.naturalOrder())).thenComparing(cursor -> cursor.feed.getId()));
@@ -334,15 +341,16 @@ public class MesProductionFeedAllocationPlanner {
         private BigDecimal used;
 		private BigDecimal limit;
 
-        private Cursor(MesWarehouseFeedEntity feed, BigDecimal total, BigDecimal used) {
+        private Cursor(MesWarehouseFeedEntity feed, BigDecimal total, BigDecimal used, BigDecimal effective) {
             this.feed = feed;
             this.total = total;
             this.used = used;
-			this.limit = total;
+			this.limit = effective;
         }
 
         private BigDecimal remaining() {
-			return limit.subtract(used);
+            require(used != null, "原投料已用量未知，请先核对所用来源");
+            return limit.subtract(used);
         }
     }
 }

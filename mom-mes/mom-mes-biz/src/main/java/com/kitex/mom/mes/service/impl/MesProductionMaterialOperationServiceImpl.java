@@ -152,10 +152,7 @@ public class MesProductionMaterialOperationServiceImpl
             var cas = new LambdaUpdateWrapper<MesWarehouseFeedEntity>().eq(MesWarehouseFeedEntity::getId, line.getFeedId())
                     .eq(MesWarehouseFeedEntity::getTenantId, source.getTenantId()).eq(MesWarehouseFeedEntity::getFactoryCode, factory)
                     .eq(MesWarehouseFeedEntity::getFeedNum, line.getFeedNum())
-                    .and(w -> {
-                        w.eq(MesWarehouseFeedEntity::getUsedNum, line.getUsedBeforeNum());
-                        if (line.getUsedBeforeNum().signum() == 0) w.or().isNull(MesWarehouseFeedEntity::getUsedNum);
-                    });
+                    .eq(MesWarehouseFeedEntity::getUsedNum, line.getUsedBeforeNum());
             require(feeds.update(null, cas.set(MesWarehouseFeedEntity::getUsedNum, line.getUsedAfterNum())) == 1,
                     "实际投料耗用更新失败，整笔回滚");
             var persisted = feeds.selectById(line.getFeedId());

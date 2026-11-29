@@ -40,13 +40,27 @@ public class MesInspectionRevisionHold {
     }
 
     public void requireOpen(String root) {
+        authorizeApplication(root, null);
+    }
+
+    /** 根锁内区分普通生产写入与退回回执确认；其他质检修订、工单及检验记录不能借用本申请。 */
+    Long authorizeApplication(String root, Long record) {
         installed();
-        if (!"read committed".equals(mapper.isolation()))
+        if (!"read committed".equals(mapper.isolation())) {
             throw new CheckedException("生产写锁须使用READ COMMITTED事务，禁止沿旧快照写入");
-        if (mapper.held(
-                TenantContextHolder.getTenantId(),
-                FactoryContextHolder.getFactoryCode(),
-                root)
-                > 0) throw new CheckedException("生产工单正在进行质检修订核验，请等待完成或正式取消");
+        }
+        Long tenant = TenantContextHolder.getTenantId();
+        String factory = FactoryContextHolder.getFactoryCode();
+        long count = mapper.held(tenant, factory, root);
+        if (count == 0) {
+            return null;
+        }
+        if (record != null && count == 1) {
+            Long request = mapper.heldReturn(tenant, factory, root, record);
+            if (request != null) {
+                return request;
+            }
+        }
+        throw new CheckedException("生产工单正在进行质检修订或放行退回保全，请等待完成或正式取消");
     }
 }

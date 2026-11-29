@@ -29,6 +29,14 @@ public class WmsMaterialReceiptEvidenceController {
         return R.ok(sources.source(detailId));
     }
 
+    /** 查询 MES 正在核对的单行配送进度，待派和在途也可查。 */
+    @Inner
+    @GetMapping("/delivery-progress/{detailId}")
+    public R<WmsLineDeliveryEvidenceDTO> deliveryProgress(@PathVariable Long detailId) {
+        return R.ok(lineDeliveryService.progress(detailId));
+    }
+
+    /** 现场签收只接受已到达、到达有差异或已核销的配送行。 */
     @Inner
     @GetMapping("/line-delivery/{detailId}")
     public R<WmsLineDeliveryEvidenceDTO> lineDelivery(@PathVariable Long detailId) {

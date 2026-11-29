@@ -1,5 +1,8 @@
 package com.kitex.mom.tpm.controller;
 
+import com.kitex.common.security.annotation.Inner;
+import com.kitex.mom.tpm.dto.TpmStationPowerObservation;
+import com.kitex.mom.tpm.dto.TpmStationPowerOriginal;
 import cn.hutool.core.util.ArrayUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
@@ -139,12 +142,39 @@ public class TpmCheckTaskController {
     }
 
 
+    /** 工站经 MES 验证原派工，实名用户提交本次机模点检。 */
+    @Inner
+    @PostMapping("/internal/station-power")
+    public R<Map<String, Object>> startStation(@RequestBody DeviceCheckTaskStartDto dto) {
+        if (dto.getPowerRequestId() == null || dto.getSourceArrangeId() == null) {
+            return R.failed("缺少原工站请求或派工");
+        }
+        return R.ok(tpmCheckTaskService.start(dto));
+    }
+
+    /** 按原工站请求取已办结的冻结检项，供 MES 补记原操作。 */
+    @Inner
+    @GetMapping("/internal/station-power/original")
+    public R<TpmStationPowerOriginal> stationPowerOriginal(@RequestParam String requestId) {
+        return R.ok(tpmCheckTaskService.stationPowerOriginal(requestId));
+    }
+
+    /** 内部只读核对实际工厂、原人员的设备点检回执。 */
+    @Inner
+    @GetMapping("/internal/station-power")
+    public R<TpmStationPowerObservation> observeStationPower(@RequestParam String requestId) {
+        return R.ok(tpmCheckTaskService.observeStationPower(requestId));
+    }
+
     /**
      * 设备点检-开机
      */
     @PostMapping("/start")
     @Operation(summary = "设备点检-开机", description = "设备点检-开机")
     public R<Map<String, Object>> start(@RequestBody DeviceCheckTaskStartDto startDto) {
+        if (startDto.getPowerRequestId() != null) {
+            return R.failed("请从原工站提交带请求号的设备开机");
+        }
         return R.ok(tpmCheckTaskService.start(startDto));
     }
 
@@ -169,6 +199,23 @@ public class TpmCheckTaskController {
     public R handle(@RequestBody TpmCheckTaskEntity tpmCheckTask) {
         return R.ok(tpmCheckTaskService.handle(tpmCheckTask));
     }
+
+	/** 解除岗位按原任务读取封锁及解除结果。 */
+	@GetMapping("/{id}/release-state")
+	@PreAuthorize("@pms.hasPermission('tpm_tpmCheckTask_release')")
+	@Operation(summary = "核对点检解除回执")
+	public R<TpmCheckTaskDTO.ReleaseState> releaseState(@PathVariable("id") Long id) {
+		return R.ok(tpmCheckTaskService.releaseState(id));
+	}
+
+	/** 解除岗位从原封锁选单；设备和组织均从服务端的点检任务读取。 */
+	@GetMapping("/{id}/release-repairs")
+	@PreAuthorize("@pms.hasPermission('tpm_tpmCheckTask_release')")
+	@Operation(summary = "选择解除点检封锁所依据的维修单")
+	public R<TpmCheckTaskDTO.ReleaseRepairs> releaseRepairs(@PathVariable("id") Long id,
+			@RequestParam(defaultValue = "") String keyword, @RequestParam(defaultValue = "1") int page) {
+		return R.ok(tpmCheckTaskService.releaseRepairs(id, keyword, page));
+	}
 
     @PostMapping("/release-block")
     @PreAuthorize("@pms.hasPermission('tpm_tpmCheckTask_release')")

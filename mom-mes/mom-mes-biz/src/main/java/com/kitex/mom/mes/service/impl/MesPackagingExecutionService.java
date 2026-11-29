@@ -20,6 +20,7 @@ import com.kitex.mom.mdm.feign.RemoteEmployeeService;
 import com.kitex.mom.mdm.feign.RemoteFactoryModelService;
 import com.kitex.mom.mes.api.feign.RemotePackagingStationPermissionService;
 import com.kitex.mom.mes.dto.MesPackagingDTO;
+import com.kitex.mom.mes.dto.MesReportInboundLedger;
 import com.kitex.mom.mes.dto.MesTaskReportResult;
 import com.kitex.mom.mes.dto.MesTaskReportVO;
 import com.kitex.mom.mes.entity.MesPackagingAdoptionEntity;
@@ -92,6 +93,7 @@ public class MesPackagingExecutionService {
 	private final RemoteEmployeeService employees;
 	private final RemoteContainerBarcodeService containerBarcodes;
 	private final PermissionService permissions;
+	private final MesReportInboundLedgerReader inboundLedger;
 
 	/**
 	 * 新派工保存后同事务冻结真实包装规则及条码原定义；非包装节点不创建采用账。
@@ -116,8 +118,30 @@ public class MesPackagingExecutionService {
 				.eq(MesWrapRuleEntity::getWrapCode, code(arrange.getWrapRuleCode(), "包装规则"))
 				.eq(MesWrapRuleEntity::getStatus, true).last("LIMIT 2"));
 		require(candidates.size() == 1, "新包装派工须有唯一已启用的本工厂包装规则");
-		compatible(arrange, candidates.get(0));
-		writeAdoption(arrange, candidates.get(0), "NEW_DISPATCH", "派工冻结");
+		MesWrapRuleEntity rule = candidates.get(0);
+		compatible(arrange, rule);
+		if (mode == ReportModeEnum.PACKAGE_QUANTITY) {
+			validateQuantityBox(arrange, rule.getCapacity());
+		}
+		writeAdoption(arrange, rule, "NEW_DISPATCH", "派工冻结");
+	}
+
+	/** 数量报工一笔占用一只外部容器。一次报完的派工必须能用原箱容量容纳整笔必报量。 */
+	private void validateQuantityBox(MesTaskArrangeEntity arrange, int capacity) {
+		if (StrUtil.isBlank(arrange.getExecutionPolicySnapshot())) {
+			// 历史无模板工艺沿兼容契约允许分批。
+			return;
+		}
+		var policy = JSONUtil.parseObj(arrange.getExecutionPolicySnapshot());
+		if (Boolean.TRUE.equals(policy.getBool("partialReportAllowed"))) {
+			return;
+		}
+		require(positive(arrange.getNoticeNum()), "数量包装派工缺少有效配额");
+		BigDecimal required = MesExecutionQuantityCompatibility.initialReportLimit(arrange.getNoticeNum(),
+				policy.getBool("overReportAllowed"), policy.getBigDecimal("overReportRate", BigDecimal.ZERO));
+		require(required.compareTo(BigDecimal.valueOf(capacity)) <= 0,
+				"本次派工要求一次报完" + required.stripTrailingZeros().toPlainString() + "，超过每箱容量" + capacity
+						+ "，请调整派工配额、包装规则或模板分批设置");
 	}
 
 	/**
@@ -208,7 +232,16 @@ public class MesPackagingExecutionService {
 				&& report.getReportNum().compareTo(BigDecimal.valueOf(adoption.getCapacity())) <= 0,
 				"本次数量包装须大于零且不超过已采用的每箱容量");
 		// 待检也必须先有本组织有效外部容器身份，不能先记产再等封箱时发现外码串厂或已占用。
-		assertExternalContainer(report.getTransferCode(), arrange.getFactoryCode());
+		String container = code(report.getTransferCode(), "外部容器码");
+		require(container.equals(report.getTransferCode()), "报工原码与外部容器码不一致，请核对条码首尾空白");
+		String factory = arrange.getFactoryCode();
+		// 不同派工可同时扫到同一只空容器。锁随报工事务释放，锁内重读初封和待封来源。
+		String containerLock = json(List.of("MES_QUANTITY_CONTAINER", tenant().toString(), container));
+		require(Integer.valueOf(1).equals(seals.lockRequest(containerLock)), "未取得容器报工锁");
+		// 人工封箱可在两次读取之间完成，先核待封再核箱档，覆盖待封转初封的交接。
+		require(seals.pendingContainer(tenant(), factory, container).isEmpty() && findBox(factory, container) == null,
+				"该容器已有报工或初封记录，请扫描原码核对");
+		assertExternalContainer(container, factory);
 		MesWrapRecordEntity record = stage(arrange, report, report.getReportNum());
 		if (!released(report, report.getReportNum())) {
 			return;
@@ -319,7 +352,9 @@ public class MesPackagingExecutionService {
 				.eq(MesPackagingSealEntity::getArrangeId, arrange.getId())
 				.eq(MesPackagingSealEntity::getAcceptedStatus, "ACCEPTED")
 				.orderByDesc(MesPackagingSealEntity::getAcceptedAt).orderByDesc(MesPackagingSealEntity::getId).last("LIMIT 1"));
-		return new MesPackagingDTO.Progress().setArrangeCode(arrange.getCode()).setReportMode(mode(arrange).name())
+		return new MesPackagingDTO.Progress().setTenantId(arrange.getTenantId().toString())
+				.setFactoryCode(factory).setArrangeId(arrange.getId().toString())
+				.setArrangeCode(arrange.getCode()).setReportMode(mode(arrange).name())
 				.setAdoption(adoption == null ? null : adoptionView(adoption)).setStagedRecords(pending)
 				.setStagedQuantity(staged.stream().map(MesWrapRecordEntity::getQuantity).reduce(BigDecimal.ZERO, BigDecimal::add))
 				.setLatestSeal(latest == null ? null : receiptView(latest, Objects.equals(latest.getActorId(), actorId())));
@@ -337,25 +372,7 @@ public class MesPackagingExecutionService {
 		String filter = StrUtil.trimToEmpty(identifier);
 		require(view != null && page >= 1 && filter.length() <= 200, "箱内查询条件无效");
 		installed();
-		var wrap = wraps.selectOne(new LambdaQueryWrapper<MesWrapEntity>()
-				.eq(MesWrapEntity::getTenantId, tenant()).eq(MesWrapEntity::getFactoryCode, factory)
-				.eq(MesWrapEntity::getWrapCode, boxCode));
-		require(wrap != null, "当前工厂未找到该生产箱码");
-		if (!permissions.hasPermission("mesWrap:show")) {
-			var owner = arrange(code(wrap.getArrangeCode(), "箱档所属派工"), factory, false);
-			assertAssigned(owner);
-			require(Objects.equals(owner.getTaskCode(), wrap.getTaskCode())
-					&& Objects.equals(owner.getProduceTaskCode(), wrap.getProcedureTaskCode()), "箱档归属待核对");
-			// 重组后箱内可能有其他派工内容，普通作业员不能经此查询他人来源。
-			require(records.selectCount(packedContents(factory, boxCode).and(other -> other
-					.isNull(MesWrapRecordEntity::getArrangeCode)
-					.or().ne(MesWrapRecordEntity::getArrangeCode, owner.getCode())
-					.or().isNull(MesWrapRecordEntity::getTaskCode)
-					.or().ne(MesWrapRecordEntity::getTaskCode, owner.getTaskCode())
-					.or().isNull(MesWrapRecordEntity::getProcedureTaskCode)
-					.or().ne(MesWrapRecordEntity::getProcedureTaskCode, owner.getProduceTaskCode()))) == 0,
-					"箱内含其他派工的来源，请由有包装查看权限的人员核对");
-		}
+		var wrap = readableBox(factory, boxCode);
 		var seal = seals.selectOne(new LambdaQueryWrapper<MesPackagingSealEntity>()
 				.eq(MesPackagingSealEntity::getTenantId, tenant()).eq(MesPackagingSealEntity::getFactoryCode, factory)
 				.eq(MesPackagingSealEntity::getWrapId, wrap.getId()).eq(MesPackagingSealEntity::getWrapCode, boxCode)
@@ -368,22 +385,170 @@ public class MesPackagingExecutionService {
 		IPage<MesPackagingDTO.BoxItem> lines;
 		if (view == MesPackagingDTO.ContentView.INITIAL) {
 			require(seal != null, "该箱没有标准初封凭证，可查看当前内容");
-			lines = members.selectPage(new Page<>(page, 30), new LambdaQueryWrapper<MesPackagingSealMemberEntity>()
+			var pageMembers = members.selectPage(new Page<>(page, 30), new LambdaQueryWrapper<MesPackagingSealMemberEntity>()
 					.eq(MesPackagingSealMemberEntity::getTenantId, tenant()).eq(MesPackagingSealMemberEntity::getFactoryCode, factory)
 					.eq(MesPackagingSealMemberEntity::getSealId, seal.getId())
 					.eq(!filter.isEmpty(), MesPackagingSealMemberEntity::getTransferCode, filter)
-					.orderByAsc(MesPackagingSealMemberEntity::getMemberOrdinal)).convert(row ->
-							new MesPackagingDTO.BoxItem(row.getRecordId().toString(), row.getTransferCode(), decimal(row.getQuantity())));
+					.orderByAsc(MesPackagingSealMemberEntity::getMemberOrdinal));
+			var sources = MesBoxReportSources.load(reports, tenant(), factory,
+					pageMembers.getRecords().stream().map(MesPackagingSealMemberEntity::getReportId).toList());
+			lines = pageMembers.convert(row -> new MesPackagingDTO.BoxItem(row.getRecordId().toString(),
+					row.getTransferCode(), decimal(row.getQuantity()), MesBoxReportSources.verified(sources,
+							row.getReportId(), seal.getTenantId(), seal.getFactoryCode(), seal.getTaskCode(),
+							seal.getProduceTaskCode(), seal.getArrangeCode(), row.getTransferCode())));
 		} else {
-			lines = records.selectPage(new Page<>(page, 30), packedContents(factory, boxCode)
+			var pageRecords = records.selectPage(new Page<>(page, 30), packedContents(factory, boxCode)
 					.eq(!filter.isEmpty(), MesWrapRecordEntity::getTransferCode, filter)
-					.orderByAsc(MesWrapRecordEntity::getId)).convert(row ->
-							new MesPackagingDTO.BoxItem(row.getId().toString(), row.getTransferCode(), decimal(row.getQuantity())));
+					.orderByAsc(MesWrapRecordEntity::getId));
+			var sources = MesBoxReportSources.load(reports, tenant(), factory,
+					pageRecords.getRecords().stream().map(MesWrapRecordEntity::getReportId).toList());
+			lines = pageRecords.convert(row -> new MesPackagingDTO.BoxItem(row.getId().toString(), row.getTransferCode(),
+					decimal(row.getQuantity()), MesBoxReportSources.forRecord(sources, row)));
 		}
-		return new MesPackagingDTO.BoxContents(factory, boxCode, wrap.getTaskCode(), wrap.getArrangeCode(),
+		return new MesPackagingDTO.BoxContents(tenant().toString(), factory, boxCode, wrap.getTaskCode(), wrap.getArrangeCode(),
 				seal == null ? wrap.getWrapCapacity() : seal.getCapacity(), seal == null ? null : seal.getSealMode(),
 				seal == null ? null : decimal(seal.getQuantity()), wrap.getStatus(), decimal(wrap.getCurrentQuantity()),
 				view, filter, page, lines.getTotal(), lines.getRecords());
+	}
+
+	/** 按完整箱码查询本厂现存箱档，拆空、作废的箱仍保留其初封身份。 */
+	private MesWrapEntity findBox(String factory, String boxCode) {
+		return wraps.selectOne(new LambdaQueryWrapper<MesWrapEntity>()
+				.eq(MesWrapEntity::getTenantId, tenant()).eq(MesWrapEntity::getFactoryCode, factory)
+				.eq(MesWrapEntity::getWrapCode, boxCode));
+	}
+
+	/** 核对箱档归属及作业员实际派工。含其他派工成员的现箱由具备包装查看权限的人员核账。 */
+	private MesWrapEntity readableBox(String factory, String boxCode) {
+		var wrap = findBox(factory, boxCode);
+		require(wrap != null, "当前工厂未找到该生产箱码");
+		if (!permissions.hasPermission("mesWrap:show")) {
+			var owner = arrange(code(wrap.getArrangeCode(), "箱档所属派工"), factory, false);
+			assertAssigned(owner);
+			require(Objects.equals(owner.getTaskCode(), wrap.getTaskCode())
+					&& Objects.equals(owner.getProduceTaskCode(), wrap.getProcedureTaskCode()), "箱档归属待核对");
+			requireOwnBoxContents(factory, List.of(boxCode), owner.getTaskCode(), owner.getProduceTaskCode(), owner.getCode());
+		}
+		return wrap;
+	}
+
+	/** 普通作业员只读原派工；历史混装箱由有包装查看权限的人员核账。多目标箱合并检查。 */
+	private void requireOwnBoxContents(String factory, List<String> boxes, String task, String procedure, String arrange) {
+		var foreignMembers = new LambdaQueryWrapper<MesWrapRecordEntity>()
+				.eq(MesWrapRecordEntity::getTenantId, tenant())
+				.eq(MesWrapRecordEntity::getFactoryCode, factory)
+				.in(MesWrapRecordEntity::getWrapCode, boxes)
+				.eq(MesWrapRecordEntity::getPackingStatus, "PACKED")
+				.and(other -> other.isNull(MesWrapRecordEntity::getArrangeCode)
+						.or().ne(MesWrapRecordEntity::getArrangeCode, arrange)
+						.or().isNull(MesWrapRecordEntity::getTaskCode)
+						.or().ne(MesWrapRecordEntity::getTaskCode, task)
+						.or().isNull(MesWrapRecordEntity::getProcedureTaskCode)
+						.or().ne(MesWrapRecordEntity::getProcedureTaskCode, procedure));
+		require(records.selectCount(foreignMembers) == 0, "箱内含其他派工的来源，请由有包装查看权限的人员核对");
+	}
+
+	/**
+	 * 分页读取指定箱码、成员码及装箱行所对应原报工的入库分配。历史箱保留拆出行，当前箱扫码要求该行仍在箱内。
+	 * 重组子行沿实际来源派工查询，不能通过已拆空的混装箱读取他人历史。
+	 * @return 整笔原报工的分配及释放量；实际收货另按申请指纹及仓库权限查询
+	 */
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesReportInboundLedger boxInbound(String wrapCode, String identifier, Long recordId, Long reportId,
+			boolean currentOnly, int page) {
+		String factory = access.require("read");
+		verifiedBoxMember(factory, wrapCode, identifier, recordId, reportId, currentOnly);
+		return inboundLedger.read(reportId, page);
+	}
+
+	/**
+	 * 从已授权箱单反查同一报工、成员和派工的当前分布。部分移出时旧行只贡献待装余量，新行贡献实际装入量。
+	 * @return 当前组织内可核实的装箱或待装记录，每页三十行
+	 */
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesPackagingDTO.MemberLocations memberLocations(String wrapCode, String identifier, Long recordId,
+			Long reportId, boolean currentOnly, int page) {
+		require(page >= 1, "页码须大于零");
+		String factory = access.require("read");
+		var member = verifiedBoxMember(factory, wrapCode, identifier, recordId, reportId, currentOnly);
+		var source = member.row();
+		var rows = records.selectPage(new Page<>(page, 30), new LambdaQueryWrapper<MesWrapRecordEntity>()
+				.eq(MesWrapRecordEntity::getTenantId, source.getTenantId())
+				.eq(MesWrapRecordEntity::getFactoryCode, factory)
+				.eq(MesWrapRecordEntity::getReportId, reportId)
+				.eq(MesWrapRecordEntity::getTransferCode, identifier)
+				.eq(MesWrapRecordEntity::getTaskCode, source.getTaskCode())
+				.eq(MesWrapRecordEntity::getProcedureTaskCode, source.getProcedureTaskCode())
+				.eq(MesWrapRecordEntity::getArrangeCode, source.getArrangeCode())
+				.in(MesWrapRecordEntity::getPackingStatus, "PACKED", "UNPACKED", "PARTIAL")
+				.orderByAsc(MesWrapRecordEntity::getId));
+
+		verifyLocationBoxes(source, rows.getRecords());
+		List<MesPackagingDTO.MemberLocation> items = rows.getRecords().stream().map(row -> {
+			boolean packed = "PACKED".equals(row.getPackingStatus());
+			BigDecimal quantity = packed ? row.getQuantity() : row.getAvailableQuantity();
+			require(quantity != null && quantity.signum() > 0, "装箱记录的当前数量待核对");
+			return new MesPackagingDTO.MemberLocation(row.getId().toString(), packed ? row.getWrapCode() : null,
+					decimal(quantity));
+		}).toList();
+		return new MesPackagingDTO.MemberLocations(source.getTenantId().toString(), factory, source.getWrapCode(),
+				recordId.toString(), reportId.toString(), identifier, currentOnly, member.report().unit(), page, rows.getTotal(), items);
+	}
+
+	/** 同页目标箱一次读取。来源行已验证实名归属，普通岗位还须核每个目标箱和现有成员同属该派工。 */
+	private void verifyLocationBoxes(MesWrapRecordEntity source, List<MesWrapRecordEntity> rows) {
+		List<String> targets = rows.stream().map(MesWrapRecordEntity::getWrapCode).distinct()
+				.filter(box -> !source.getWrapCode().equals(box)).toList();
+		if (targets.isEmpty()) {
+			return;
+		}
+		var boxes = wraps.selectList(new LambdaQueryWrapper<MesWrapEntity>()
+				.eq(MesWrapEntity::getTenantId, source.getTenantId())
+				.eq(MesWrapEntity::getFactoryCode, source.getFactoryCode())
+				.in(MesWrapEntity::getWrapCode, targets));
+		require(boxes.size() == targets.size()
+				&& boxes.stream().map(MesWrapEntity::getWrapCode).distinct().count() == targets.size(),
+				"当前工厂的去向箱档不完整，请核对装箱记录");
+		if (!permissions.hasPermission("mesWrap:show")) {
+			require(boxes.stream().allMatch(box -> Objects.equals(box.getArrangeCode(), source.getArrangeCode())
+					&& Objects.equals(box.getTaskCode(), source.getTaskCode())
+					&& Objects.equals(box.getProcedureTaskCode(), source.getProcedureTaskCode())),
+					"去向箱属于其他派工，请由有包装查看权限的人员核对");
+			requireOwnBoxContents(source.getFactoryCode(), targets, source.getTaskCode(),
+					source.getProcedureTaskCode(), source.getArrangeCode());
+		}
+	}
+
+	/** 唯一匹配的箱单行和原报工，数量单位沿用该报工记录。 */
+	private record VerifiedBoxMember(MesWrapRecordEntity row, MesPackagingDTO.BoxReport report) {}
+
+	/** 入库和实物去向共用箱、装箱行、原报工及执行人校验。历史来源允许已拆出，现箱行须仍在箱内。 */
+	private VerifiedBoxMember verifiedBoxMember(String factory, String wrapCode, String identifier, Long recordId,
+			Long reportId, boolean currentOnly) {
+		String boxCode = code(wrapCode, "包装箱码");
+		require(identifier != null && !identifier.isBlank() && identifier.length() <= 200
+				&& recordId != null && recordId > 0 && reportId != null && reportId > 0, "请选择有原报工的装箱明细");
+		installed();
+		var wrap = readableBox(factory, boxCode);
+		var row = records.selectOne(new LambdaQueryWrapper<MesWrapRecordEntity>()
+				.eq(MesWrapRecordEntity::getId, recordId)
+				.eq(MesWrapRecordEntity::getTenantId, tenant())
+				.eq(MesWrapRecordEntity::getFactoryCode, factory)
+				.eq(MesWrapRecordEntity::getWrapCode, boxCode)
+				.eq(MesWrapRecordEntity::getReportId, reportId)
+				.eq(MesWrapRecordEntity::getTransferCode, identifier)
+				.eq(currentOnly, MesWrapRecordEntity::getPackingStatus, "PACKED"));
+		require(row != null, "箱内成员或报工来源已变化，请重新核对箱单");
+		if (!permissions.hasPermission("mesWrap:show")) {
+			require(Objects.equals(row.getArrangeCode(), wrap.getArrangeCode())
+					&& Objects.equals(row.getTaskCode(), wrap.getTaskCode())
+					&& Objects.equals(row.getProcedureTaskCode(), wrap.getProcedureTaskCode()),
+					"该装箱行来自其他派工，请由有包装查看权限的人员核对");
+		}
+		var sources = MesBoxReportSources.load(reports, tenant(), factory, List.of(reportId));
+		var report = MesBoxReportSources.forRecord(sources, row);
+		require(report != null, "装箱明细与原报工不一致，请核对来源");
+		return new VerifiedBoxMember(row, report);
 	}
 
 	/** 当前箱内实物与历史已拆出的来源共享箱码，只有 PACKED 行参与核物。 */
@@ -421,7 +586,11 @@ public class MesPackagingExecutionService {
 		installed();
 		List<MesWrapRecordEntity> matches = seals.pendingContainer(tenant(), factory, code(containerCode, "原容器码"));
 		require(matches.size() == 1, "未找到唯一待封容器，请核对箱码或查看当前箱内");
-		var record = matches.get(0);
+		return pendingContainer(factory, matches.get(0));
+	}
+
+	/** 绑定到原派工的作业员或包装查看岗才能读取待封报工和质检分量。 */
+	private MesPackagingDTO.PendingContainer pendingContainer(String factory, MesWrapRecordEntity record) {
 		var owner = arrange(record.getArrangeCode(), factory, false);
 		if (!permissions.hasPermission("mesWrap:show")) {
 			assertAssigned(owner);
@@ -433,6 +602,55 @@ public class MesPackagingExecutionService {
 		var report = report(record.getReportId(), owner, false);
 		return new MesPackagingDTO.PendingContainer(factory, owner.getCode(), adoption.getCapacity(),
 				pendingView(record, report, adoption, occupied(owner, report)));
+	}
+
+	/**
+	 * 按数量容器读取本组织原报工。已封箱始终取永久初封行，已拆箱也不会被当作空箱。
+	 * 存在多笔待封或初封与待封并存时保留冲突，交由现场核实。
+	 */
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesPackagingDTO.QuantityContainer quantityContainer(String containerCode) {
+		String factory = access.require("read");
+		String container = code(containerCode, "外部容器码");
+		installed();
+		String tenantId = tenant().toString();
+		var pending = seals.pendingContainer(tenant(), factory, container);
+		var wrap = findBox(factory, container);
+		require(pending.size() <= 1 && (pending.isEmpty() || wrap == null), "同一容器有多笔包装来源，请核对原报工");
+		if (wrap != null) {
+			require(ReportModeEnum.PACKAGE_QUANTITY.name().equals(wrap.getSourceMode()), "该码已用于其他包装，请核对箱单");
+			var initial = boxContents(container, MesPackagingDTO.ContentView.INITIAL, container, 1);
+			require(initial.total() == 1 && initial.items().size() == 1 && initial.items().get(0).source() != null,
+					"初封凭证缺少唯一数量报工，请核对箱单");
+			return new MesPackagingDTO.QuantityContainer(tenantId, factory, container, "SEALED", null, initial);
+		}
+		if (!pending.isEmpty()) {
+			return new MesPackagingDTO.QuantityContainer(tenantId, factory, container, "STAGED",
+					pendingContainer(factory, pending.get(0)), null);
+		}
+		assertExternalContainer(container, factory);
+		return new MesPackagingDTO.QuantityContainer(tenantId, factory, container, "AVAILABLE", null, null);
+	}
+
+	/** 分页时重新核同一组织、原容器、包装行和报工。待封转为初封后仍可读同一笔申请。 */
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesReportInboundLedger quantityContainerInbound(String containerCode, Long recordId, Long reportId, int page) {
+		var scan = quantityContainer(containerCode);
+		String originalRow;
+		String originalReport;
+		if (scan.staged() != null) {
+			var member = scan.staged().member();
+			originalRow = member.getRecordId();
+			originalReport = member.getReportId();
+		} else {
+			require(scan.initial() != null, "该容器尚无报工来源");
+			var member = scan.initial().items().get(0);
+			originalRow = member.recordId();
+			originalReport = member.source().reportId();
+		}
+		require(originalRow.equals(String.valueOf(recordId)) && originalReport.equals(String.valueOf(reportId)),
+				"容器与所选原报工不符，请重新扫码");
+		return inboundLedger.read(reportId, page);
 	}
 
 	/** 工站列表与移动扫码沿同一条原报工展示质量分量，缺少来源时保留未知。 */
@@ -480,27 +698,47 @@ public class MesPackagingExecutionService {
 		return null;
 	}
 
+	/**
+	 * 用当前组织的条码定义和样例工单试算逐件箱码。只读校验，不分配箱号或建立派工采用账。
+	 * @param ruleCode Common 条码规则编号，与 MES 包规编码相同
+	 * @param capacity 每箱单件数
+	 * @param taskCode 用于校验规则字段及正则的样例工单号
+	 * @return 使用最长唯一段生成的示例码
+	 */
+	public String previewUnitBarcode(String ruleCode, Integer capacity, String taskCode) {
+		String factory = access.require("read");
+		return checkUnitBarcode(code(ruleCode, "包装规则"), capacity, code(taskCode, "样例工单号"), factory).sample();
+	}
+
+	/** 试算和正式冻结共用同一次定义读取与渲染；正式冻结保存本次通过校验的原定义。 */
+	private UnitBarcode checkUnitBarcode(String ruleCode, Integer capacity, String taskCode, String factory) {
+		require(capacity != null && capacity > 0 && capacity <= 2000, "逐件包装每箱须为1至2000件");
+		var request = new BarcodeDefinitionFreezeReq();
+		request.setBarcodeRuleCode(ruleCode);
+		var response = barcodes.freezeDefinition(request);
+		require(response != null && response.isOk() && response.getData() != null,
+				"无法读取本厂同编码条码定义，请核对条码规则及读取权限");
+		FrozenBarcodeDefinition definition = response.getData();
+		FrozenBarcodeCodec.validate(definition, tenant(), factory);
+		require(Objects.equals(ruleCode, definition.getCode()), "条码原定义编码与指定包装规则不一致");
+		require(definition.getFields().stream().allMatch(field -> Set.of("boxCode", "capacity", "taskCode").contains(field.getValue())),
+				"逐件箱码仅支持箱码唯一段、容量和工单号");
+		String sample = FrozenBarcodeCodec.render(definition,
+				Map.of("boxCode", Long.toString(Long.MAX_VALUE), "capacity", capacity.toString(), "taskCode", taskCode),
+				tenant(), factory);
+		code(sample, "生成箱码须容纳19位唯一段且总长不超过100");
+		return new UnitBarcode(definition, sample);
+	}
+
+	private record UnitBarcode(FrozenBarcodeDefinition definition, String sample) {}
+
 	private MesPackagingAdoptionEntity writeAdoption(MesTaskArrangeEntity arrange, MesWrapRuleEntity rule,
 			String kind, String reason) {
 		require(rule.getCapacity() != null && rule.getCapacity() > 0, "包装规则容量须为正整数");
 		FrozenBarcodeDefinition definition = null;
 		if (mode(arrange) == ReportModeEnum.PACKAGE_ONE_CODE) {
-			// 单次封箱原文最多2000个实名成员；在采用时拒绝，不能到第N件满箱时才回滚报工。
-			require(rule.getCapacity() <= 2000, "逐件包装每箱最多2000件，请拆分包规或使用适用的数量包装");
-			var request = new BarcodeDefinitionFreezeReq();
-			request.setBarcodeRuleCode(rule.getWrapCode());
-			var response = barcodes.freezeDefinition(request);
-			require(response != null && response.isOk() && response.getData() != null, "无法取得有权限的原条码定义，包装采用未保存");
-			definition = response.getData();
-			FrozenBarcodeCodec.validate(definition, tenant(), arrange.getFactoryCode());
-			require(Objects.equals(rule.getWrapCode(), definition.getCode()), "条码原定义编码与指定包装规则不一致");
-			require(definition.getFields().stream().allMatch(field -> Set.of("boxCode", "capacity", "taskCode").contains(field.getValue())),
-					"包装条码只支持箱码唯一段、容量和工单号，请先调整条码规则后重新采用");
-			// 采用时即核最长唯一令牌和本工单业务值，不能等满箱时报错而回滚已采集的合法单件。
-			String sample = FrozenBarcodeCodec.render(definition,
-					Map.of("boxCode", Long.toString(Long.MAX_VALUE), "capacity", rule.getCapacity().toString(),
-							"taskCode", arrange.getTaskCode()), tenant(), arrange.getFactoryCode());
-			code(sample, "包装条码配置生成内容，须兼容完整19位唯一箱码段且总长不超过100");
+			definition = checkUnitBarcode(rule.getWrapCode(), rule.getCapacity(), arrange.getTaskCode(),
+					arrange.getFactoryCode()).definition();
 		}
 		Map<String, Object> ruleSnapshot = new LinkedHashMap<>();
 		ruleSnapshot.put("id", rule.getId().toString());
@@ -657,8 +895,8 @@ public class MesPackagingExecutionService {
 		return report != null && positive(quantity) && "EFFECTIVE".equals(report.getStatus())
 				&& report.getReportNum() != null && report.getReportNum().compareTo(quantity) == 0
 				&& report.getEffectiveReportNum() != null && report.getEffectiveReportNum().compareTo(quantity) == 0
-				&& ("NOT_REQUIRED".equals(report.getQualityQuantityStatus()) || "RELEASED".equals(report.getQualityQuantityStatus()))
-				&& report.getQualityReleasedNum() != null && report.getQualityReleasedNum().compareTo(quantity) >= 0;
+				&& report.getQualityReleasedNum() != null && report.getQualityReleasedNum().compareTo(quantity) == 0
+				&& MesReportOutputBalance.read(report).fullyReleased();
 	}
 
 	private boolean occupied(MesTaskArrangeEntity arrange, MesTaskReportEntity report) {

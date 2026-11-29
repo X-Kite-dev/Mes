@@ -69,6 +69,14 @@ public class MesTaskDTO {
     @Schema(description = "总需求数量")
     private BigDecimal noticeNum;
 
+	/** 工单冻结的物料计量口径，整件或可分割。历史无记录时为空。 */
+	@Schema(description = "工单冻结的物料计量口径")
+	private String inboundAllocationMode;
+
+	/** APS 正式下达的批次号。独立手工工单没有来源计划分摊。 */
+	@Schema(description = "APS 来源批次号")
+	private String apsBatchNo;
+
     @Schema(description = "日需求数量")
     private BigDecimal dayNeedNum;
 

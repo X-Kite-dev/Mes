@@ -462,6 +462,7 @@ public class MesExecutionTemplateServiceImpl
 		MesExecutionQuantityCompatibility.validateDispatch(ReportModeEnum.fromCode(contract.getReportMode()),
 				contract.getPartialReportAllowed(), contract.getOverReportAllowed(), contract.getOverReportRate(),
 				contract.getMaxSingleQuantity(), arrange.getNoticeNum());
+		MesFinalOutputQuantity.validateDispatch(task, arrange, contract);
 		physicalTransformPolicyValidator
 				.assertPublicationAvailable(contract.getPhysicalTransformPolicy().getConfigurationJson());
 		contract.setPhysicalTransformStandard(physicalTransformEngineering.freeze(task, arrange,

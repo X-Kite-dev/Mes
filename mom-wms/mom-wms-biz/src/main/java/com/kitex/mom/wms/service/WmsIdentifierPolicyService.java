@@ -164,7 +164,7 @@ public class WmsIdentifierPolicyService {
 
     /** 按当前工厂物料和入库业务类型核对明细；保存草稿时物料追溯要求受当前事务保护。 */
     public void validateInbound(String billType, WmsInBillDetailEntity detail) {
-        validateInbound(billType, detail, false);
+        validateInbound(billType, detail, false, false);
     }
 
     public WmsIdentifierPolicyEntity resolveEffective(String billType, String materialCode) {
@@ -197,7 +197,12 @@ public class WmsIdentifierPolicyService {
      * 同工厂同条码的冲突、数量与追溯要求不符均中止本次记账。
      */
     public boolean validateInboundForPosting(String billType, WmsInBillDetailEntity detail) {
-        return validateInbound(billType, detail, true);
+        return validateInbound(billType, detail, true, false);
+    }
+
+    /** 对已经按原签收冻结的单件退料强制执行整件和同码冲突校验。 */
+    public boolean validateIssuedPieceForPosting(WmsInBillDetailEntity detail) {
+        return validateInbound("return", detail, true, true);
     }
 
     /** 只在新建入库明细时填充空标识；后续审核使用已保存的值。 */
@@ -268,7 +273,7 @@ public class WmsIdentifierPolicyService {
         }
     }
 
-    private boolean validateInbound(String billType, WmsInBillDetailEntity detail, boolean posting) {
+    private boolean validateInbound(String billType, WmsInBillDetailEntity detail, boolean posting, boolean issuedPiece) {
         if (detail == null || StrUtil.isBlank(detail.getMatCode())) {
             throw new CheckedException("入库明细缺少物料编码");
         }
@@ -285,7 +290,7 @@ public class WmsIdentifierPolicyService {
         detail.setMatBarcode(StrUtil.emptyToNull(barcode));
         boolean batchRequired = Boolean.TRUE.equals(material.getBatchManaged())
                 || policy != null && Boolean.TRUE.equals(policy.getBatchRequired());
-        boolean serialManaged = Boolean.TRUE.equals(material.getSerialManaged())
+        boolean serialManaged = issuedPiece || Boolean.TRUE.equals(material.getSerialManaged())
                 || policy != null && Boolean.TRUE.equals(policy.getSerialManaged());
         boolean barcodeRequired = serialManaged
                 || policy != null && Boolean.TRUE.equals(policy.getBarcodeRequired());

@@ -1,5 +1,6 @@
 package com.kitex.mom.mes.service.impl;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -269,13 +270,63 @@ public class MesEngineeringPackageService {
     }
 
     /**
+     * 从已核对的来源路线裁出一张返工单的实际节点。保留结构化工位、SOP、参数及工程扩展字段。
+     * 跨工单时间由返工执行方案另行批准，完工复检由原质量处置发起。
+     */
+    String singleNodeReworkRoute(String original, MdmProcessRouteWorkingDTO selected) {
+        try {
+            JsonNode route = JSON.readTree(original);
+            require(route != null && route.isArray(), "返工来源路线快照格式错误");
+            String nodeCode = selected.getRouteNodeCode();
+            String processCode = text(selected.getProcessCode()) ? selected.getProcessCode() : selected.getRouteCode();
+            ObjectNode target = null;
+            for (JsonNode node : route) {
+                String process = node.path("processCode").asText("");
+                if (!text(process)) {
+                    process = node.path("routeCode").asText("");
+                }
+                if (!Objects.equals(processCode, process)
+                        || (text(nodeCode) && !Objects.equals(nodeCode, node.path("routeNodeCode").asText()))) {
+                    continue;
+                }
+                require(target == null && node.isObject(), "返工来源路线节点不唯一");
+                target = (ObjectNode) node;
+            }
+            require(target != null, "返工工序在原冻结路线中不存在");
+            target.putArray("preRouteCode");
+            target.putArray("nextRouteCode");
+            // 旧路线以工序码表示关系。只有具备稳定节点码的路线才声明节点关系。
+            if (text(nodeCode)) {
+                target.putArray("preRouteNodeCodes");
+                target.putArray("nextRouteNodeCodes");
+            }
+            target.put("orderNum", 1);
+            target.put("routeOrder", 1);
+            target.put("lastRoute", true);
+            target.put("overlapEnabled", false);
+            target.put("timeCheck", false);
+            target.remove(List.of("transferBatchQuantity", "timeVal", "timingRulesJson", "nodeTimingRulesJson"));
+            target.put("isInspection", "0");
+            return JSON.createArrayNode().add(target).toString();
+        } catch (JsonProcessingException invalid) {
+            throw new CheckedException("返工来源路线快照无法解析", invalid);
+        }
+    }
+
+    /**
      * 下达时从同版原件投影执行工位。原工程包及已保存的来源快照不做重写，
      * 工厂建模证据封套不能直接当作旧版 workCode/workName DTO 反序列化。
      */
     public List<MdmProcessRouteWorkingDTO> executionRoutes(FrozenEngineering frozen) {
+        return executionRoutes(
+                frozen.routeSnapshot(), frozen.source().getTenantId(), frozen.source().getFactoryCode());
+    }
+
+    /** 投影原组织已冻结的工位；适用于生产工程包及经过双岗批准的返工单节点快照。 */
+    List<MdmProcessRouteWorkingDTO> executionRoutes(String snapshot, String tenant, String factory) {
         try {
-            var rows = cn.hutool.json.JSONUtil.toList(frozen.routeSnapshot(), MdmProcessRouteWorkingDTO.class);
-            JsonNode originals = JSON.readTree(frozen.routeSnapshot());
+            var rows = cn.hutool.json.JSONUtil.toList(snapshot, MdmProcessRouteWorkingDTO.class);
+            JsonNode originals = JSON.readTree(snapshot);
             require(originals.isArray() && originals.size() == rows.size(), "工程执行节点来源不完整");
             for (int i = 0; i < rows.size(); i++) {
                 var row = rows.get(i);
@@ -289,9 +340,9 @@ public class MesEngineeringPackageService {
                     if (work.has("binding") || work.has("actual")) {
                         JsonNode binding = work.path("binding"), actual = work.path("actual");
                         require(binding.isObject() && actual.isObject()
-                                        && frozen.source().getTenantId().equals(binding.path("tenantId").asText())
-                                        && frozen.source().getFactoryCode().equals(binding.path("factoryCode").asText())
-                                        && frozen.source().getFactoryCode().equals(actual.path("factoryCode").asText())
+                                        && tenant.equals(binding.path("tenantId").asText())
+                                        && factory.equals(binding.path("factoryCode").asText())
+                                        && factory.equals(actual.path("factoryCode").asText())
                                         && Objects.equals(row.getProcessCode(), binding.path("procedureCode").asText())
                                         && actual.path("stationCode").asText().equals(binding.path("stationCode").asText()),
                                 "工程节点工作中心的人员组织、工序或工位证据不一致");

@@ -5,6 +5,7 @@ import cn.hutool.core.util.ArrayUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.kitex.common.core.entity.BaseCore;
+import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.entity.SearchPage;
 import com.kitex.common.core.util.R;
 import com.kitex.common.excel.annotation.ResponseExcel;
@@ -23,6 +24,7 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
 import org.springdoc.core.annotations.ParameterObject;
 import org.springframework.http.HttpHeaders;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -108,9 +110,30 @@ public class WmsProduceReturnInNoticeController {
     @PostMapping("/addInNotice")
 //	@PreAuthorize("@pms.hasPermission('wms_wmsInNotice_add')")
     public R save(@RequestBody WmsInNoticeEntity wmsInNotice) {
+        if (wmsInNotice.getDetailList() != null && wmsInNotice.getDetailList().stream()
+                .anyMatch(line -> line != null && line.getReturnPieceBarcode() != null)) {
+            throw new CheckedException("整件退库须从原 MES 申请审批发起");
+        }
         wmsInNotice.setBillType(billType);
         WmsInNoticeHandler handler = WmsInNoticeFactory.getHandler(billType);
         return R.ok(handler.saveDeep(wmsInNotice));
+    }
+
+    /** MES 按原签收发起的单件退库，共用原通知保存、同号核对和仓库能力校验。 */
+    @Operation(summary = "按 MES 原签收单件建立退库通知")
+    @SysLog("按原码申请生产退库")
+    @PostMapping("/addPieceReturn")
+    @PreAuthorize("@pms.hasPermission('stockFeedJudge:judge')")
+    public R<Boolean> savePieceReturn(@RequestBody WmsInNoticeEntity notice) {
+        if (notice.getDocumentId() == null || !"mom_mes.mes_warehouse_stock_feed_judge".equals(notice.getDocumentTable())
+                || !("MES-MATERIAL-RETURN:" + notice.getDocumentId()).equals(notice.getSourceRequestId())
+                || notice.getDetailList() == null || notice.getDetailList().size() != 1
+                || notice.getDetailList().get(0) == null || StrUtil.isBlank(notice.getDetailList().get(0).getReturnPieceBarcode())
+                || !Double.valueOf(1).equals(notice.getDetailList().get(0).getNoticeInNum())) {
+            throw new CheckedException("单件退库须提供原申请、原条码及一件通知量");
+        }
+        notice.setBillType(billType);
+        return R.ok(WmsInNoticeFactory.getHandler(billType).saveDeep(notice));
     }
 
     /**
@@ -119,7 +142,7 @@ public class WmsProduceReturnInNoticeController {
     @GetMapping("/voidObj")
     public R voidObj(@RequestParam Long id) {
         WmsInNoticeHandler handler = WmsInNoticeFactory.getHandler(billType);
-        handler.voidObjs(id);
+        handler.voidObjs(id, billType);
         return R.ok();
     }
 

@@ -98,4 +98,8 @@ public class MdmMaterialExcelVO implements Serializable {
     @ExcelProperty("最大安全库存")
     private BigDecimal maxStock;
 
+    /** 成品入库分摊方式，旧模板省略时按比例。 */
+    @ExcelProperty("成品入库分摊方式")
+    private String inboundAllocationMode;
+
 }

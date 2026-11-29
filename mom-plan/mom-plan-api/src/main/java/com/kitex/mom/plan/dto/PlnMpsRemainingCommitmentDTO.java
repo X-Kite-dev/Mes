@@ -227,6 +227,11 @@ public final class PlnMpsRemainingCommitmentDTO {
         private String baselineQuantity;
         @Schema(description = "原始剩余承诺R=Q-B，最多8位小数")
         private String remainingQuantity;
+
+        /** 原始剩余责任中须保持整件的数量，按原来源减去基线报工计算，旧版本为空。 */
+        @Schema(description = "本次分期必须能容纳的整件剩余量，基本单位精确文本")
+        private String wholeRemainingQuantity;
+
         @Schema(description = "原MPS计划完成日，不被新分期覆盖")
         private String plannedDate;
         @Schema(description = "原客户交期，不被新分期覆盖")
@@ -248,6 +253,10 @@ public final class PlnMpsRemainingCommitmentDTO {
         private String taskId;
         @Schema(description = "直接/APS来源类型")
         private String relationType;
+
+        /** 原 MES 工单接单时冻结的物料分摊口径，旧取证正文可能缺少该项。 */
+        @Schema(description = "原工单物料口径，WHOLE_IN_ORDER 为整件，PROPORTIONAL 为可分割")
+        private String inboundAllocationMode;
         @Schema(description = "原APS分配ID文本，直接来源为空")
         private String allocationId;
         @Schema(description = "APS原根计划ID文本，直接来源为空")

@@ -18,10 +18,12 @@ public class MesQualityGateDecision {
     @Schema(description = "参与判定的全部质检任务是否已正式放行")
     private Boolean passed = true;
 
-    @Schema(description = "本工序累计报工数量")
+    /** 按报工单位累计的有效生产产出，扣除纠正与冲销，退回重过站不产生新数量。 */
+    @Schema(description = "工序有效报工数量")
     private java.math.BigDecimal reportedQuantity;
 
-    @Schema(description = "本工序累计质量放行数量")
+    /** 本工序有效产出的可用量，普通生产包含免检，返工复检仅核受检产出。 */
+    @Schema(description = "本工序有效产出中的质量放行数量")
     private java.math.BigDecimal releasedQuantity;
 
     @Schema(description = "本工序累计待判数量")

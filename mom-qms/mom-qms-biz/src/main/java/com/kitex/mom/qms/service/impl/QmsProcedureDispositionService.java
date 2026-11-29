@@ -5,12 +5,14 @@ import static com.kitex.mom.qms.service.impl.QmsInspectionHistorySupport.require
 
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import com.fasterxml.jackson.databind.*;
+import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.jackson.MomJavaTimeModule;
 import com.kitex.common.data.orgFilter.FactoryContextHolder;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.qms.dto.*;
 import com.kitex.mom.qms.dto.inspection.InspectionProcedureSourceContract;
+import com.kitex.mom.qms.dto.inspection.QmsProcedureReturnContract;
 import com.kitex.mom.qms.dto.resp.HandleFinishDTO;
 import com.kitex.mom.qms.entity.*;
 import com.kitex.mom.qms.mapper.*;
@@ -69,6 +71,8 @@ public class QmsProcedureDispositionService {
         require(
                 mapper.activeRevision(task.getId(), tenant(), factory()) == 0,
                 "质检修订尚未完成现场同步，请先恢复原流程");
+        require(mapper.activeDispositionPreparation(task.getId(), tenant(), factory()) == 0,
+                "该任务有放行退回实物准备，请沿原申请办理或解除");
         var chain = journal.originals("PROCEDURE", task.getId());
         require(!chain.isEmpty(), "缺少原检验事件，不能从当前结论补造处置");
         var head = chain.get(chain.size() - 1);
@@ -183,27 +187,93 @@ public class QmsProcedureDispositionService {
         installed();
         var chain = journal.originals("PROCEDURE", id);
         var head = chain.isEmpty() ? null : chain.get(chain.size() - 1);
-        String reason = null;
         try {
-            require(head != null, "没有正式判定原件");
-            JsonNode before = tree(head.getPayload()).get("source");
-            require(
-                    before.equals(source(events.procedureSnapshot(tenant(), factory(), id, false))),
-                    "任务与正式原件不一致");
-            validateSource(before);
-            require(
-                    "UN_QUALIFIED".equals(task.getResult())
-                            && "UNHANDLED".equals(task.getStatus())
-                            && task.getHandleNum() != null
-                            && task.getUsableNum() != null
-                            && task.getNum() != null
-                            && task.getHandleNum() < task.getNum()
-                            && task.getHandleNum().equals(task.getUsableNum()),
-                    "当前没有可通过本入口接受的待处置量");
-            require(mapper.linkedCases(id, tenant(), factory()) == 0, "已关联NCR，请使用案件的MRB执行与验证流程");
-            require(mapper.activeRevision(id, tenant(), factory()) == 0, "修订尚在现场同步，请先恢复修订");
-        } catch (RuntimeException invalid) {
-            reason = invalid.getMessage();
+            verifiedSource(task, head);
+        } catch (CheckedException | IllegalArgumentException invalid) {
+            return basis(task, "EVENT", false, invalid.getMessage(), head);
+        }
+        return dispositionBasis(task, head);
+    }
+
+    /**
+     * 质检员从原报工核对任务级处置数量。普通 V2 的创建请求和指纹须与首个创建事件匹配，
+     * 最新事件须与同组织任务的当前数量一致。缺少原件时不返回可操作数量。
+     * @param id 原 QMS 工序检验任务主键
+     * @param request MES 原报检及报工快照共同引用的创建请求号
+     * @return 已复核的来源、检验阶段和本任务累计处置依据
+     */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public QmsProcedureDispositionBasisDTO.FromReport reportBasis(Long id, String request) {
+        access.requireRead();
+        require(request != null && request.startsWith(InspectionProcedureSourceContract.REQUEST_PREFIX)
+                && request.length() <= 200, "原报检创建请求无效");
+        var task = mapper.parent(id, tenant(), factory());
+        require(managed(task) && request.equals(task.getSourceRequestId()), "本厂质检任务与原报检不符");
+        var head = verifiedReportHead(task);
+        var source = tree(head.getPayload()).path("source");
+        return new QmsProcedureDispositionBasisDTO.FromReport(request, source.path("labelType").textValue(),
+                dispositionBasis(task, head));
+    }
+
+    /**
+     * 仓库申请红冲时核对未办完整张检验单的正式放行。调用方已锁住原任务；
+     * 审批或消费时须重新取同一原件，数量相同也不能跨过一次新的处置。
+     * @param task 当前组织的工序检验任务
+     * @return 已核实的最新放行或退回事件，供授权冻结事件号和指纹
+     */
+    QmsInspectionEventEntity partialReleaseHead(QmsInspectionProcedureTaskEntity task) {
+        require(managed(task) && Objects.equals(task.getTenantId(), tenant())
+                && Objects.equals(task.getFactoryCode(), factory()), "部分放行须有同厂 MES 原报检");
+        var head = verifiedReportHead(task);
+        require(("DISPOSITION".equals(head.getEventType()) || QmsProcedureReturnContract.ACTION.equals(head.getEventType()))
+                && "UNHANDLED".equals(task.getStatus()) && "UN_QUALIFIED".equals(task.getResult())
+                && task.getUsableNum() > 0 && task.getUsableNum() < task.getNum()
+                && task.getUsableNum().equals(task.getHandleNum()), "当前任务缺少可用于成品红冲的正式部分放行");
+        require(mapper.activeRevision(task.getId(), tenant(), factory()) == 0, "检验修订尚未完成，请先恢复原修订");
+        return head;
+    }
+
+    /** 贯通原报检、建单事件和当前任务；最新事件的业务快照及检验阶段都须一致。 */
+    private QmsInspectionEventEntity verifiedReportHead(QmsInspectionProcedureTaskEntity task) {
+        installed();
+        var chain = journal.originals("PROCEDURE", task.getId());
+        require(!chain.isEmpty() && "CREATE".equals(chain.get(0).getEventType()), "原报检缺少正式创建事件");
+        var created = tree(chain.get(0).getPayload()).path("source");
+        require(task.getSourceRequestId().equals(created.path("sourceRequestId").asText())
+                && Objects.equals(task.getSourceRequestFingerprint(), created.path("sourceRequestFingerprint").textValue()),
+                "检验创建事件与原报检不一致");
+        var head = chain.get(chain.size() - 1);
+        var source = verifiedSource(task, head);
+        require(created.path("labelType").equals(source.path("labelType")), "原检验阶段不一致");
+        return head;
+    }
+
+    /** 比对正式事件和任务实时快照。有效的历史数量必须可按任务总量核平。 */
+    JsonNode verifiedSource(QmsInspectionProcedureTaskEntity task, QmsInspectionEventEntity head) {
+        require(head != null, "没有正式判定原件");
+        var before = tree(head.getPayload()).path("source");
+        require(before.equals(source(events.procedureSnapshot(tenant(), factory(), task.getId(), false))),
+                "任务与正式原件不一致");
+        validateSource(before);
+        require(task.getNum() != null && task.getHandleNum() != null && task.getUsableNum() != null
+                && task.getUsableNum() >= 0 && task.getHandleNum() >= task.getUsableNum()
+                && task.getNum() >= task.getHandleNum(), "检验任务的总量、处置量和可用量未核平");
+        return before;
+    }
+
+    /** 数量可查与允许继续接受是两个条件，NCR 与修订沿原案件办理。 */
+    private QmsProcedureDispositionBasisDTO dispositionBasis(QmsInspectionProcedureTaskEntity task,
+            QmsInspectionEventEntity head) {
+        String reason = null;
+        if (!"UN_QUALIFIED".equals(task.getResult()) || !"UNHANDLED".equals(task.getStatus())
+                || task.getHandleNum() >= task.getNum() || !task.getHandleNum().equals(task.getUsableNum())) {
+            reason = "当前没有可通过本入口接受的待处置量";
+        } else if (mapper.linkedCases(task.getId(), tenant(), factory()) != 0) {
+            reason = "已关联NCR，请使用案件的MRB执行与验证流程";
+        } else if (mapper.activeRevision(task.getId(), tenant(), factory()) != 0) {
+            reason = "修订尚在现场同步，请先恢复修订";
+        } else if (mapper.activeDispositionPreparation(task.getId(), tenant(), factory()) != 0) {
+            reason = "该任务有放行退回实物准备，请沿原申请办理或解除";
         }
         return basis(task, "EVENT", reason == null, reason, head);
     }
@@ -297,7 +367,8 @@ public class QmsProcedureDispositionService {
         require(matches(p, command, actor()), "同一处置请求已用于不同任务、人员、数量、原因或授权，不能换件重送");
     }
 
-    private Parsed audit(QmsProcedureDispositionReceiptEntity row) {
+    /** 核对单次处置的原请求、明细、历史、事件及发件，供放行退回复用。 */
+    Parsed audit(QmsProcedureDispositionReceiptEntity row) {
         require(
                 Objects.equals(row.getTenantId(), tenant())
                         && Objects.equals(row.getFactoryCode(), factory())

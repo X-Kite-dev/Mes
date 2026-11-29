@@ -16,6 +16,22 @@ import java.util.Map;
  */
 @Mapper
 public interface MesWarehouseFeedBirthMapper extends MomBaseMapper<MesWarehouseFeedBirthEntity> {
+	/** 按同工厂原OUT汇总已入账撤料，逐来源范围不能只使用整笔投料的净额。 */
+	@Select("""
+			SELECT outflow_id, sum(quantity) AS quantity FROM mom_mes.mes_feed_withdrawal_request
+			WHERE tenant_id=#{tenant} AND factory_code=#{factory} AND feed_id=#{feed} AND status='POSTED'
+			GROUP BY outflow_id
+			""")
+	List<ReturnedSource> postedSources(@Param("tenant") Long tenant, @Param("factory") String factory,
+			@Param("feed") Long feed);
+
+	/**
+	 * @param outflowId 首次投料来源的真实出库流水主键
+	 * @param quantity 已按原单位撤回该来源的累计数量
+	 */
+	record ReturnedSource(Long outflowId, java.math.BigDecimal quantity) {
+	}
+
     @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
     @Select("SELECT \"mom_mes\".mom_feed_birth_ready_260()")
     Boolean ready();

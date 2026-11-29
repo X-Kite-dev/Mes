@@ -10,6 +10,7 @@ import com.kitex.common.core.entity.SearchPage;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.util.R;
 import com.kitex.common.data.orgFilter.FactoryContextHolder;
+import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.service.MomUser;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.mdm.dto.MdmRouteMaterialAssignmentQueryDTO;
@@ -17,9 +18,8 @@ import com.kitex.mom.mdm.entity.MdmProcessProcedureMatEntity;
 import com.kitex.mom.mdm.feign.RemoteProcessRouteService;
 import com.kitex.mom.mes.api.feign.RemoteMesTaskService;
 import com.kitex.mom.mes.dto.MesApsLocalScheduleDTO;
-import com.kitex.mom.plan.dto.PlanMrpShortageAnalysisDTO;
+import com.kitex.mom.mes.dto.MesApsPublicationProbeDTO;
 import com.kitex.mom.plan.dto.PlanMrpShortageLineDTO;
-import com.kitex.mom.plan.dto.PlanMrpShortageQueryDTO;
 import com.kitex.mom.plan.dto.PlanShortageLocalReplanDTO;
 import com.kitex.mom.plan.entity.*;
 import com.kitex.mom.plan.mapper.*;
@@ -91,6 +91,7 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
     private final RemoteMesTaskService remoteMesTaskService;
     private final RemoteProcessRouteService remoteProcessRouteService;
     private final ObjectMapper objectMapper;
+    private final PlnShortageBatchScope batchScopes;
 
     @Override
     public Page<PlnShortageReplanCaseEntity> page(SearchPage page, PlanShortageLocalReplanDTO.Query query) {
@@ -124,6 +125,7 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
         result.setLines(lineMapper.selectList(new LambdaQueryWrapper<PlnShortageReplanLineEntity>()
                 .eq(PlnShortageReplanLineEntity::getCaseId, caseId)
                 .orderByAsc(PlnShortageReplanLineEntity::getOperationSeq)));
+        result.setBatch(frozenBatch(entity));
         enrichCandidate(result);
         return result;
     }
@@ -155,8 +157,7 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
         }
         require(StrUtil.isNotBlank(command.getFactoryCode()) && command.getMrpId() != null,
                 "当前工厂和MRP记录不能为空");
-        require(command.getExpectedSupplyTime() != null && command.getExpectedSupplyTime().isAfter(LocalDateTime.now()),
-                "预计齐料时刻必须晚于当前时刻");
+        require(command.getExpectedSupplyTime() != null, "预计齐料时刻不能为空");
         List<String> directCodes = normalizeCodes(command.getAffectedProcessCodes());
         int freezeMinutes = bounded(command.getFreezeMinutes(), DEFAULT_FREEZE_MINUTES, 30, 7 * 24 * 60,
                 "冻结区分钟数必须在30分钟到7天之间");
@@ -180,17 +181,24 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
             return scenario(duplicate.getId());
         }
 
+        require(command.getExpectedSupplyTime().isAfter(LocalDateTime.now()), "预计齐料时刻必须晚于当前时刻");
         // 阶段 2：锁定缺料与计划事实，并用 MRP 正式供应证据确定可重排的最早时刻。
         PlanMatMrpEntity mrp = lockMrp(command.getMrpId());
+        lockBatchDecision(command.getBatch());
         PlnIssueEntity issue = command.getIssueId() == null ? lockIssueForMrp(mrp) : lockIssue(command.getIssueId());
         command.setIssueId(issue.getId());
         validateScope(mrp, issue, command.getFactoryCode());
-        ensureNoInsertionProposal(issue.getId());
+        var scope = batchScopes.frozen(issue, command.getBatch());
+        if (scope == null) {
+            ensureNoInsertionProposal(issue.getId());
+        } else {
+            scope.sources().forEach(row -> ensureNoInsertionProposal(row.getId()));
+        }
         SupplyEvidence supplyEvidence = supplyEvidence(mrp, command.getExpectedSupplyTime());
         LocalDateTime freezeUntil = LocalDateTime.now().plusMinutes(freezeMinutes);
         require(command.getExpectedSupplyTime().isAfter(freezeUntil), "预计齐料时刻仍在冻结区内，禁止通过排程掩盖现场缺料");
         // 阶段 3：以 MDM 工序投料关系识别直接影响工序，再沿工艺前置关系计算下游闭包。
-        List<PlnSchedulingOperationEntity> originals = lockedOperations(issue);
+        List<PlnSchedulingOperationEntity> originals = lockedOperations(issue, scope);
         directCodes = PlnFrozenRouteNodeIdentity.selection(originals, directCodes, command.getAffectedSourceRouteNodeCodes());
         List<String> mappedDirectCodes = resolveDirectAffected(mrp, originals);
         require(!mappedDirectCodes.isEmpty(), "MDM未维护该缺料物料的工序投料映射，不能确定直接影响工序");
@@ -211,13 +219,13 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
         }
 
         // 阶段 4：冻结 APS/MES 来源事实，后续选案和发布必须回传并重新验证这些指纹。
-        MesApsLocalScheduleDTO.StateBundle mesBefore = mesStates(issue);
+        MesApsLocalScheduleDTO.StateBundle mesBefore = mesStates(issue, scope);
         PlnFrozenRouteNodeIdentity.correspondence(originals, mesBefore);
         validateMesMovable(mesBefore, impactedCodes);
         PlnSchedulingTaskEntity originalTask = taskMapper.selectById(issue.getLockTaskId());
         require(originalTask != null && "official".equalsIgnoreCase(originalTask.getMode()), "原正式排产任务不存在");
         String mrpFingerprint = supplyEvidence.fingerprint();
-        String originalFingerprint = scheduleFingerprint(originals);
+        String originalFingerprint = scheduleFingerprint(originals, scope);
         MomUser user = currentUser();
         LocalDateTime now = LocalDateTime.now();
         String sourceFingerprint = hash(mrpFingerprint + '|' + originalFingerprint + '|'
@@ -229,8 +237,9 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
         header.setTriggerType("SHORTAGE_LOCAL_REPLAN");
         header.setCycleType("EVENT");
         header.setScheduleDate(command.getExpectedSupplyTime().toLocalDate());
-        header.setPlanNum(1);
-        header.setSourceIssueIdsSnapshot(json(List.of(issue.getId())));
+        var sourceIds = scope == null ? List.of(issue.getId()) : scope.sources().stream().map(PlnIssueEntity::getId).toList();
+        header.setPlanNum(sourceIds.size());
+        header.setSourceIssueIdsSnapshot(json(sourceIds));
         header.setSourceFingerprint(sourceFingerprint);
         header.setRuleCode("SHORTAGE_LOCAL_REPLAN");
         header.setRuleVersion(1);
@@ -249,7 +258,7 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
         for (ShortageCandidateProfile profile : profiles) {
             builds.add(buildCandidate(header, profile, command, requestSnapshot, mrp, issue, originalTask,
                     originals, directCodes, impactedCodes, mesBefore, freezeUntil, maxDelayMinutes,
-                    mrpFingerprint, originalFingerprint, user, now));
+                    mrpFingerprint, originalFingerprint, user, now, scope));
         }
         rankCandidates(builds);
         header.setScenarioStatus("EVALUATED");
@@ -333,7 +342,7 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
                                                   MesApsLocalScheduleDTO.StateBundle mesBefore,
                                                   LocalDateTime freezeUntil, int maxDelayMinutes,
                                                   String mrpFingerprint, String originalFingerprint,
-                                                  MomUser user, LocalDateTime now) {
+                                                  MomUser user, LocalDateTime now, PlnShortageBatchScope.Scope scope) {
         PlnSchedulingTaskEntity proposalTask = new PlnSchedulingTaskEntity();
         BeanUtils.copyProperties(originalTask, proposalTask, "id", "createTime", "updateTime", "createBy", "updateBy");
         proposalTask.setId(null);
@@ -357,16 +366,25 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
         require(taskMapper.insert(proposalTask) == 1, "局部重排候选任务保存失败");
 
         PlnIssueEntity previewIssue = new PlnIssueEntity();
-        BeanUtils.copyProperties(issue, previewIssue);
+        BeanUtils.copyProperties(scope == null ? issue : scope.primary(), previewIssue);
+        if (scope != null) {
+            previewIssue.setNum(scope.header().getPlannedQuantity());
+        }
         previewIssue.setMaterialAvailableDate(command.getExpectedSupplyTime().toLocalDate());
         previewIssue.setMaterialAvailableTime(command.getExpectedSupplyTime());
-        operationSchedulingService.previewLocalReplan(proposalTask.getId(), issue.getLockTaskId(), previewIssue,
-                command.getExpectedSupplyTime(), profile.solverStrategy());
+        if (scope == null) {
+            operationSchedulingService.previewLocalReplan(proposalTask.getId(), issue.getLockTaskId(), previewIssue,
+                    command.getExpectedSupplyTime(), profile.solverStrategy());
+        } else {
+            operationSchedulingService.previewLocalReplan(proposalTask.getId(), issue.getLockTaskId(), previewIssue,
+                    command.getExpectedSupplyTime(), profile.solverStrategy(), scope.header());
+        }
         List<PlnSchedulingOperationEntity> candidates = schedulingOperationMapper.selectList(
                 new LambdaQueryWrapper<PlnSchedulingOperationEntity>()
                         .eq(PlnSchedulingOperationEntity::getTaskId, proposalTask.getId())
-                        .eq(PlnSchedulingOperationEntity::getIssueId, issue.getId())
+                        .eq(PlnSchedulingOperationEntity::getIssueId, previewIssue.getId())
                         .orderByAsc(PlnSchedulingOperationEntity::getOperationSeq));
+        verifyBatchRows(candidates, scope);
         PlnFrozenRouteNodeIdentity.replacementSet(originals, candidates);
         Map<String, PlnSchedulingOperationEntity> candidateByCode = uniqueByProcess(candidates);
         require(candidateByCode.keySet().containsAll(impactedCodes), "候选排程未覆盖全部受影响工序");
@@ -378,15 +396,24 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
         Map<String, PlnSchedulingOperationEntity> impactedCandidates = moved.stream()
                 .collect(Collectors.toMap(PlnFrozenRouteNodeIdentity::key, Function.identity(),
                         (left, right) -> left, LinkedHashMap::new));
-        operationSchedulingService.validateLocalReplan(issue, effectiveOperations(originals, impactedCandidates),
-                issue.getLockTaskId(), issue.getId());
+        validateSchedule(issue, scope, effectiveOperations(originals, impactedCandidates), impactedCodes);
         LocalDateTime originalCompletion = originals.stream().map(PlnSchedulingOperationEntity::getScheduledEndTime)
                 .filter(Objects::nonNull).max(LocalDateTime::compareTo).orElseThrow();
         LocalDateTime proposedCompletion = originals.stream().map(item -> impactedCodes.contains(PlnFrozenRouteNodeIdentity.key(item))
                         ? candidateByCode.get(PlnFrozenRouteNodeIdentity.key(item)).getScheduledEndTime() : item.getScheduledEndTime())
                 .filter(Objects::nonNull).max(LocalDateTime::compareTo).orElseThrow();
+        var delivery = sourceDelivery(scope, originals, effectiveOperations(originals, impactedCandidates));
+        if (scope != null) {
+            var source = delivery.stream().filter(row -> issue.getIssueNo().equals(row.issueNo())).findFirst().orElseThrow();
+            originalCompletion = source.originalEnd();
+            proposedCompletion = source.proposedEnd();
+        }
         long completionDelay = Math.max(0, Duration.between(originalCompletion, proposedCompletion).toMinutes());
-        boolean policyFeasible = completionDelay <= maxDelayMinutes;
+        long worstDelay = delivery.stream().mapToLong(SourceDelivery::delayMinutes).max().orElse(completionDelay);
+        boolean policyFeasible = worstDelay <= maxDelayMinutes;
+        String risk = scope == null ? deliveryRisk(issue, proposedCompletion)
+                : delivery.stream().map(SourceDelivery::risk)
+                        .max(Comparator.comparingInt(List.of("ON_TIME", "AT_RISK", "LATE")::indexOf)).orElseThrow();
         long maxShift = maximumShift(originals, candidateByCode, impactedCodes);
         long totalShift = totalShift(originals, candidateByCode, impactedCodes);
         int resourceChanges = resourceChanges(originals, candidateByCode, impactedCodes);
@@ -398,14 +425,18 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
         metrics.put("totalShiftMinutes", totalShift);
         metrics.put("resourceChangeCount", resourceChanges);
         metrics.put("changeoverMinutes", changeoverMinutes);
-        metrics.put("deliveryRisk", deliveryRisk(issue, proposedCompletion));
+        metrics.put("deliveryRisk", risk);
         metrics.put("movedOperationCount", moved.size());
         metrics.put("maximumAllowedDelayMinutes", maxDelayMinutes);
         metrics.put("policyFeasible", policyFeasible);
+        if (scope != null) {
+            metrics.put("sourceDelivery", delivery);
+            metrics.put("maximumSourceDelayMinutes", worstDelay);
+        }
         proposalTask.setCandidateMetricsSnapshot(json(metrics));
         proposalTask.setCandidateFeasible(policyFeasible);
         proposalTask.setCandidateScore(policyFeasible
-                ? candidateBaseScore(completionDelay, totalShift, resourceChanges, changeoverMinutes)
+                ? candidateBaseScore(worstDelay, totalShift, resourceChanges, changeoverMinutes)
                 : BigDecimal.ZERO.setScale(2));
         proposalTask.setCandidateRank(1);
         proposalTask.setEvaluatedTime(LocalDateTime.now());
@@ -413,7 +444,7 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
         require(taskMapper.updateById(proposalTask) == 1, "局部重排候选指标保存失败");
 
         String proposalFingerprint = hash(mrpFingerprint + '|' + originalFingerprint + '|'
-                + mesBefore.getExecutionFingerprint() + '|' + scheduleFingerprint(moved));
+                + mesBefore.getExecutionFingerprint() + '|' + scheduleFingerprint(moved, scope));
         PlnShortageReplanCaseEntity entity = new PlnShortageReplanCaseEntity()
                 .setCaseNo("SRC-" + IdUtil.getSnowflakeNextIdStr())
                 .setRequestId(command.getRequestId().trim() + ':' + profile.code())
@@ -424,7 +455,7 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
                 .setFreezeUntil(freezeUntil).setMaxDelayMinutes(maxDelayMinutes).setDirectAffectedCount(directCodes.size())
                 .setMovedOperationCount(moved.size()).setMaximumShiftMinutes(maxShift)
                 .setOriginalCompletionTime(originalCompletion).setProposedCompletionTime(proposedCompletion)
-                .setDeliveryRisk(deliveryRisk(issue, proposedCompletion)).setMesExecutionFingerprint(mesBefore.getExecutionFingerprint())
+                .setDeliveryRisk(risk).setMesExecutionFingerprint(mesBefore.getExecutionFingerprint())
                 .setMrpEvidenceFingerprint(mrpFingerprint).setOriginalScheduleFingerprint(originalFingerprint)
                 .setOriginalScheduleSnapshot(json(originals)).setProposedScheduleSnapshot(json(moved))
                 .setProposalFingerprint(proposalFingerprint).setStatus("PROPOSED").setReason(command.getReason().trim())
@@ -437,7 +468,7 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
                 + mrp.getMatCode() + "]影响" + directCodes.size() + "道工序，联动移动" + moved.size()
                 + "道，完工延期" + completionDelay + "分钟"
                 + (policyFeasible ? "" : "，超过策略上限，不可选择"));
-        return new ShortageCandidateBuild(entity, proposalTask, completionDelay, totalShift, resourceChanges, changeoverMinutes);
+        return new ShortageCandidateBuild(entity, proposalTask, worstDelay, totalShift, resourceChanges, changeoverMinutes);
     }
 
     @Override
@@ -447,19 +478,27 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
         require(command != null && command.getCaseId() != null && StrUtil.isNotBlank(command.getRequestId()), "发布参数不完整");
         require(StrUtil.isNotBlank(command.getExpectedProposalFingerprint())
                 && StrUtil.isNotBlank(command.getExpectedMesExecutionFingerprint()), "发布必须携带方案和MES执行指纹");
-        caseMapper.lockRequest("PUBLISH:" + command.getRequestId().trim());
-        PlnShortageReplanCaseEntity byRequest = caseMapper.selectOne(new LambdaQueryWrapper<PlnShortageReplanCaseEntity>()
-                .eq(PlnShortageReplanCaseEntity::getPublishRequestId, command.getRequestId().trim()));
-        if (byRequest != null) {
-            return receipt(byRequest, byRequest.getMesPublishedFingerprint());
-        }
+        String requestId = command.getRequestId().trim();
+        MomUser user = requireOperator();
+        command.setRequestId(requestId);
+        lockDecision(requestId, "PUBLISH");
         PlnShortageReplanCaseEntity entity = requireCase(command.getCaseId(), true);
-        requireFactory(entity.getFactoryCode());
-        String beforeStatus = entity.getStatus();
+        requireDecisionScope(entity);
         require(Objects.equals(entity.getFactoryCode(), command.getFactoryCode())
                         && Objects.equals(entity.getMrpId(), command.getMrpId())
                         && Objects.equals(entity.getIssueNo(), command.getIssueNo()),
                 "发布命令的工厂、MRP或计划范围与方案不一致");
+        require(Objects.equals(entity.getProposalFingerprint(), command.getExpectedProposalFingerprint())
+                        && Objects.equals(entity.getMesExecutionFingerprint(), command.getExpectedMesExecutionFingerprint()),
+                "发布方案或审批冻结的MES指纹不一致");
+        if (requestId.equals(entity.getPublishRequestId())) {
+            require(Objects.equals(entity.getPublisherCode(), userCode(user)) && entity.getPublishedTime() != null,
+                    "仅原复核人可核对已发布请求");
+            return decisionReceipt(entity, false);
+        }
+        requireNewDecisionId(requestId);
+        requireUnusedDecision(requestId);
+        String beforeStatus = entity.getStatus();
         if (entity.getScenarioId() == null) {
             require("PROPOSED".equals(entity.getStatus()), "仅待发布方案可以正式发布");
         } else {
@@ -471,36 +510,37 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
                     && "SELECTED".equals(entity.getStatus()), "多候选情景必须先选择且只能发布被选方案");
         }
         require(entity.getExpiresTime() != null && entity.getExpiresTime().isAfter(LocalDateTime.now()), "方案已过期，必须重新预演");
-        require(Objects.equals(entity.getProposalFingerprint(), command.getExpectedProposalFingerprint()), "方案指纹不一致");
-        require(Objects.equals(entity.getMesExecutionFingerprint(), command.getExpectedMesExecutionFingerprint()), "审批冻结的MES指纹不一致");
-        MomUser user = currentUser();
         require(!Objects.equals(entity.getApplicantCode(), userCode(user)), "A3局部重排禁止申请人自批并发布");
 
         // 审批可能跨越较长时间，必须重新读取 MRP、正式排程和 MES，任何变化都会使旧方案失效。
         PlanMatMrpEntity mrp = lockMrp(entity.getMrpId());
+        var batch = frozenBatch(entity);
+        lockBatchDecision(batch);
         PlnIssueEntity issue = lockIssue(entity.getIssueId());
+        var scope = batchScopes.frozen(issue, batch);
         validateScope(mrp, issue, entity.getFactoryCode());
-        List<PlnSchedulingOperationEntity> originals = lockedOperations(issue);
+        List<PlnSchedulingOperationEntity> originals = lockedOperations(issue, scope);
         require(Objects.equals(entity.getMrpEvidenceFingerprint(),
                 supplyEvidence(mrp, entity.getExpectedSupplyTime()).fingerprint()), "MRP或正式供应事实已变化，旧方案失效");
-        require(Objects.equals(entity.getOriginalScheduleFingerprint(), scheduleFingerprint(originals)), "正式排程已变化，旧方案失效");
+        require(Objects.equals(entity.getOriginalScheduleFingerprint(), scheduleFingerprint(originals, scope)), "正式排程已变化，旧方案失效");
         List<PlnShortageReplanLineEntity> lines = caseLines(entity.getId());
-        List<PlnSchedulingOperationEntity> candidates = proposalOperations(entity, lines);
+        List<PlnSchedulingOperationEntity> candidates = proposalOperations(entity, lines, scope);
         String currentProposalFp = hash(entity.getMrpEvidenceFingerprint() + '|' + entity.getOriginalScheduleFingerprint()
-                + '|' + entity.getMesExecutionFingerprint() + '|' + scheduleFingerprint(candidates));
+                + '|' + entity.getMesExecutionFingerprint() + '|' + scheduleFingerprint(candidates, scope));
         require(Objects.equals(entity.getProposalFingerprint(), currentProposalFp), "候选工序快照已变化，旧审批失效");
         Map<String, PlnSchedulingOperationEntity> candidateByCode = uniqueByProcess(candidates);
-        operationSchedulingService.validateLocalReplan(issue, effectiveOperations(originals, candidateByCode),
-                entity.getOriginalTaskId(), entity.getIssueId());
+        var effective = effectiveOperations(originals, candidateByCode);
+        validateSchedule(issue, scope, effective, candidateByCode.keySet());
+        verifySourceDelivery(entity, scope, originals, effective);
 
-        MesApsLocalScheduleDTO.StateBundle mesBefore = mesStates(issue);
+        MesApsLocalScheduleDTO.StateBundle mesBefore = mesStates(issue, scope);
         PlnFrozenRouteNodeIdentity.correspondence(originals, mesBefore);
-        require(Objects.equals(entity.getMesExecutionFingerprint(), mesBefore.getExecutionFingerprint()), "MES执行或派工事实已变化，旧方案失效");
+        boolean receiptOnly = !Objects.equals(entity.getMesExecutionFingerprint(), mesBefore.getExecutionFingerprint());
         Set<String> movedCodes = candidates.stream().map(PlnFrozenRouteNodeIdentity::key).collect(Collectors.toSet());
         validateMesMovable(mesBefore, movedCodes);
         // MES 是外部系统，无法参与本地数据库事务；本地写回失败时通过补偿命令恢复 MES 原排程。
-        MesApsLocalScheduleDTO.ApplyReceipt mesReceipt = applyMes(command.getRequestId() + ":MES", entity,
-                mesBefore.getExecutionFingerprint(), candidates);
+        MesApsLocalScheduleDTO.ApplyReceipt mesReceipt = applyMes(command.getRequestId() + ":MES", entity, scope,
+                entity.getMesExecutionFingerprint(), candidates, receiptOnly, Boolean.TRUE.equals(mesBefore.getMesTaskPresent()));
         List<PlnSchedulingOperationEntity> mesCompensation = originals.stream()
                 .filter(item -> movedCodes.contains(PlnFrozenRouteNodeIdentity.key(item))).map(this::detachedOperation).toList();
         try {
@@ -508,10 +548,10 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
                 PlnSchedulingOperationEntity candidate = candidateByCode.get(PlnFrozenRouteNodeIdentity.key(original));
                 if (candidate != null) {
                     copySchedule(candidate, original);
-                    require(schedulingOperationMapper.updateById(original) == 1, "正式工序排程写回失败");
+                    persistFormalSchedule(original, user);
                 }
             }
-            updateFormalSummary(issue, originals, "缺料局部重排已复核发布");
+            updateSummaries(issue, scope, originals, "缺料局部重排已复核发布");
             entity.setStatus("PUBLISHED").setPublishRequestId(command.getRequestId().trim())
                     .setPublisherCode(userCode(user)).setPublisherName(userName(user)).setPublishedTime(LocalDateTime.now())
                     .setMesPublishedFingerprint(mesReceipt.getAfterExecutionFingerprint());
@@ -523,10 +563,11 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
             }
             audit(entity, command.getRequestId(), "PUBLISH", beforeStatus, "PUBLISHED",
                     "已重排" + candidates.size() + "道未执行工序并同步MES");
-            return receipt(entity, mesReceipt.getAfterExecutionFingerprint());
+            return decisionReceipt(entity, false);
         } catch (RuntimeException ex) {
-            compensateMes(command.getRequestId() + ":MES-COMPENSATE", entity,
-                    mesReceipt.getAfterExecutionFingerprint(), mesCompensation, "发布失败恢复MES原排程", ex);
+            compensateMes(command.getRequestId() + ":MES-COMPENSATE", entity, scope,
+                    mesReceipt.getAfterExecutionFingerprint(), entity.getMesExecutionFingerprint(), mesCompensation,
+                    Boolean.TRUE.equals(mesBefore.getMesTaskPresent()), "发布失败恢复MES原排程", ex);
             throw ex;
         }
     }
@@ -583,22 +624,31 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
         require(command != null && command.getCaseId() != null && StrUtil.isNotBlank(command.getRequestId())
                 && StrUtil.isNotBlank(command.getReason()) && StrUtil.isNotBlank(command.getExpectedProposalFingerprint())
                 && StrUtil.isNotBlank(command.getExpectedMesExecutionFingerprint()), "回退参数不完整");
-        caseMapper.lockRequest("ROLLBACK:" + command.getRequestId().trim());
-        PlnShortageReplanCaseEntity byRequest = caseMapper.selectOne(new LambdaQueryWrapper<PlnShortageReplanCaseEntity>()
-                .eq(PlnShortageReplanCaseEntity::getRollbackRequestId, command.getRequestId().trim()));
-        if (byRequest != null) {
-            return receipt(byRequest, byRequest.getMesRollbackFingerprint());
-        }
+        String requestId = command.getRequestId().trim();
+        MomUser user = requireOperator();
+        command.setRequestId(requestId);
+        lockDecision(requestId, "ROLLBACK");
         PlnShortageReplanCaseEntity entity = requireCase(command.getCaseId(), true);
-        requireFactory(entity.getFactoryCode());
+        requireDecisionScope(entity);
+        require(Objects.equals(entity.getProposalFingerprint(), command.getExpectedProposalFingerprint())
+                        && Objects.equals(entity.getMesPublishedFingerprint(), command.getExpectedMesExecutionFingerprint()),
+                "回退命令的方案或发布后MES指纹不一致");
+        if (requestId.equals(entity.getRollbackRequestId())) {
+            require(Objects.equals(entity.getRolledBackBy(), userCode(user)) && entity.getRolledBackTime() != null
+                            && Objects.equals(entity.getRollbackReason(), command.getReason().trim()),
+                    "核对回退必须使用原复核人和原回退原因");
+            return decisionReceipt(entity, true);
+        }
+        requireNewDecisionId(requestId);
+        requireUnusedDecision(requestId);
         require("PUBLISHED".equals(entity.getStatus()), "仅已发布且未回退方案可以回退");
-        require(Objects.equals(entity.getProposalFingerprint(), command.getExpectedProposalFingerprint()), "回退方案指纹不一致");
-        require(Objects.equals(entity.getMesPublishedFingerprint(), command.getExpectedMesExecutionFingerprint()), "回退MES指纹不是发布后指纹");
-        MomUser user = currentUser();
         require(!Objects.equals(entity.getPublisherCode(), userCode(user)), "发布人与回退复核人必须分离");
+        var batch = frozenBatch(entity);
+        lockBatchDecision(batch);
         PlnIssueEntity issue = lockIssue(entity.getIssueId());
+        var scope = batchScopes.frozen(issue, batch);
         List<PlnShortageReplanLineEntity> lines = caseLines(entity.getId());
-        List<PlnSchedulingOperationEntity> current = lockedOperations(issue);
+        List<PlnSchedulingOperationEntity> current = lockedOperations(issue, scope);
         Map<String, PlnSchedulingOperationEntity> currentByCode = uniqueByProcess(current);
         List<PlnSchedulingOperationEntity> rollbackOperations = new ArrayList<>();
         for (PlnShortageReplanLineEntity line : lines) {
@@ -615,14 +665,15 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
             rollbackOperations.add(restore);
         }
         Map<String, PlnSchedulingOperationEntity> rollbackByCode = uniqueByProcess(rollbackOperations);
-        operationSchedulingService.validateLocalReplan(issue, effectiveOperations(current, rollbackByCode),
-                entity.getOriginalTaskId(), entity.getIssueId());
-        MesApsLocalScheduleDTO.StateBundle mesBefore = mesStates(issue);
+        var restoredSchedule = effectiveOperations(current, rollbackByCode);
+        validateSchedule(issue, scope, restoredSchedule, rollbackByCode.keySet());
+        verifySourceDelivery(entity, scope, restoredSchedule, current);
+        MesApsLocalScheduleDTO.StateBundle mesBefore = mesStates(issue, scope);
         PlnFrozenRouteNodeIdentity.correspondence(current, mesBefore);
-        require(Objects.equals(entity.getMesPublishedFingerprint(), mesBefore.getExecutionFingerprint()), "MES执行或派工事实已变化，禁止回退");
+        boolean receiptOnly = !Objects.equals(entity.getMesPublishedFingerprint(), mesBefore.getExecutionFingerprint());
         validateMesMovable(mesBefore, rollbackOperations.stream().map(PlnFrozenRouteNodeIdentity::key).collect(Collectors.toSet()));
-        MesApsLocalScheduleDTO.ApplyReceipt mesReceipt = applyMes(command.getRequestId() + ":MES", entity,
-                mesBefore.getExecutionFingerprint(), rollbackOperations);
+        MesApsLocalScheduleDTO.ApplyReceipt mesReceipt = applyMes(command.getRequestId() + ":MES", entity, scope,
+                entity.getMesPublishedFingerprint(), rollbackOperations, receiptOnly, Boolean.TRUE.equals(mesBefore.getMesTaskPresent()));
         List<PlnSchedulingOperationEntity> mesCompensation = lines.stream()
                 .filter(line -> "MOVE".equals(line.getActionType()))
                 .map(line -> readOperation(line.getProposedOperationSnapshot())).toList();
@@ -631,20 +682,21 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
                 PlnSchedulingOperationEntity old = rollbackByCode.get(PlnFrozenRouteNodeIdentity.key(formal));
                 if (old != null) {
                     copySchedule(old, formal);
-                    require(schedulingOperationMapper.updateById(formal) == 1, "正式排程回退失败");
+                    persistFormalSchedule(formal, user);
                 }
             }
-            updateFormalSummary(issue, current, "缺料局部重排已受控回退");
+            updateSummaries(issue, scope, current, "缺料局部重排已受控回退");
             entity.setStatus("ROLLED_BACK").setRollbackRequestId(command.getRequestId().trim())
                     .setRollbackReason(command.getReason().trim()).setRolledBackBy(userCode(user))
                     .setRolledBackByName(userName(user)).setRolledBackTime(LocalDateTime.now())
                     .setMesRollbackFingerprint(mesReceipt.getAfterExecutionFingerprint());
             require(caseMapper.updateById(entity) == 1, "局部重排回退状态更新失败");
             audit(entity, command.getRequestId(), "ROLLBACK", "PUBLISHED", "ROLLED_BACK", command.getReason());
-            return receipt(entity, mesReceipt.getAfterExecutionFingerprint());
+            return decisionReceipt(entity, true);
         } catch (RuntimeException ex) {
-            compensateMes(command.getRequestId() + ":MES-COMPENSATE", entity,
-                    mesReceipt.getAfterExecutionFingerprint(), mesCompensation, "回退失败恢复MES已发布排程", ex);
+            compensateMes(command.getRequestId() + ":MES-COMPENSATE", entity, scope,
+                    mesReceipt.getAfterExecutionFingerprint(), entity.getMesPublishedFingerprint(), mesCompensation,
+                    Boolean.TRUE.equals(mesBefore.getMesTaskPresent()), "回退失败恢复MES已发布排程", ex);
             throw ex;
         }
     }
@@ -767,6 +819,20 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
         require(taskDetailMapper.insert(detail) == 1, "候选排程任务明细保存失败");
     }
 
+    /** 重排一张物理工单后按来源分别重新汇总，拆批同源的其他工序仍计入交期。 */
+    private void updateSummaries(PlnIssueEntity issue, PlnShortageBatchScope.Scope scope,
+            List<PlnSchedulingOperationEntity> rows, String summary) {
+        if (scope == null) {
+            updateFormalSummary(issue, rows, summary);
+            return;
+        }
+        batchScopes.updateTimes(scope, rows);
+        var allOperations = batchScopes.sourceOperations(scope);
+        for (var source : scope.sources()) {
+            updateFormalSummary(source, allOperations.get(source.getId()), summary);
+        }
+    }
+
     private void updateFormalSummary(PlnIssueEntity issue, List<PlnSchedulingOperationEntity> operations,
                                      String operationScheduleSummary) {
         LocalDateTime start = operations.stream().map(PlnSchedulingOperationEntity::getScheduledStartTime)
@@ -797,15 +863,28 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
      * 将工序排程差异发送给 MES，并校验 MES 返回的同步回执。
      */
     private MesApsLocalScheduleDTO.ApplyReceipt applyMes(String requestId, PlnShortageReplanCaseEntity entity,
-                                                         String expectedFingerprint,
-                                                         List<PlnSchedulingOperationEntity> operations) {
+                                                         PlnShortageBatchScope.Scope scope,
+                                                         String expectedFingerprint, List<PlnSchedulingOperationEntity> operations,
+                                                         boolean receiptOnly, boolean hasMesTask) {
         MesApsLocalScheduleDTO.ApplyCommand command = new MesApsLocalScheduleDTO.ApplyCommand();
         command.setRequestId(requestId).setPlanNo(entity.getIssueNo()).setFactoryCode(entity.getFactoryCode())
                 .setExpectedExecutionFingerprint(expectedFingerprint).setReplanCaseId(entity.getId())
                 .setOperations(operations.stream().map(this::toMesUpdate).toList());
-        R<MesApsLocalScheduleDTO.ApplyReceipt> response = remoteMesTaskService.applyApsLocalSchedule(command);
-        require(response != null && response.isOk() && response.getData() != null, "MES未确认局部重排同步成功");
-        return response.getData();
+        if (scope != null) {
+            command.setBatch(scope.contract());
+        }
+        R<MesApsLocalScheduleDTO.ApplyReceipt> response = remoteMesTaskService.applyShortageDecision(command, receiptOnly);
+        require(response != null, "尚未收到MES回执，请保留原请求号");
+        require(response.isOk() && response.getData() != null,
+                "MES未确认本次排程：" + StrUtil.blankToDefault(response.getMsg(), "请按原号核对"));
+        var receipt = response.getData();
+        require(Objects.equals(requestId, receipt.getRequestId()) && Objects.equals(entity.getId(), receipt.getReplanCaseId())
+                        && Objects.equals(entity.getIssueNo(), receipt.getPlanNo())
+                        && Objects.equals(expectedFingerprint, receipt.getBeforeExecutionFingerprint())
+                        && Objects.equals(hasMesTask ? operations.size() : 0, receipt.getUpdatedOperationCount())
+                        && StrUtil.isNotBlank(receipt.getAfterExecutionFingerprint()) && receipt.getAppliedTime() != null,
+                "MES回执未对应原请求、工序数或执行依据，请保留原号核对");
+        return receipt;
     }
 
     private MesApsLocalScheduleDTO.OperationUpdate toMesUpdate(PlnSchedulingOperationEntity item) {
@@ -821,6 +900,21 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
                 .setToolingAllocationSnapshot(item.getToolingAllocationSnapshot())
                 .setToolingLifeUsageSnapshot(item.getToolingLifeUsageSnapshot()).setApsOperationSnapshot(json(item));
         return result;
+    }
+
+    /** 缺料决策同时恢复正式工序的物料依据。显式写空才能释放原资源并撤销过期的齐料约束。 */
+    private void persistFormalSchedule(PlnSchedulingOperationEntity row, MomUser reviewer) {
+        var update = PlnSchedulingOperationMapper.formalSchedule(row, TenantContextHolder.getTenantId(), reviewer.getUsername())
+                .eq(PlnSchedulingOperationEntity::getTaskId, row.getTaskId())
+                .eq(PlnSchedulingOperationEntity::getIssueId, row.getIssueId())
+                .eq(PlnSchedulingOperationEntity::getLockStatus, true)
+                .set(PlnSchedulingOperationEntity::getMaterialAvailableTime, row.getMaterialAvailableTime())
+                .set(PlnSchedulingOperationEntity::getMaterialConstraintStatus, row.getMaterialConstraintStatus())
+                .set(PlnSchedulingOperationEntity::getMaterialConstraintSummary, row.getMaterialConstraintSummary())
+                .set(PlnSchedulingOperationEntity::getMaterialConstraintSnapshot, row.getMaterialConstraintSnapshot())
+                .set(PlnSchedulingOperationEntity::getMaterialConstraintFingerprint, row.getMaterialConstraintFingerprint())
+                .set(PlnSchedulingOperationEntity::getMaterialLineageFingerprint, row.getMaterialLineageFingerprint());
+        require(schedulingOperationMapper.update(null, update) == 1, "原正式工序排程写回失败");
     }
 
     private void copySchedule(PlnSchedulingOperationEntity source, PlnSchedulingOperationEntity target) {
@@ -870,11 +964,15 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
      *
      * <p>补偿仍失败时明确提示需要人工对账，避免将外部系统不一致误报为普通事务回滚。</p>
      */
-    private void compensateMes(String requestId, PlnShortageReplanCaseEntity entity, String expectedFingerprint,
-                               List<PlnSchedulingOperationEntity> operations, String action,
+    private void compensateMes(String requestId, PlnShortageReplanCaseEntity entity, PlnShortageBatchScope.Scope scope,
+                               String expectedFingerprint,
+                               String expectedRestoredFingerprint, List<PlnSchedulingOperationEntity> operations,
+                               boolean hasMesTask, String action,
                                RuntimeException originalFailure) {
         try {
-            applyMes(requestId, entity, expectedFingerprint, operations);
+            var restored = applyMes(requestId, entity, scope, expectedFingerprint, operations, false, hasMesTask);
+            require(Objects.equals(expectedRestoredFingerprint, restored.getAfterExecutionFingerprint()),
+                    "车间已登记补偿，但补偿后执行依据与原派工不一致，请核对两端原单");
         } catch (RuntimeException compensationFailure) {
             throw new CheckedException(action + "失败，PLAN事务将回滚但MES可能需要人工对账；原错误："
                     + originalFailure.getMessage() + "；补偿错误：" + compensationFailure.getMessage());
@@ -897,15 +995,16 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
     }
 
     private List<PlnSchedulingOperationEntity> proposalOperations(PlnShortageReplanCaseEntity entity,
-                                                                  List<PlnShortageReplanLineEntity> lines) {
+                                                                  List<PlnShortageReplanLineEntity> lines, PlnShortageBatchScope.Scope scope) {
         Set<Long> ids = lines.stream().filter(line -> "MOVE".equals(line.getActionType()))
                 .map(PlnShortageReplanLineEntity::getProposalOperationId).filter(Objects::nonNull).collect(Collectors.toSet());
         require(!ids.isEmpty(), "方案没有可发布工序");
         List<PlnSchedulingOperationEntity> rows = schedulingOperationMapper.selectList(
                 new LambdaQueryWrapper<PlnSchedulingOperationEntity>().in(PlnSchedulingOperationEntity::getId, ids)
                         .eq(PlnSchedulingOperationEntity::getTaskId, entity.getProposalTaskId())
-                        .eq(PlnSchedulingOperationEntity::getIssueId, entity.getIssueId())
+                        .eq(PlnSchedulingOperationEntity::getIssueId, scope == null ? entity.getIssueId() : scope.primary().getId())
                         .orderByAsc(PlnSchedulingOperationEntity::getOperationSeq));
+        verifyBatchRows(rows, scope);
         require(rows.size() == ids.size(), "候选排程工序已缺失");
         Map<Long, PlnShortageReplanLineEntity> byId = lines.stream().filter(line -> line.getProposalOperationId() != null)
                 .collect(Collectors.toMap(PlnShortageReplanLineEntity::getProposalOperationId, Function.identity()));
@@ -923,38 +1022,142 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
         return rows;
     }
 
-    private List<PlnSchedulingOperationEntity> lockedOperations(PlnIssueEntity issue) {
+    private List<PlnSchedulingOperationEntity> lockedOperations(PlnIssueEntity issue, PlnShortageBatchScope.Scope scope) {
         require(Boolean.TRUE.equals(issue.getLockStatus()) && issue.getLockTaskId() != null, "生产计划尚未形成正式锁定排程");
         require(!Set.of("3", "4").contains(issue.getStatus()), "生产计划已完成或关闭，禁止局部重排");
         List<PlnSchedulingOperationEntity> rows = schedulingOperationMapper.selectList(
                 new LambdaQueryWrapper<PlnSchedulingOperationEntity>()
                         .eq(PlnSchedulingOperationEntity::getTaskId, issue.getLockTaskId())
-                        .eq(PlnSchedulingOperationEntity::getIssueId, issue.getId())
-                        .eq(PlnSchedulingOperationEntity::getLockStatus, true)
+                        .eq(scope == null, PlnSchedulingOperationEntity::getIssueId, issue.getId())
+                        .eq(scope != null, PlnSchedulingOperationEntity::getSchedulingBatchId, scope == null ? null : scope.header().getId())
+                        .eq(scope == null, PlnSchedulingOperationEntity::getLockStatus, true)
                         .orderByAsc(PlnSchedulingOperationEntity::getOperationSeq).last("FOR UPDATE"));
-        require(!rows.isEmpty() && rows.stream().noneMatch(item -> Boolean.TRUE.equals(item.getHardBlocked())),
+        require(!rows.isEmpty() && rows.stream().allMatch(item -> Boolean.TRUE.equals(item.getLockStatus())
+                        && !Boolean.TRUE.equals(item.getHardBlocked())),
                 "正式APS工序排程不存在或存在硬阻断");
+        verifyBatchRows(rows, scope);
         return rows;
     }
 
+    /** 执行批变更对单个来源全量交付的影响，时间包含同一来源的其他执行批。 */
+    private record SourceDelivery(String issueNo, LocalDateTime originalEnd, LocalDateTime proposedEnd,
+                                  long delayMinutes, String risk) {
+    }
+
+    private List<SourceDelivery> sourceDelivery(PlnShortageBatchScope.Scope scope,
+            List<PlnSchedulingOperationEntity> before, List<PlnSchedulingOperationEntity> after) {
+        if (scope == null) {
+            return List.of();
+        }
+        var oldEnd = before.stream().map(PlnSchedulingOperationEntity::getScheduledEndTime).max(LocalDateTime::compareTo).orElseThrow();
+        var newEnd = after.stream().map(PlnSchedulingOperationEntity::getScheduledEndTime).max(LocalDateTime::compareTo).orElseThrow();
+        var allOperations = batchScopes.sourceOperations(scope);
+        return scope.sources().stream().map(source -> {
+            var companion = allOperations.get(source.getId()).stream()
+                    .filter(row -> !scope.header().getId().equals(row.getSchedulingBatchId()))
+                    .map(PlnSchedulingOperationEntity::getScheduledEndTime).max(LocalDateTime::compareTo);
+            var original = companion.filter(oldEnd::isBefore).orElse(oldEnd);
+            var proposed = companion.filter(newEnd::isBefore).orElse(newEnd);
+            return new SourceDelivery(source.getIssueNo(), original, proposed,
+                    Math.max(0, Duration.between(original, proposed).toMinutes()), deliveryRisk(source, proposed));
+        }).toList();
+    }
+
+    /** 审批以后若其他执行批改变了任一来源实际交期，不沿旧审批覆盖当前承诺。 */
+    private void verifySourceDelivery(PlnShortageReplanCaseEntity entity, PlnShortageBatchScope.Scope scope,
+            List<PlnSchedulingOperationEntity> before, List<PlnSchedulingOperationEntity> after) {
+        if (scope == null) {
+            return;
+        }
+        var impact = sourceDelivery(scope, before, after);
+        var task = taskMapper.selectById(entity.getProposalTaskId());
+        try {
+            var saved = objectMapper.readTree(task.getCandidateMetricsSnapshot()).path("sourceDelivery");
+            require(saved.equals(objectMapper.readTree(json(impact))), "批次各来源的完整交期或风险已变化，请重新核对");
+        } catch (com.fasterxml.jackson.core.JsonProcessingException ex) {
+            throw new CheckedException("缺料候选的来源交期依据无法读取");
+        }
+    }
+
+    /** 同一任务内涉及重叠来源的拆合批在锁定各自主、次来源前串行办理。 */
+    private void lockBatchDecision(PlanShortageLocalReplanDTO.BatchChoice batch) {
+        if (batch != null) {
+            scenarioMapper.lock("SHORTAGE_BATCH_TASK:" + batch.taskId());
+        }
+    }
+
+    /** 旧方案没有批次选择，沿原单工单合同恢复；新方案从原请求快照恢复全部来源。 */
+    private PlanShortageLocalReplanDTO.BatchChoice frozenBatch(PlnShortageReplanCaseEntity row) {
+        if (StrUtil.isBlank(row.getRequestSnapshot())) {
+            return null;
+        }
+        try {
+            var batch = objectMapper.readTree(row.getRequestSnapshot()).get("batch");
+            return batch == null || batch.isNull() ? null : objectMapper.treeToValue(batch, PlanShortageLocalReplanDTO.BatchChoice.class);
+        } catch (Exception ex) {
+            throw new CheckedException("缺料方案的原请求快照无效");
+        }
+    }
+
+    private void verifyBatchRows(List<PlnSchedulingOperationEntity> rows, PlnShortageBatchScope.Scope scope) {
+        if (scope != null) {
+            var header = scope.header();
+            require(rows.stream().allMatch(row -> Objects.equals(row.getSchedulingBatchId(), header.getId())
+                    && Objects.equals(row.getSchedulingBatchNo(), header.getBatchNo())
+                    && Objects.equals(row.getSchedulingBatchType(), header.getBatchType())
+                    && Objects.equals(row.getBatchAllocationSnapshot(), header.getAllocationSnapshot())
+                    && Objects.equals(row.getIssueId(), header.getPrimaryIssueId())
+                    && Objects.equals(row.getTenantId(), header.getTenantId())
+                    && Objects.equals(row.getFactoryCode(), header.getFactoryCode())
+                    && Objects.equals(row.getIssueNo(), header.getPrimaryIssueNo())
+                    && row.getPlannedQuantity() != null && row.getPlannedQuantity().compareTo(header.getPlannedQuantity()) == 0
+                    && StrUtil.isNotBlank(row.getSourceRouteNodeCode())), "批次工序与正式分配或冻结节点不一致");
+        } else {
+            require(rows.stream().noneMatch(row -> "SPLIT".equals(row.getSchedulingBatchType())
+                    || "MERGED".equals(row.getSchedulingBatchType())), "拆合批须按正式分配选择执行批");
+        }
+    }
+
+    private void validateSchedule(PlnIssueEntity issue, PlnShortageBatchScope.Scope scope,
+            List<PlnSchedulingOperationEntity> operations, Set<String> movedNodes) {
+        if (scope == null) {
+            operationSchedulingService.validateLocalReplan(issue, operations, issue.getLockTaskId(), issue.getId());
+        } else {
+            operationSchedulingService.validateLocalReplan(scope.primary(), operations, issue.getLockTaskId(),
+                    scope.primary().getId(), scope.header(), movedNodes);
+        }
+    }
+
     private void validateScope(PlanMatMrpEntity mrp, PlnIssueEntity issue, String factoryCode) {
-        require(Objects.equals(mrp.getFactoryCode(), factoryCode) && Objects.equals(issue.getFactoryCode(), factoryCode), "MRP或计划超出当前工厂范围");
-        boolean samePlanningSource = issue.getMpsLineId() != null
-                ? Objects.equals(issue.getMpsLineId(), mrp.getMpsLineId())
-                : StrUtil.isNotBlank(issue.getPlanningSourceKey())
-                ? Objects.equals(issue.getPlanningSourceKey(), mrp.getPlanningSourceKey())
-                : Objects.equals(mrp.getPlanDemandNo(),
-                StrUtil.blankToDefault(issue.getSourceDemandNo(), issue.getIssueNo()));
+        Long tenantId = TenantContextHolder.getTenantId();
+        require(tenantId != null && Objects.equals(tenantId, mrp.getTenantId())
+                        && Objects.equals(tenantId, issue.getTenantId())
+                        && Objects.equals(mrp.getFactoryCode(), factoryCode)
+                        && Objects.equals(issue.getFactoryCode(), factoryCode),
+                "MRP或计划超出当前租户或工厂范围");
+        // 任一端有 MPS 桶身份时必须逐桶相符。同需求号不能用于认领另一个桶的正式排程。
+        boolean samePlanningSource;
+        if (issue.getMpsLineId() != null || mrp.getMpsLineId() != null) {
+            samePlanningSource = Objects.equals(issue.getMpsLineId(), mrp.getMpsLineId());
+        } else if (StrUtil.isNotBlank(issue.getPlanningSourceKey())) {
+            samePlanningSource = Objects.equals(issue.getPlanningSourceKey(), mrp.getPlanningSourceKey());
+        } else {
+            samePlanningSource = StrUtil.isNotBlank(mrp.getPlanDemandNo()) && Objects.equals(mrp.getPlanDemandNo(),
+                    StrUtil.blankToDefault(issue.getSourceDemandNo(), issue.getIssueNo()));
+        }
         require(samePlanningSource, "MRP与生产计划不属于同一需求或MPS拆量桶");
         require(optional(mrp.getRemainingDemandNum()).compareTo(BigDecimal.ZERO) > 0
-                        && Set.of("SHORTAGE", "SUBSTITUTE_PENDING", "PARTIAL_SHORTAGE").contains(mrp.getReadinessStatus()),
+                        && mrp.getReadinessStatus() != null && PlnShortageReplanSources.SHORTAGES.contains(mrp.getReadinessStatus()),
                 "MRP当前已不再缺料，禁止生成或发布延期重排");
     }
 
-    private MesApsLocalScheduleDTO.StateBundle mesStates(PlnIssueEntity issue) {
-        R<MesApsLocalScheduleDTO.StateBundle> response = remoteMesTaskService.apsOperationStates(issue.getIssueNo(), issue.getFactoryCode());
-        require(response != null && response.isOk() && response.getData() != null
-                && StrUtil.isNotBlank(response.getData().getExecutionFingerprint()), "MES执行事实不可用，禁止局部重排");
+    private MesApsLocalScheduleDTO.StateBundle mesStates(PlnIssueEntity issue, PlnShortageBatchScope.Scope scope) {
+        var response = scope == null ? remoteMesTaskService.shortageStates(issue.getIssueNo(), issue.getFactoryCode())
+                : remoteMesTaskService.shortageBatchStates(issue.getIssueNo(), issue.getFactoryCode(), scope.contract());
+        require(response != null, "车间工序与派工暂不可查");
+        require(response.isOk() && response.getData() != null && StrUtil.isNotBlank(response.getData().getExecutionFingerprint()),
+                "车间排程依据不可用：" + StrUtil.blankToDefault(response.getMsg(), "请核对原计划及工单"));
+        require(scope == null || Boolean.TRUE.equals(response.getData().getMesTaskPresent()), "所选执行批尚未接单，不能移动正式工序");
         return response.getData();
     }
 
@@ -1054,14 +1257,9 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
      * 读取分钟级供应证据并生成指纹。只有齐套分析明确标记证据完整时才允许生成候选。
      */
     private SupplyEvidence supplyEvidence(PlanMatMrpEntity mrp, LocalDateTime requestedSupplyTime) {
-        PlanMrpShortageQueryDTO query = new PlanMrpShortageQueryDTO();
-        query.setFactoryCode(mrp.getFactoryCode());
-        query.setPlanDemandNo(mrp.getPlanDemandNo());
-        query.setSupplyEvidenceVersion(9);
-        PlanMrpShortageAnalysisDTO analysis = planMatMrpService.shortageAnalysis(query);
-        PlanMrpShortageLineDTO line = Optional.ofNullable(analysis).map(PlanMrpShortageAnalysisDTO::getLines)
-                .orElse(List.of()).stream().filter(item -> Objects.equals(item.getMrpId(), mrp.getId()))
-                .findFirst().orElseThrow(() -> new CheckedException("当前齐套分析不包含目标MRP记录"));
+        PlanMrpShortageLineDTO line = planMatMrpService.shortageSupplyForReplan(mrp);
+        require(!"REFRESH_MRP_RECONCILE".equals(line.getRecommendedActionCode()),
+                "已有到货或完工事实，请先对账并重新运算 MRP，再确定是否仍需调整交期");
         require(Boolean.TRUE.equals(line.getSupplyEvidenceComplete()) && line.getExpectedSupplyTime() != null,
                 "缺料仍缺少可核验的分钟级正式供应或供应商承诺时刻，禁止生成重排方案");
         require(!requestedSupplyTime.isBefore(line.getExpectedSupplyTime()),
@@ -1074,14 +1272,23 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
                 Objects.toString(line.getArrivedSupplyNum(), ""), Objects.toString(line.getOpenOrderedSupplyNum(), ""),
                 Objects.toString(line.getConfirmedSupplyNum(), ""), Objects.toString(line.getSupplierCommitmentStatus(), ""),
                 Objects.toString(line.getSupplierCommitmentNos(), ""));
-        return new SupplyEvidence(hash(mrpFingerprint(mrp) + '|' + supplyRaw));
+        return new SupplyEvidence(hash(mrpFingerprint(mrp) + '|' + line.getPlanDemandId() + '|' + supplyRaw));
     }
 
-    private String scheduleFingerprint(List<PlnSchedulingOperationEntity> rows) {
+    private String scheduleFingerprint(List<PlnSchedulingOperationEntity> rows, PlnShortageBatchScope.Scope scope) {
         String raw = rows.stream().sorted(Comparator.comparing(PlnSchedulingOperationEntity::getOperationSeq,
                         Comparator.nullsLast(Integer::compareTo)).thenComparing(PlnSchedulingOperationEntity::getId,
                         Comparator.nullsLast(Long::compareTo)))
-                .map(this::operationFingerprint).collect(Collectors.joining("||"));
+                .map(row -> {
+                    String legacy = operationFingerprint(row);
+                    if (scope == null) {
+                        return legacy;
+                    }
+                    // 同一主工序可在不同批或路线多次出现，批方案须签入原节点及其前序。
+                    return json(Arrays.asList(legacy, row.getSchedulingBatchId(), row.getRouteWorkingId(),
+                            row.getSourceRouteNodeCode(), row.getPredecessorNodeCodes(), row.getBatchAllocationSnapshot(),
+                            row.getPlannedQuantity().stripTrailingZeros().toPlainString()));
+                }).collect(Collectors.joining("||"));
         return hash(raw);
     }
 
@@ -1108,14 +1315,11 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
                 Objects.toString(item.getHardBlocked(), ""), Objects.toString(item.getLockStatus(), ""));
     }
 
-    private boolean sameSchedule(PlnSchedulingOperationEntity left, PlnSchedulingOperationEntity right) {
-        return Objects.equals(left.getScheduledStartTime(), right.getScheduledStartTime())
-                && Objects.equals(left.getScheduledEndTime(), right.getScheduledEndTime())
-                && Objects.equals(left.getResourceCode(), right.getResourceCode())
-                && Objects.equals(left.getResourceSlotNo(), right.getResourceSlotNo())
-                && Objects.equals(left.getDeviceCode(), right.getDeviceCode())
-                && Objects.equals(left.getEmployeeCode(), right.getEmployeeCode())
-                && Objects.equals(left.getToolingCodes(), right.getToolingCodes());
+    /** 逐项核对本命令将覆盖的列，保留正式行自己的主键、审计字段及执行事实。 */
+    private boolean sameSchedule(PlnSchedulingOperationEntity current, PlnSchedulingOperationEntity published) {
+        var expected = detachedOperation(current);
+        copySchedule(published, expected);
+        return Objects.equals(json(current), json(expected));
     }
 
     private PlnSchedulingOperationEntity readOperation(String json) {
@@ -1155,22 +1359,10 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
     }
 
     private PlnIssueEntity lockIssueForMrp(PlanMatMrpEntity mrp) {
-        LambdaQueryWrapper<PlnIssueEntity> query = new LambdaQueryWrapper<PlnIssueEntity>()
-                .eq(PlnIssueEntity::getFactoryCode, mrp.getFactoryCode())
-                .isNull(PlnIssueEntity::getSourceMrpId)
-                .eq(PlnIssueEntity::getLockStatus, true)
-                .notIn(PlnIssueEntity::getStatus, "3", "4")
-                .orderByDesc(PlnIssueEntity::getLockTime).orderByDesc(PlnIssueEntity::getId);
-        if (mrp.getMpsLineId() != null) {
-            query.eq(PlnIssueEntity::getMpsLineId, mrp.getMpsLineId());
-        } else {
-            query.and(source -> source.eq(PlnIssueEntity::getSourceDemandNo, mrp.getPlanDemandNo())
-                    .or().and(legacy -> legacy.isNull(PlnIssueEntity::getSourceDemandNo)
-                            .eq(PlnIssueEntity::getIssueNo, mrp.getPlanDemandNo())));
-        }
-        PlnIssueEntity result = issueMapper.selectOne(query.last("LIMIT 1 FOR UPDATE"));
-        require(result != null, "该MRP需求尚未关联可重排的正式锁定生产计划");
-        return result;
+        var matches = issueMapper.selectList(PlnShortageReplanSources.planQuery(mrp).last("LIMIT 2 FOR UPDATE"));
+        require(!matches.isEmpty(), "该MRP需求尚未关联可重排的正式锁定生产计划");
+        require(matches.size() == 1, "该缺料行关联多张锁定计划，请在缺料重排页面明确选择生产计划");
+        return matches.get(0);
     }
 
     private PlnShortageReplanCaseEntity requireCase(Long id, boolean lock) {
@@ -1199,11 +1391,100 @@ public class PlnShortageLocalReplanServiceImpl implements PlnShortageLocalReplan
                 .setOperationTime(LocalDateTime.now()).setFactoryCode(entity.getFactoryCode())) == 1, "局部重排审计履历保存失败");
     }
 
-    private PlanShortageLocalReplanDTO.PublishReceipt receipt(PlnShortageReplanCaseEntity entity, String mesFingerprint) {
-        return new PlanShortageLocalReplanDTO.PublishReceipt().setCaseId(entity.getId()).setCaseNo(entity.getCaseNo())
-                .setIssueNo(entity.getIssueNo()).setStatus(entity.getStatus()).setMovedOperationCount(entity.getMovedOperationCount())
-                .setNewCompletionTime("ROLLED_BACK".equals(entity.getStatus()) ? entity.getOriginalCompletionTime() : entity.getProposedCompletionTime())
-                .setMesAfterExecutionFingerprint(mesFingerprint);
+    @Override
+    @Transactional(readOnly = true)
+    public PlanShortageLocalReplanDTO.DecisionStatus decisionStatus(Long caseId, String action, String requestId) {
+        var reviewer = requireOperator();
+        require(caseId != null && StrUtil.isNotBlank(requestId) && ("PUBLISH".equals(action) || "ROLLBACK".equals(action)),
+                "核对原请求需提供方案、发布或回退动作及原号");
+        var entity = requireCase(caseId, false);
+        requireDecisionScope(entity);
+        boolean rollback = "ROLLBACK".equals(action);
+        String id = requestId.trim();
+        if (id.equals(rollback ? entity.getRollbackRequestId() : entity.getPublishRequestId())) {
+            require(Objects.equals(userCode(reviewer), rollback ? entity.getRolledBackBy() : entity.getPublisherCode()),
+                    "原决定须由实际办理人核对");
+            return new PlanShortageLocalReplanDTO.DecisionStatus(caseId.toString(), id, entity.getFactoryCode(),
+                    "PLAN_COMMITTED", decisionReceipt(entity, rollback));
+        }
+        require(id.length() + ":MES".length() <= 128, "原请求号超出MES登记范围");
+        requireUnusedDecision(id);
+        var scope = new MesApsPublicationProbeDTO.Scope().setCaseId(caseId).setPlanNo(entity.getIssueNo())
+                .setFactoryCode(entity.getFactoryCode());
+        String applied = id + ":MES";
+        String compensated = applied + "-COMPENSATE";
+        String expectedRestored = rollback ? entity.getMesPublishedFingerprint() : entity.getMesExecutionFingerprint();
+        var reply = remoteMesTaskService.auditApsPublication(new MesApsPublicationProbeDTO.AuditQuery()
+                .setScope(scope).setExpectedAfterFingerprint(expectedRestored)
+                .setRequestIds(compensated.length() <= 128 ? List.of(applied, compensated) : List.of(applied)));
+        require(reply != null && reply.isOk() && reply.getData() != null && reply.getData().getRecords() != null,
+                "车间应用记录暂不可查询，请保留原请求号");
+        var records = reply.getData().getRecords();
+        require(records.size() <= 2 && records.stream().allMatch(row -> row != null && Objects.equals(row.getAppliedBy(), userCode(reviewer))
+                        && (applied.equals(row.getRequestId()) || compensated.equals(row.getRequestId()))),
+                "车间原回执的人员或请求不符，请核对原单");
+        String state = "NOT_OBSERVED";
+        if (!records.isEmpty()) {
+            require(records.stream().filter(row -> applied.equals(row.getRequestId())).count() == 1,
+                    "缺少唯一车间原应用，不能确认补偿结果");
+            state = "MES_APPLIED";
+            for (var record : records) {
+                if (compensated.equals(record.getRequestId())) {
+                    state = Boolean.TRUE.equals(record.getFingerprintMatched()) ? "MES_COMPENSATED" : "MES_COMPENSATION_REVIEW";
+                }
+            }
+        } else {
+            require("NOT_OBSERVED".equals(reply.getData().getState()), "车间未明确返回原应用查询结果");
+        }
+        return new PlanShortageLocalReplanDTO.DecisionStatus(caseId.toString(), id, entity.getFactoryCode(), state, null);
+    }
+
+    /** 原发布回执在方案回退后仍显示发布时的交期和 MES 指纹。两个动作分别以各自记录的永久号为准。 */
+    private PlanShortageLocalReplanDTO.PublishReceipt decisionReceipt(PlnShortageReplanCaseEntity entity, boolean rollback) {
+        String fingerprint = rollback ? entity.getMesRollbackFingerprint() : entity.getMesPublishedFingerprint();
+        require(StrUtil.isNotBlank(fingerprint), "原操作缺少MES回执指纹，请核对原单");
+        return new PlanShortageLocalReplanDTO.PublishReceipt()
+                .setRequestId(rollback ? entity.getRollbackRequestId() : entity.getPublishRequestId())
+                .setFactoryCode(entity.getFactoryCode()).setCaseId(entity.getId()).setCaseNo(entity.getCaseNo())
+                .setIssueNo(entity.getIssueNo()).setStatus(rollback ? "ROLLED_BACK" : "PUBLISHED")
+                .setMovedOperationCount(entity.getMovedOperationCount())
+                .setNewCompletionTime(rollback ? entity.getOriginalCompletionTime() : entity.getProposedCompletionTime())
+                .setMesAfterExecutionFingerprint(fingerprint);
+    }
+
+    /** 发布及回退各保留原版本的锁键；公共锁与审计唯一键一同防止同号跨动作或跨方案发出。 */
+    private void lockDecision(String requestId, String action) {
+        require(requestId.length() <= 128, "原请求号超出长度限制");
+        caseMapper.lockRequest("SHORTAGE_DECISION:" + requestId);
+        caseMapper.lockRequest(action + ":" + requestId);
+    }
+
+    /** 新操作需为补偿后缀留位。已登记的历史长号仍可查询原回执。 */
+    private void requireNewDecisionId(String requestId) {
+        require(requestId.length() <= 128 - ":MES-COMPENSATE".length(), "请求号超出MES补偿回执的长度限制");
+    }
+
+    private void requireUnusedDecision(String requestId) {
+        Long count = auditMapper.selectCount(new LambdaQueryWrapper<PlnShortageReplanOperationEntity>()
+                .eq(PlnShortageReplanOperationEntity::getTenantId, TenantContextHolder.getTenantId())
+                .eq(PlnShortageReplanOperationEntity::getRequestId, requestId));
+        require(count == 0, "该请求号已用于其他方案或操作，请核对原命令");
+    }
+
+    private MomUser requireOperator() {
+        MomUser user = currentUser();
+        require(user != null && user.getId() != null && StrUtil.isNotBlank(user.getUsername())
+                        && user.getTenantId() != null && user.getTenantId() > 0 && Objects.equals(user.getTenantId(), TenantContextHolder.getTenantId())
+                        && !TenantContextHolder.getTenantSkip() && !Boolean.TRUE.equals(FactoryContextHolder.getFactorySkip())
+                        && StrUtil.isNotBlank(FactoryContextHolder.getFactoryCode()),
+                "缺料重排发布、回退及原号核对须使用实际工厂的实名复核人");
+        return user;
+    }
+
+    private void requireDecisionScope(PlnShortageReplanCaseEntity entity) {
+        require(Objects.equals(entity.getTenantId(), TenantContextHolder.getTenantId())
+                        && Objects.equals(entity.getFactoryCode(), FactoryContextHolder.getFactoryCode()),
+                "方案不属于当前租户与工厂");
     }
 
     private int bounded(Integer value, int defaultValue, int min, int max, String message) {

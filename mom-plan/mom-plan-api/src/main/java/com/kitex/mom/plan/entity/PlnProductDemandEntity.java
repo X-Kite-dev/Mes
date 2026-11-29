@@ -27,9 +27,9 @@ import java.time.LocalDate;
 public class PlnProductDemandEntity extends BaseEntity<PlnProductDemandEntity> {
 
     /**
-     * 客户订单号
+     * 计划需求号，供 MRP 结果和计划变更履历关联原需求。
      */
-    @Schema(description = "客户订单号")
+    @Schema(description = "计划需求号")
     private String demandNo;
 
     /**
@@ -103,6 +103,12 @@ public class PlnProductDemandEntity extends BaseEntity<PlnProductDemandEntity> {
      */
     @Schema(description = "需求数量")
     private BigDecimal needNum;
+
+    /** 原需求的基本单位数量原文，供计划工作台精确拆分和核对。 */
+    @Schema(description = "需求数量的精确十进制文本", accessMode = Schema.AccessMode.READ_ONLY)
+    public String getNeedNumText() {
+        return needNum == null ? null : needNum.stripTrailingZeros().toPlainString();
+    }
 
     @Schema(description = "MRP同一需求时间桶内的库存分配优先级；数值越大越优先，默认100")
     private Integer mrpPriority;

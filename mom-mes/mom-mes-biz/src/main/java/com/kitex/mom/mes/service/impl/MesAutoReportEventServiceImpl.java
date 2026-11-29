@@ -27,6 +27,7 @@ import org.springframework.stereotype.Service;
 import java.time.LocalDateTime;
 import java.util.Objects;
 
+/** 接收设备采集事实，按来源号回读原回执并提供按工厂授权的台账及补偿入口。 */
 @Service
 @RequiredArgsConstructor
 public class MesAutoReportEventServiceImpl extends ServiceImpl<MesAutoReportEventMapper, MesAutoReportEventEntity>
@@ -45,15 +46,18 @@ public class MesAutoReportEventServiceImpl extends ServiceImpl<MesAutoReportEven
         return result(existing);
     }
 
+    /** {@inheritDoc} */
     @Override
     public IPage<MesAutoReportEventEntity> queryPage(Page<MesAutoReportEventEntity> page,
-                                                     MesAutoReportEventEntity query) {
+                                                     MesAutoReportEventEntity query, String relatedArrangeCode) {
         String factory = access.require("read");
         LambdaQueryWrapper<MesAutoReportEventEntity> wrapper = new LambdaQueryWrapper<MesAutoReportEventEntity>()
                 .eq(MesAutoReportEventEntity::getTenantId, TenantContextHolder.getTenantId())
                 .eq(MesAutoReportEventEntity::getFactoryCode, factory);
         if (query != null) {
-            wrapper.eq(StrUtil.isNotBlank(query.getSourceEventId()), MesAutoReportEventEntity::getSourceEventId,
+            // 从派工报工明细回查时只返回生成这一笔报工的原事件。
+            wrapper.eq(query.getReportId() != null, MesAutoReportEventEntity::getReportId, query.getReportId())
+                    .eq(StrUtil.isNotBlank(query.getSourceEventId()), MesAutoReportEventEntity::getSourceEventId,
                             query.getSourceEventId())
                     .eq(StrUtil.isNotBlank(query.getDeviceCode()), MesAutoReportEventEntity::getDeviceCode,
                             query.getDeviceCode())
@@ -62,6 +66,12 @@ public class MesAutoReportEventServiceImpl extends ServiceImpl<MesAutoReportEven
                     .eq(StrUtil.isNotBlank(query.getArrangeCode()), MesAutoReportEventEntity::getArrangeCode,
                             query.getArrangeCode())
                     .eq(StrUtil.isNotBlank(query.getStatus()), MesAutoReportEventEntity::getStatus, query.getStatus());
+        }
+        if (StrUtil.isNotBlank(relatedArrangeCode)) {
+            String code = relatedArrangeCode.trim();
+            // 两种派工身份均来自原事件。括号外的组织、处理状态和原报工号条件须同时成立。
+            wrapper.and(origin -> origin.eq(MesAutoReportEventEntity::getRequestedArrangeCode, code)
+                    .or().eq(MesAutoReportEventEntity::getArrangeCode, code));
         }
         wrapper.orderByDesc(MesAutoReportEventEntity::getSourceEventTime)
                 .orderByDesc(MesAutoReportEventEntity::getId);

@@ -106,6 +106,9 @@ public final class MesReportSourceAssignmentDTO {
         private String status;
         @Schema(description = "DIRECT/ASSIGNED/UNASSIGNED/STALE/REVERSED，不自动比例分摊")
         private String assignmentState;
+        /** 实际报工量或旧份额与工单冻结口径冲突时的核查原因。 */
+        @Schema(description = "需核查的原报工或来源份额，无冲突时为空")
+        private String assignmentReason;
         @Schema(description = "最新核定版本ID")
         private String assignmentId;
         @Schema(description = "最新核定份额")
@@ -123,6 +126,9 @@ public final class MesReportSourceAssignmentDTO {
         private String taskId;
         @Schema(description = "MES工单编码")
         private String taskCode;
+        /** 原工单接单时冻结的物料数量口径，决定单个来源份额是否可含小数。 */
+        @Schema(description = "WHOLE_IN_ORDER 表示整件，PROPORTIONAL 表示可分割，实际归属按报工凭证填写")
+        private String inboundAllocationMode;
         @Schema(description = "所选报工ID；整工单数量取证为空")
         private String targetReportId;
         @Schema(description = "原工单下达数量")

@@ -1,5 +1,6 @@
 package com.kitex.mom.mes.controller;
 
+import java.util.List;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.kitex.common.core.util.R;
@@ -58,6 +59,14 @@ public class MesAutoReportController {
         return R.ok(ruleService.queryPage(page, query));
     }
 
+    /** 响应丢失后按原编码读实际配置，不重新触发规则保存、启停或事件处理。 */
+    @GetMapping("/rule/by-code")
+    @PreAuthorize("@pms.hasPermission('mesAutoReport:show')")
+    public R<List<MesAutoReportRuleEntity>> ruleByCode(@RequestParam String ruleCode) {
+        var row = ruleService.byCode(ruleCode);
+        return R.ok(row == null ? List.of() : List.of(row));
+    }
+
     @PostMapping("/rule/save")
     @Operation(summary = "新增或修改自动报工规则")
     @SysLog("保存设备自动报工规则")
@@ -87,8 +96,9 @@ public class MesAutoReportController {
     @Operation(summary = "自动报工事件台账分页")
     @PreAuthorize("@pms.hasPermission('mesAutoReport:show')")
     public R<IPage<MesAutoReportEventEntity>> eventPage(Page<MesAutoReportEventEntity> page,
-                                                        MesAutoReportEventEntity query) {
-        return R.ok(eventService.queryPage(page, query));
+                                                        MesAutoReportEventEntity query,
+                                                        @RequestParam(name = "relatedArrangeCode", required = false) String relatedArrangeCode) {
+        return R.ok(eventService.queryPage(page, query, relatedArrangeCode));
     }
 
     @PostMapping("/event/retry")

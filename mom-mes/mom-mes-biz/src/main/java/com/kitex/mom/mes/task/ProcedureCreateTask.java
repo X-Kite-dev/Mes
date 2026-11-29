@@ -14,6 +14,7 @@ import com.kitex.mom.common.message.api.feign.RemoteMessagePushService;
 import com.kitex.mom.common.message.constant.enums.MessageTypeEnum;
 import com.kitex.mom.common.message.dto.MessageDTO;
 import com.kitex.mom.mdm.feign.RemoteClassesService;
+import com.kitex.mom.mes.support.MesInspectionLotQuantity;
 import com.kitex.mom.mes.batch.BatchGenerator;
 import com.kitex.mom.mes.batch.BatchGeneratorService;
 import com.kitex.mom.mes.entity.MesInspectionGenRecordEntity;
@@ -268,7 +269,7 @@ public class ProcedureCreateTask {
             batchNo = generator.generateBatchNumber(process.getTaskCode(), batchShift);
         }
         var command = new InspectionProcedureCreateParam()
-                .setNum(Math.max(1, process.getNoticeNum().intValue()))
+                .setNum(MesInspectionLotQuantity.exact(process.getNoticeNum()))
                 .setTaskCode(process.getCode()).setSourceTaskCode(process.getCode())
                 .setSourceRequestId(record.getSourceRequestId()).setMatCode(process.getMatCode())
                 .setMatName(process.getMatName()).setMatSpec(process.getMatSpec())

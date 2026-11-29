@@ -1,5 +1,6 @@
 package com.kitex.mom.mdm.service.impl;
 
+import com.kitex.mom.mdm.dto.MdmReportRuleOption;
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.lang.Snowflake;
 import cn.hutool.core.util.ArrayUtil;
@@ -91,15 +92,49 @@ public class MdmFactoryModelServiceImpl extends ServiceImpl<MdmFactoryModelMappe
     @Override
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public List<MdmFactoryModelTreeVO> getScopedNodesByType(String type, String factoryCode) {
+        if (FactoryModelTypeEnum.getByCode(type) == null) {
+            throw new CheckedException("工厂建模节点类型无效");
+        }
+        var factory = requireReadableFactory(factoryCode);
+        // 查询先从真实工厂根限定归属，再投影工厂编码，禁止用请求值补齐无归属节点。
+        return baseMapper.selectEnabledFactoryDescendantsByType(factory.getTenantId(), factory.getId(), type).stream()
+                .map(node -> {
+                    var view = convertToTreeVO(node);
+                    view.setFactoryCode(factory.getCode());
+                    return view;
+                }).toList();
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public List<MdmFactoryModelAncestorVO> dispatchStations(String factoryCode, String stationCode) {
+        var factory = requireReadableFactory(factoryCode);
+        return baseMapper.selectDispatchStations(factory.getTenantId(), factory.getId(), stationCode);
+    }
+
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public List<MdmReportRuleOption> reportRuleOptions(String factoryCode, String kind, String keyword, boolean exact) {
+        var factory = requireReadableFactory(factoryCode);
+        if (kind == null || !java.util.Set.of("DEVICE", "PROCESS", "STATION").contains(kind)) {
+            throw new CheckedException("请选择设备、工序或工位");
+        }
+        String term = StrUtil.trimToEmpty(keyword);
+        if (term.length() > 100 || (exact && term.isEmpty())) {
+            throw new CheckedException("请输入100字以内的主档编码或名称");
+        }
+        return baseMapper.reportRuleOptions(factory.getTenantId(), factory.getId(), factoryCode, kind, term, exact);
+    }
+
+    /** 同一事务内确认登录组织及用户的工厂读权，返回唯一启用的工厂根节点。 */
+    private MdmFactoryModelEntity requireReadableFactory(String factoryCode) {
         var user = SecurityUtils.getUser();
         Long tenant = TenantContextHolder.getTenantId();
         if (user == null || user.getId() == null || tenant == null || !tenant.equals(user.getTenantId())
                 || TenantContextHolder.getTenantSkip() || Boolean.TRUE.equals(FactoryContextHolder.getFactorySkip())
                 || StrUtil.isBlank(factoryCode) || !factoryCode.equals(FactoryContextHolder.getFactoryCode())) {
             throw new CheckedException("请实名登录并在当前实际工厂查询启用节点");
-        }
-        if (FactoryModelTypeEnum.getByCode(type) == null) {
-            throw new CheckedException("工厂建模节点类型无效");
         }
         List<MdmFactoryModelEntity> factories = lambdaQuery()
                 .eq(MdmFactoryModelEntity::getTenantId, tenant)
@@ -123,13 +158,7 @@ public class MdmFactoryModelServiceImpl extends ServiceImpl<MdmFactoryModelMappe
             throw new CheckedException("当前账号没有实际工厂的读取权限");
         }
 
-        // 查询先从真实工厂根限定归属，再投影工厂编码，禁止用请求值补齐无归属节点。
-        return baseMapper.selectEnabledFactoryDescendantsByType(tenant, factory.getId(), type).stream()
-                .map(node -> {
-                    var view = convertToTreeVO(node);
-                    view.setFactoryCode(factory.getCode());
-                    return view;
-                }).toList();
+        return factory;
     }
 
     @Override

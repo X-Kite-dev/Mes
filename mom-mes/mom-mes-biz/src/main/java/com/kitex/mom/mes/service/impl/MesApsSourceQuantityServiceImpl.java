@@ -4,6 +4,7 @@ import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.util.R;
+import com.kitex.mom.mdm.enums.MaterialInboundAllocationMode;
 import com.kitex.mom.mes.entity.MesApsBatchAllocationEntity;
 import com.kitex.mom.mes.entity.MesApsSourceQuantityEventEntity;
 import com.kitex.mom.mes.entity.MesTaskEntity;
@@ -28,6 +29,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 
+/** 在原生产工单的冻结来源账上登记数量，并按逐计划永久请求回写 PLAN。 */
 @Service
 @RequiredArgsConstructor
 public class MesApsSourceQuantityServiceImpl implements MesApsSourceQuantityService {
@@ -42,7 +44,31 @@ public class MesApsSourceQuantityServiceImpl implements MesApsSourceQuantityServ
     @Transactional(rollbackFor = Exception.class)
     public void record(MesTaskEntity sourceTask, String requestId, MesSourceQuantityKind kind,
                        BigDecimal quantityDelta, String sourceReference, String content) {
-        recordQuantities(sourceTask, requestId, kind, quantityDelta, sourceReference, content, false);
+        if (kind == MesSourceQuantityKind.REWORK_QUALIFIED || kind == MesSourceQuantityKind.REWORK_REJECTED) {
+            throw new CheckedException("返工复检归集需要实际返工单与复检任务");
+        }
+        recordQuantities(sourceTask, requestId, kind, quantityDelta, sourceReference, content, false, null);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void recordReinspection(MesTaskEntity source, MesTaskEntity rework, MesSourceQuantityKind kind,
+            BigDecimal delta, BigDecimal cumulative) {
+        boolean released = kind == MesSourceQuantityKind.REWORK_QUALIFIED;
+        if ((!released && kind != MesSourceQuantityKind.REWORK_REJECTED)
+                || rework == null || source == null || !"REWORK".equals(rework.getResourceType())
+                || !Objects.equals(source.getTenantId(), rework.getTenantId())
+                || !Objects.equals(source.getFactoryCode(), rework.getFactoryCode())
+                || !Objects.equals(source.getCode(), rework.getSourceTaskCode())
+                || StrUtil.isBlank(rework.getReworkRequestId()) || rework.getReinspectionTaskId() == null
+                || delta == null || delta.signum() <= 0 || cumulative == null || cumulative.compareTo(delta) < 0) {
+            throw new CheckedException("返工复检数量必须属于原组织、原工单和已登记复检单");
+        }
+        String prefix = released ? "REWORK-QUALIFIED:" : "REWORK-REJECTED:";
+        String request = prefix + rework.getReworkRequestId() + ":" + cumulative.stripTrailingZeros().toPlainString();
+        String action = released ? "放行" : "拒绝";
+        String content = "返工工单【" + rework.getCode() + "】复检累计" + action + "【" + cumulative + "】";
+        recordQuantities(source, request, kind, delta, rework.getReinspectionTaskId().toString(), content, false, rework);
     }
 
     @Override
@@ -54,11 +80,11 @@ public class MesApsSourceQuantityServiceImpl implements MesApsSourceQuantityServ
             BigDecimal quantityDelta,
             String sourceReference,
             String content) {
-        if (kind != MesSourceQuantityKind.QUALITY_REJECTED
-                && kind != MesSourceQuantityKind.REWORK_COMPLETED)
+        if (kind != MesSourceQuantityKind.QUALITY_REJECTED && kind != MesSourceQuantityKind.REWORK_COMPLETED) {
             throw new CheckedException("正式来源待发仅处理质量判退或返工完工事实");
+        }
         recordQuantities(
-                sourceTask, requestId, kind, quantityDelta, sourceReference, content, true);
+                sourceTask, requestId, kind, quantityDelta, sourceReference, content, true, null);
     }
 
     private void recordQuantities(
@@ -68,7 +94,8 @@ public class MesApsSourceQuantityServiceImpl implements MesApsSourceQuantityServ
             BigDecimal quantityDelta,
             String sourceReference,
             String content,
-            boolean deferred) {
+            boolean deferred,
+            MesTaskEntity rework) {
         MesQualityGateSourceEvidence.scope();
         if (sourceTask != null
                 && (!Objects.equals(
@@ -92,8 +119,9 @@ public class MesApsSourceQuantityServiceImpl implements MesApsSourceQuantityServ
             throw new CheckedException("执行偏差归集类型和非零数量不能为空");
         }
         boolean reworkDeferred = deferred && kind == MesSourceQuantityKind.REWORK_COMPLETED;
-        if (reworkDeferred)
-            requireCompletedRework(sourceTask, request, quantityDelta, sourceReference);
+        if (reworkDeferred) {
+            rework = requireCompletedRework(sourceTask, request, quantityDelta, sourceReference);
+        }
         String fingerprint = fingerprint(sourceTask, kind, quantityDelta, sourceReference);
         eventMapper.lockRequest(request);
         List<MesApsSourceQuantityEventEntity> existing =
@@ -111,15 +139,21 @@ public class MesApsSourceQuantityServiceImpl implements MesApsSourceQuantityServ
                     .anyMatch(item -> !Objects.equals(item.getRequestFingerprint(), fingerprint))) {
                 throw new CheckedException("执行偏差归集请求号已使用且载荷不一致：" + request);
             }
-            if (reworkDeferred) planOutbox.requireExistingRework(sourceTask, request, fingerprint);
-            else if (deferred) planOutbox.requireExisting(sourceTask, request, fingerprint);
+            if (reworkDeferred) {
+                planOutbox.requireExistingRework(sourceTask, request, fingerprint);
+            } else if (deferred) {
+                planOutbox.requireExisting(sourceTask, request, fingerprint);
+            }
             return;
         }
 
-        if (reworkDeferred) planOutbox.requireAbsentRework(sourceTask, request);
+        if (reworkDeferred) {
+            planOutbox.requireAbsentRework(sourceTask, request);
+        }
         taskMapper.acquireApsBatchTransactionLock(
                 "SOURCE_QUANTITY:"
                         + StrUtil.blankToDefault(sourceTask.getApsBatchNo(), sourceTask.getCode()));
+        // 与成品入库按同一冻结顺序锁行，再读取累计值，防止并发写入覆盖其他数量栏。
         List<MesApsBatchAllocationEntity> allocations =
                 StrUtil.isBlank(sourceTask.getApsBatchNo())
                         ? List.of()
@@ -134,9 +168,13 @@ public class MesApsSourceQuantityServiceImpl implements MesApsSourceQuantityServ
                                         .eq(
                                                 MesApsBatchAllocationEntity::getMesTaskId,
                                                 sourceTask.getId())
-                                        .orderByAsc(MesApsBatchAllocationEntity::getAllocationSeq));
+                                        .orderByAsc(MesApsBatchAllocationEntity::getAllocationSeq)
+                                        .last("FOR UPDATE"));
         List<OmsOrderLifeCycleDTO> callbacks = new ArrayList<>();
         if (allocations.isEmpty()) {
+            if (StrUtil.isNotBlank(sourceTask.getApsBatchNo())) {
+                throw new CheckedException("APS批次缺少冻结来源账，无法归集数量：" + sourceTask.getApsBatchNo());
+            }
             if (StrUtil.isBlank(sourceTask.getPlanNo())) {
                 throw new CheckedException("执行偏差归集工单未关联来源计划：" + sourceTask.getCode());
             }
@@ -181,26 +219,33 @@ public class MesApsSourceQuantityServiceImpl implements MesApsSourceQuantityServ
                             .reduce(BigDecimal.ZERO, BigDecimal::add);
             BigDecimal afterTotal = currentTotal.add(quantityDelta);
             validateTotals(allocations, kind, afterTotal, allocatedTotal);
-            List<BigDecimal> reworkIncrements =
-                    reworkDeferred
-                            ? MesReworkSourceQuantityAllocation.increments(
-                                    allocations, quantityDelta)
-                            : List.of();
+            List<BigDecimal> increments = List.of();
+            if (rework != null) {
+                increments = reworkShares(sourceTask, rework, allocations, quantityDelta, reworkDeferred);
+            } else if (kind == MesSourceQuantityKind.REWORK_CREATED) {
+                increments = MesReworkSourceQuantityAllocation.proportionalCreation(
+                        allocations, allocatedTotal, afterTotal, quantityDelta);
+            }
             BigDecimal assigned = BigDecimal.ZERO;
             for (int index = 0; index < allocations.size(); index++) {
                 MesApsBatchAllocationEntity allocation = allocations.get(index);
                 BigDecimal before = current(allocation, kind);
-                BigDecimal target =
-                        reworkDeferred
-                                ? before.add(reworkIncrements.get(index))
-                                : index == allocations.size() - 1
-                                        ? afterTotal.subtract(assigned)
-                                        : afterTotal
-                                                .multiply(allocation.getAllocatedQuantity())
-                                                .divide(allocatedTotal, 8, RoundingMode.HALF_UP);
+                BigDecimal target;
+                if (!increments.isEmpty()) {
+                    target = before.add(increments.get(index));
+                } else if (index == allocations.size() - 1) {
+                    target = afterTotal.subtract(assigned);
+                } else {
+                    target = afterTotal.multiply(allocation.getAllocatedQuantity())
+                            .divide(allocatedTotal, 8, RoundingMode.HALF_UP);
+                }
                 BigDecimal delta = target.subtract(before);
                 if (target.signum() < 0) {
                     throw new CheckedException("来源计划执行偏差累计量不能为负：" + allocation.getIssueNo());
+                }
+                if (!increments.isEmpty() && delta.signum() == 0) {
+                    // 返工原单仅更新本笔有份额的计划，其他计划的累计量和审计时间均沿用原账。
+                    continue;
                 }
                 assign(allocation, kind, target);
                 if (allocationMapper.updateById(allocation) != 1) {
@@ -245,7 +290,59 @@ public class MesApsSourceQuantityServiceImpl implements MesApsSourceQuantityServ
         }
     }
 
-    private void requireCompletedRework(
+    /**
+     * 已有原请求分录时按返工单独立核账。同一原工单下其他返工可以先完工或先判定。
+     * 早期只登记来源汇总且未保存本单创建分录的工单，完工沿用原有剩余额度算法。
+     */
+    private List<BigDecimal> reworkShares(MesTaskEntity source, MesTaskEntity rework,
+            List<MesApsBatchAllocationEntity> allocations, BigDecimal quantity, boolean completing) {
+        String caseId = rework.getReworkRequestId();
+        MesSourceQuantityKind originKind = completing ? MesSourceQuantityKind.REWORK_CREATED
+                : MesSourceQuantityKind.REWORK_COMPLETED;
+        String originRequest = (completing ? "REWORK-CREATED:" : "REWORK-COMPLETED:") + caseId;
+        var origin = eventMapper.selectList(sourceEvents(source)
+                .eq(MesApsSourceQuantityEventEntity::getRequestId, originRequest)
+                .eq(MesApsSourceQuantityEventEntity::getEventKind, originKind.name()));
+        if (completing && origin.isEmpty()) {
+            // 旧部署可能只有汇总额度。存在其他未记完工的返工单时，余额不能证明属于哪张原单。
+            if (eventMapper.hasUnsettledSibling(source.getTenantId(), source.getFactoryCode(),
+                    source.getId(), source.getCode(), rework.getId())) {
+                throw new CheckedException("返工单缺少原创建分录且同工单另有未核清返工，请核对来源：" + caseId);
+            }
+            return MesReworkSourceQuantityAllocation.increments(allocations, quantity);
+        }
+        List<MesApsSourceQuantityEventEntity> decisions = List.of();
+        if (!completing) {
+            // 工序检和成品检分别编号。先按复检任务缩小范围，再精确匹配本返工的请求段。
+            decisions = eventMapper.selectList(sourceEvents(source)
+                    .eq(MesApsSourceQuantityEventEntity::getSourceReference, rework.getReinspectionTaskId().toString())
+                    .in(MesApsSourceQuantityEventEntity::getEventKind,
+                            MesSourceQuantityKind.REWORK_QUALIFIED.name(), MesSourceQuantityKind.REWORK_REJECTED.name()))
+                    .stream().filter(row -> belongsToReinspection(row, caseId)).toList();
+        }
+        return MesReworkSourceQuantityAllocation.fromOriginal(allocations, origin, decisions, quantity,
+                completing ? rework.getNoticeNum() : rework.getCompleteNum(),
+                completing ? caseId : rework.getCode(),
+                MaterialInboundAllocationMode.WHOLE_IN_ORDER.name().equals(source.getInboundAllocationMode()), completing);
+    }
+
+    private LambdaQueryWrapper<MesApsSourceQuantityEventEntity> sourceEvents(MesTaskEntity source) {
+        return new LambdaQueryWrapper<MesApsSourceQuantityEventEntity>()
+                .eq(MesApsSourceQuantityEventEntity::getTenantId, source.getTenantId())
+                .eq(MesApsSourceQuantityEventEntity::getFactoryCode, source.getFactoryCode())
+                .eq(MesApsSourceQuantityEventEntity::getMesTaskId, source.getId());
+    }
+
+    /** 永久请求的末段是同类型累计量，原返工请求号本身允许包含冒号。 */
+    private boolean belongsToReinspection(MesApsSourceQuantityEventEntity row, String caseId) {
+        String prefix = MesSourceQuantityKind.REWORK_QUALIFIED.name().equals(row.getEventKind())
+                ? "REWORK-QUALIFIED:" : "REWORK-REJECTED:";
+        String request = row.getRequestId();
+        int last = request == null ? -1 : request.lastIndexOf(':');
+        return last > 0 && request.substring(0, last).equals(prefix + caseId);
+    }
+
+    private MesTaskEntity requireCompletedRework(
             MesTaskEntity source, String request, BigDecimal delta, String reference) {
         var actual =
                 taskMapper.selectOne(
@@ -278,8 +375,10 @@ public class MesApsSourceQuantityServiceImpl implements MesApsSourceQuantityServ
                 || delta == null
                 || delta.signum() <= 0
                 || rework.getCompleteNum() == null
-                || rework.getCompleteNum().compareTo(delta) != 0)
+                || rework.getCompleteNum().compareTo(delta) != 0) {
             throw new CheckedException("返工来源通知必须对应实际原工单、已完工返工单和准确累计量");
+        }
+        return rework;
     }
 
     private void persist(MesApsSourceQuantityEventEntity event, boolean deferred) {

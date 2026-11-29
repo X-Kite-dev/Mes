@@ -16,6 +16,7 @@ import lombok.experimental.Accessors;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 成品实收入库红冲的可执行性预览和冻结申请详情。
@@ -24,6 +25,10 @@ import java.util.List;
 @Accessors(chain = true)
 @Schema(description = "成品实收入库红冲资格、申请和冻结证据视图")
 public class WmsFinishedGoodsReceiptCorrectionView {
+	/** 已执行的本张红冲单在原 MES 工单的确认结果，未执行时为空。 */
+	@Schema(description = "原工单的成品红冲回写结果")
+	private WmsFinishedGoodsMesWriteback mesWriteback;
+
 	@Schema(description = "WMS成品入库通知ID")
 	private Long noticeId;
 	@Schema(description = "MES原成品入库永久请求号")
@@ -33,7 +38,12 @@ public class WmsFinishedGoodsReceiptCorrectionView {
 	@Schema(description = "通知数量")
 	@JsonSerialize(using = DecimalTextSerializer.class)
 	private BigDecimal noticeQuantity;
-	@Schema(description = "WMS累计实收数量")
+	/** 通知已登记的基本单位数量，含草稿、待审核和移动收货中的数量。 */
+	@Schema(description = "通知累计登记量")
+	@JsonSerialize(using = DecimalTextSerializer.class)
+	private BigDecimal registeredQuantity;
+	/** 已过账单据逐行对应的正向实收量，原流水缺失或冲突时为空。 */
+	@Schema(description = "已核对原流水的累计实收量")
 	@JsonSerialize(using = DecimalTextSerializer.class)
 	private BigDecimal receivedQuantity;
 	@Schema(description = "当前仍在库的精确来源数量")
@@ -46,12 +56,18 @@ public class WmsFinishedGoodsReceiptCorrectionView {
 	private BigDecimal selectableStockQuantity;
 	@Schema(description = "当前精确来源库存的逐行选择信息")
 	private List<StockOption> stockOptions = new ArrayList<>();
+	/** 本通知在原收货仓的入库单主键与单号，供候选库存和已冻结行核对同一原件。 */
+	@Schema(description = "本通知的原入库单号索引")
+	private Map<Long, String> sourceBillNumbers = Map.of();
 	@Schema(description = "首次成品入库实际依赖的QMS任务ID集合")
 	private List<Long> sourceQualityTaskIds = new ArrayList<>();
 	@Schema(description = "首次成品入库聚合QMS质量证据指纹")
 	private String sourceQualityEvidenceFingerprint;
 	@Schema(description = "是否必须先完成QMS质量判定逆向审批")
 	private Boolean qualityAuthorizationRequired;
+	/** 按当前实物、上次红冲及 QMS 授权状态判断是否可另起质量逆向申请。 */
+	@Schema(description = "当前可发起新的质量逆向申请")
+	private Boolean qualityApplicationAllowed;
 	@Schema(description = "当前匹配的QMS质量逆向授权ID")
 	private Long qualityAuthorizationId;
 	@Schema(description = "当前匹配的QMS质量逆向授权单号")
@@ -97,6 +113,9 @@ public class WmsFinishedGoodsReceiptCorrectionView {
 	@Accessors(chain = true)
 	@Schema(description = "成品红冲可选择库存行")
 	public static class StockOption {
+		/** 首次实收的入库单主键，移库后仍用于核对原单。 */
+		@Schema(description = "原实收入库单ID")
+		private String sourceInBillId;
 		private Long stockId;
 		private String matCode;
 		private String matName;

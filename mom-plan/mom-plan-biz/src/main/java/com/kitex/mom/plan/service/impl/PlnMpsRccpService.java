@@ -285,7 +285,12 @@ public class PlnMpsRccpService {
                                                    List<PlnMpsLineEntity> candidates,
                                                    LocalDate horizonStart, LocalDate horizonEnd,
                                                    LocalDate freezeThrough) {
+        // 评估会把解析出的资源写进候选。均衡须从计划员的原选择开始，尤其要保留未匹配的显式产线。
+        List<String> requestedResources = candidates.stream().map(PlnMpsLineEntity::getCapacityResourceCode).toList();
         PlnMpsCapacityDTO.Preview original = preview(policy, candidates);
+        for (int index = 0; index < candidates.size(); index++) {
+            candidates.get(index).setCapacityResourceCode(requestedResources.get(index));
+        }
         PlnMpsLotSizingService.Catalog lotCatalog = lotSizingService.load(factoryCode,
                 candidates.stream().map(PlnMpsLineEntity::getProductCode).toList());
         PlnMpsCapacityBalanceDTO.Result result = new PlnMpsCapacityBalanceDTO.Result()
@@ -295,7 +300,8 @@ public class PlnMpsRccpService {
                 .setMessages(new ArrayList<>()).setProposals(new ArrayList<>());
         boolean lotSizingRequired = candidates.stream().anyMatch(line -> {
             MdmProductionLotPolicyEntity lotPolicy = lotCatalog.policies().get(line.getProductCode());
-            return lotPolicy != null && lotSizingService.violation(line.getPlanQuantity(), lotPolicy) != null;
+            return lotSizingService.violation(line.getPlanQuantity(), lotPolicy,
+                    lotCatalog.whole(line.getProductCode())) != null;
         });
         if ("OFF".equals(mode(policy))) {
             if (!lotSizingRequired) {
@@ -335,7 +341,7 @@ public class PlnMpsRccpService {
                     "建议仅用于改写当前候选时间桶；应用后仍需重新评估、提交并由另一岗位复核发布"));
         } else {
             result.setStatus("UNRESOLVED").setMessages(List.of(
-                    "当前滚动窗口内的可信剩余产能不足，建议扩大窗口、补齐班次能力或由计划员调整需求优先级"));
+                    "当前窗口未能完整分配需求，请核对各方案的物料、时间桶及剩余数量"));
         }
         return result;
     }
@@ -354,7 +360,8 @@ public class PlnMpsRccpService {
         CapacityCalendar calendar = loadCalendar(factoryCode, LocalDate.now().isBefore(horizonStart) ? LocalDate.now() : horizonStart, horizonEnd);
         Map<PlnMpsLineEntity, CapacityBasis> basisByLine = new IdentityHashMap<>();
         List<String> messages = new ArrayList<>(projection.gaps());
-        for (PlnMpsLineEntity line : candidates) {
+        List<PlnMpsLineEntity> sources = allocationSources(candidates, lotCatalog, true);
+        for (PlnMpsLineEntity line : sources) {
             CapacityBasis basis = resolveBasis(line, materials, routes);
             basisByLine.put(line, basis);
             if (!basis.verified || basis.unitMinutes == null || basis.unitMinutes.signum() <= 0) {
@@ -394,15 +401,14 @@ public class PlnMpsRccpService {
                 if (day == null || !day.verified || day.availableMinutes == null) continue;
                 String key = bucket(resource, date);
                 BigDecimal limit = day.availableMinutes.multiply(threshold);
-                remaining.put(key, scale(limit.subtract(committed.getOrDefault(key, BigDecimal.ZERO))
-                        .max(BigDecimal.ZERO)));
+                remaining.put(key, limit.subtract(committed.getOrDefault(key, BigDecimal.ZERO))
+                        .max(BigDecimal.ZERO).setScale(SCALE, RoundingMode.DOWN));
             }
         }
-        if (remaining.values().stream().noneMatch(value -> value != null && value.signum() > 0)) {
+        if (remaining.isEmpty()) {
             messages.add("滚动窗口内没有可核验的剩余工作日能力");
         }
-        return new BalanceContext(basisByLine, remaining, lotCatalog.policies(), routes,
-                lotCatalog.productsWithoutPolicy(), lotCatalog.evidenceFingerprint(), messages);
+        return new BalanceContext(sources, basisByLine, remaining, lotCatalog, routes, messages);
     }
 
     /**
@@ -413,26 +419,22 @@ public class PlnMpsRccpService {
         List<Allocation> allocations = new ArrayList<>();
         List<String> messages = new ArrayList<>();
         BigDecimal unresolved = BigDecimal.ZERO;
-        List<PlnMpsLineEntity> sources = allocationSources(candidates, catalog.policies());
+        List<PlnMpsLineEntity> sources = allocationSources(candidates, catalog, false);
         for (PlnMpsLineEntity source : sources) {
             MdmProductionLotPolicyEntity policy = catalog.policies().get(source.getProductCode());
-            if (policy == null) {
-                allocations.add(new Allocation(source, source.getPlannedDate(), source.getPlanQuantity(),
-                        null, null));
-                continue;
-            }
-            List<BigDecimal> quantities = lotSizingService.split(source.getPlanQuantity(), policy);
-            if (quantities.isEmpty()) {
+            var range = lotSizingService.range(source.getPlanQuantity(), policy, catalog.whole(source.getProductCode()));
+            String issue = range.infeasible(source.getPlanQuantity());
+            if (issue != null) {
                 unresolved = unresolved.add(source.getPlanQuantity());
-                messages.add(source.getDemandNo() + "：需求总量" + normalized(source.getPlanQuantity())
-                        + "无法同时满足最小/最大批量与整批倍数，未找到数量守恒的合法批次数");
+                messages.add(sourceLabel(source) + "：" + issue);
                 continue;
             }
+            List<BigDecimal> quantities = range.split(source.getPlanQuantity());
             if (allocations.size() + quantities.size() > 500) {
                 throw new CheckedException("批量整形超过单个MPS版本500个时间桶，请缩小本次编制范围");
             }
             quantities.forEach(quantity -> allocations.add(new Allocation(source, source.getPlannedDate(),
-                    quantity, null, policy)));
+                    quantity, source.getCapacityResourceCode(), policy)));
         }
         renumberAllocations(allocations);
         List<PlnMpsCapacityBalanceDTO.Line> lines = allocations.stream().map(this::toBalanceLine).toList();
@@ -480,7 +482,7 @@ public class PlnMpsRccpService {
                                                                LocalDate horizonStart, LocalDate horizonEnd,
                                                                LocalDate freezeThrough) {
         Map<String, BigDecimal> remainingMinutes = new LinkedHashMap<>(context.remainingMinutes);
-        List<PlnMpsLineEntity> ordered = new ArrayList<>(allocationSources(candidates, context.lotPolicies));
+        List<PlnMpsLineEntity> ordered = new ArrayList<>(context.sources);
         ordered.sort(Comparator.comparing(PlnMpsLineEntity::getMrpPriority,
                         Comparator.nullsLast(Comparator.naturalOrder()))
                 .thenComparing(PlnMpsLineEntity::getSourceDueDate,
@@ -499,52 +501,41 @@ public class PlnMpsRccpService {
         boolean qualifiedResourceBalance = "QUALIFIED_RESOURCE_BALANCE".equals(strategy);
         for (PlnMpsLineEntity source : ordered) {
             CapacityBasis defaultBasis = context.basisByLine.get(source);
-            MdmProductionLotPolicyEntity lotPolicy = context.lotPolicies.get(source.getProductCode());
-            BigDecimal quantityLeft = source.getPlanQuantity().setScale(SCALE, RoundingMode.UNNECESSARY);
-            String lotViolation = lotPolicy == null ? null
-                    : quantityLeft.compareTo(lotPolicy.getMinimumBatchQuantity()) < 0
-                    ? "总量" + normalized(quantityLeft) + "小于最小生产批量"
-                    + normalized(lotPolicy.getMinimumBatchQuantity())
-                    : quantityLeft.remainder(lotPolicy.getBatchMultiple()).signum() != 0
-                    ? "总量" + normalized(quantityLeft) + "不是整批倍数"
-                    + normalized(lotPolicy.getBatchMultiple()) + "的整数倍" : null;
-            if (lotViolation != null) {
-                unresolved = unresolved.add(quantityLeft);
-                messages.add(source.getDemandNo() + "#" + source.getBucketNo() + "：" + lotViolation);
+            String product = source.getProductCode();
+            MdmProductionLotPolicyEntity lotPolicy = context.catalog.policies().get(product);
+            BigDecimal quantity = source.getPlanQuantity();
+            var range = lotSizingService.range(quantity, lotPolicy, context.catalog.whole(product));
+            String issue = range.infeasible(quantity);
+            if (issue != null) {
+                unresolved = unresolved.add(quantity);
+                messages.add(sourceLabel(source) + "：" + issue);
                 continue;
             }
-            LocalDate firstDate = Set.of("MIN_CHANGE_FORWARD", "QUALIFIED_RESOURCE_BALANCE").contains(strategy)
-                    ? (source.getPlannedDate().isAfter(earliest) ? source.getPlannedDate() : earliest)
-                    : earliest;
-            for (LocalDate date = firstDate; !date.isAfter(horizonEnd) && quantityLeft.signum() > 0
-                    && allocations.size() <= 500;
-                 date = date.plusDays(1)) {
-                List<CapacityBasis> capacityOptions = qualifiedResourceBalance
-                        ? alternativeBases(source, context.routes, defaultBasis)
-                        : List.of(defaultBasis);
-                for (CapacityBasis basis : capacityOptions) {
-                    if (quantityLeft.signum() <= 0 || allocations.size() > 500) break;
-                    String key = bucket(basis.resourceCode, date);
-                    BigDecimal freeMinutes = remainingMinutes.getOrDefault(key, BigDecimal.ZERO);
-                    // 最大批量限制的是单批，不是一天只能生产一批。逐批扣减同日剩余分钟，
-                    // 再由完整RCCP预览复核加工/换型总负荷，不能因批量上限虚造延期。
-                    while (freeMinutes.signum() > 0 && quantityLeft.signum() > 0 && allocations.size() <= 500) {
-                        BigDecimal capacityQuantity = freeMinutes.divide(basis.unitMinutes, SCALE, RoundingMode.DOWN);
-                        BigDecimal allocated = lotSizingService.allocatable(quantityLeft, capacityQuantity, lotPolicy);
-                        if (allocated.signum() <= 0) {
-                            break;
-                        }
-                        allocations.add(new Allocation(source, date, allocated, basis.resourceCode, lotPolicy));
-                        quantityLeft = quantityLeft.subtract(allocated);
-                        freeMinutes = scale(freeMinutes.subtract(basis.unitMinutes.multiply(allocated)).max(BigDecimal.ZERO));
-                        remainingMinutes.put(key, freeMinutes);
-                    }
+            LocalDate firstDate = "DELIVERY_FIRST".equals(strategy) || source.getPlannedDate().isBefore(earliest)
+                    ? earliest : source.getPlannedDate();
+            List<CapacityBasis> options = qualifiedResourceBalance
+                    ? alternativeBases(source, context.routes, defaultBasis) : List.of(defaultBasis);
+            List<CapacitySlot> slots = availableSlots(firstDate, horizonEnd, options, remainingMinutes);
+            var quantities = range.allocate(quantity, slots.stream().map(CapacitySlot::quantity).toList(),
+                    500 - allocations.size());
+            BigDecimal quantityLeft = quantity;
+            for (int i = 0; i < slots.size(); i++) {
+                CapacitySlot slot = slots.get(i);
+                BigDecimal assigned = BigDecimal.ZERO;
+                for (BigDecimal part : quantities.get(i)) {
+                    allocations.add(new Allocation(source, slot.date, part, slot.basis.resourceCode, lotPolicy));
+                    assigned = assigned.add(part);
                 }
+                quantityLeft = quantityLeft.subtract(assigned);
+                BigDecimal usedMinutes = assigned.multiply(slot.basis.unitMinutes);
+                remainingMinutes.put(slot.key, remainingMinutes.get(slot.key).subtract(usedMinutes)
+                        .setScale(SCALE, RoundingMode.DOWN));
             }
             if (quantityLeft.signum() > 0) {
                 unresolved = unresolved.add(quantityLeft);
-                messages.add(source.getDemandNo() + "#" + source.getBucketNo()
-                        + "仍有" + normalized(quantityLeft) + "未找到可信容量");
+                String reason = allocations.size() == 500 ? "已达版本 500 桶上限" : "可用时段无法容纳剩余合法批量";
+                messages.add(sourceLabel(source) + "，窗口 " + firstDate + " 至 " + horizonEnd
+                        + "，尚余 " + normalized(quantityLeft) + "：" + reason);
             }
         }
         renumberAllocations(allocations);
@@ -597,7 +588,7 @@ public class PlnMpsRccpService {
                         line.getLotPolicyVersion(), normalized(line.getMinimumBatchQuantity()),
                         normalized(line.getEconomicBatchQuantity()), normalized(line.getMaximumBatchQuantity()),
                         normalized(line.getBatchMultiple()))).toList(),
-                context.lotPolicyEvidenceFingerprint,
+                context.catalog.evidenceFingerprint(),
                 proposedPreview == null ? null : proposedPreview.getLines().stream()
                         .map(PlnMpsCapacityDTO.Line::getEvidenceFingerprint).toList())));
         String explanation = switch (strategy) {
@@ -617,34 +608,57 @@ public class PlnMpsRccpService {
                 .setMessages(messages).setLines(lines).setPreview(proposedPreview);
     }
 
+    /** 每个日期和合格资源只取一次实际剩余产能，负荷分配后按本时段的单件工时扣减。 */
+    private List<CapacitySlot> availableSlots(LocalDate first, LocalDate end, List<CapacityBasis> resources,
+                                              Map<String, BigDecimal> remainingMinutes) {
+        List<CapacitySlot> slots = new ArrayList<>();
+        for (LocalDate day = first; !day.isAfter(end); day = day.plusDays(1)) {
+            for (CapacityBasis resource : resources) {
+                String key = bucket(resource.resourceCode, day);
+                BigDecimal minutes = remainingMinutes.get(key);
+                if (minutes != null && minutes.signum() > 0) {
+                    slots.add(new CapacitySlot(key, day, resource,
+                            minutes.divide(resource.unitMinutes, SCALE, RoundingMode.DOWN)));
+                }
+            }
+        }
+        return slots;
+    }
+
+    private String sourceLabel(PlnMpsLineEntity line) {
+        return line.getDemandNo() + "#" + line.getBucketNo() + " 物料[" + line.getProductCode()
+                + "] 计划日 " + line.getPlannedDate();
+    }
+
     /**
-     * 同一需求已被人工拆出多个不合法小桶时，先按需求合并后重新形成合法生产批次。
-     * 未配置批量策略的产品保持原时间桶，避免在灰度上线期间改变旧逻辑。
+     * 同一来源的非法小桶可在同一指定资源及优先级内重新拆批。关闭 RCCP 时保留每个原计划日；
+     * 允许跨日均衡时，顺延建议从组成该批的最晚日期开始。合并后的同一对象同时用于能力取证和分配。
      */
     private List<PlnMpsLineEntity> allocationSources(List<PlnMpsLineEntity> candidates,
-                                                     Map<String, MdmProductionLotPolicyEntity> policies) {
-        Map<Long, List<PlnMpsLineEntity>> grouped = candidates.stream().collect(Collectors.groupingBy(
-                PlnMpsLineEntity::getDemandId, LinkedHashMap::new, Collectors.toList()));
+                                                     PlnMpsLotSizingService.Catalog catalog, boolean movable) {
+        var grouped = candidates.stream().collect(Collectors.groupingBy(
+                line -> new SourceGroup(line.getDemandId(), line.getCapacityResourceCode(), line.getMrpPriority(),
+                        movable ? null : line.getPlannedDate()), LinkedHashMap::new, Collectors.toList()));
         List<PlnMpsLineEntity> result = new ArrayList<>();
-        grouped.values().forEach(rows -> {
+        for (List<PlnMpsLineEntity> rows : grouped.values()) {
             PlnMpsLineEntity first = rows.get(0);
-            if (!policies.containsKey(first.getProductCode()) || rows.size() == 1) {
+            String product = first.getProductCode();
+            if (rows.size() == 1 || rows.stream().allMatch(row -> lotSizingService.violation(
+                    row.getPlanQuantity(), catalog.policies().get(product), catalog.whole(product)) == null)) {
                 result.addAll(rows);
-                return;
+                continue;
             }
             BigDecimal total = rows.stream().map(PlnMpsLineEntity::getPlanQuantity)
                     .reduce(BigDecimal.ZERO, BigDecimal::add);
-            LocalDate earliestDate = rows.stream().map(PlnMpsLineEntity::getPlannedDate)
-                    .filter(Objects::nonNull).min(LocalDate::compareTo).orElse(first.getPlannedDate());
-            Integer priority = rows.stream().map(PlnMpsLineEntity::getMrpPriority)
-                    .filter(Objects::nonNull).min(Integer::compareTo).orElse(first.getMrpPriority());
+            LocalDate date = rows.stream().map(PlnMpsLineEntity::getPlannedDate)
+                    .max(LocalDate::compareTo).orElseThrow();
             result.add(new PlnMpsLineEntity().setDemandId(first.getDemandId()).setDemandNo(first.getDemandNo())
-                    .setBucketNo(rows.stream().map(PlnMpsLineEntity::getBucketNo).filter(Objects::nonNull)
-                            .min(Integer::compareTo).orElse(1))
-                    .setProductCode(first.getProductCode()).setWarehouseCode(first.getWarehouseCode())
+                    .setBucketNo(rows.stream().map(PlnMpsLineEntity::getBucketNo).min(Integer::compareTo).orElseThrow())
+                    .setProductCode(product).setWarehouseCode(first.getWarehouseCode())
                     .setPlanQuantity(total).setSourceDueDate(first.getSourceDueDate())
-                    .setPlannedDate(earliestDate).setMrpPriority(priority).setFactoryCode(first.getFactoryCode()));
-        });
+                    .setCapacityResourceCode(first.getCapacityResourceCode()).setMrpPriority(first.getMrpPriority())
+                    .setPlannedDate(date).setFactoryCode(first.getFactoryCode()));
+        }
         return result;
     }
 
@@ -1169,6 +1183,15 @@ public class PlnMpsRccpService {
                     .filter(item -> Objects.equals(requested, item.getProductLineCode()))
                     .filter(item -> sameFactory(line.getFactoryCode(), item.getFactoryCode())).toList();
             if (matches.size() != 1) {
+                // 普通候选会回传上一次预览的标准工时工作中心。按当前完整默认依据重算，
+                // 只有同一工作中心仍是合法默认资源时才允许沿用。
+                if (matches.isEmpty() && line.getCapacityResponsibilityType() == null) {
+                    CapacityBasis fallback = defaultBasis(line, materials, routes);
+                    if (fallback.verified && "STANDARD_HOURS".equals(fallback.basis)
+                            && requested.equals(fallback.resourceCode)) {
+                        return fallback;
+                    }
+                }
                 return new CapacityBasis(null, null, null, null, BigDecimal.ZERO, false,
                         "显式选择的产线不在该产品启用工艺路线中，或不属于当前工厂");
             }
@@ -1176,6 +1199,12 @@ public class PlnMpsRccpService {
             return routeBasis(line, selected, Boolean.TRUE.equals(selected.getIsDefault())
                     ? "ROUTE_RATE" : "QUALIFIED_ROUTE_RATE");
         }
+        return defaultBasis(line, materials, routes);
+    }
+
+    /** 无显式产线时优先采用当前默认工艺路线，其次读取物料默认工作中心及标准工时。 */
+    private CapacityBasis defaultBasis(PlnMpsLineEntity line, Map<String, MdmMaterialEntity> materials,
+                                       RouteCatalog routes) {
         MdmProcessRouteEntity route = routes.defaults.get(line.getProductCode());
         if (route != null && StrUtil.isNotBlank(route.getProductLineCode())
                 && route.getProductRate() != null && route.getProductRate().signum() > 0
@@ -1325,13 +1354,17 @@ public class PlnMpsRccpService {
                                 Set<String> qualificationConflicts) {
     }
 
-    private record BalanceContext(Map<PlnMpsLineEntity, CapacityBasis> basisByLine,
-                                  Map<String, BigDecimal> remainingMinutes,
-                                  Map<String, MdmProductionLotPolicyEntity> lotPolicies,
-                                  RouteCatalog routes,
-                                  List<String> productsWithoutLotPolicy,
-                                  String lotPolicyEvidenceFingerprint,
-                                  List<String> messages) {
+    /** 重新拆批的分组身份；原计划日仅在禁止移期时参与分组。 */
+    private record SourceGroup(Long demandId, String resourceCode, Integer priority, LocalDate fixedDate) {
+    }
+
+    /** 同一时段可用的基本单位数量及其工时依据。 */
+    private record CapacitySlot(String key, LocalDate date, CapacityBasis basis, BigDecimal quantity) {
+    }
+
+    private record BalanceContext(List<PlnMpsLineEntity> sources, Map<PlnMpsLineEntity, CapacityBasis> basisByLine,
+                                  Map<String, BigDecimal> remainingMinutes, PlnMpsLotSizingService.Catalog catalog,
+                                  RouteCatalog routes, List<String> messages) {
     }
 
     private static final class Allocation {

@@ -1,5 +1,6 @@
 package com.kitex.mom.mes.mapper;
 
+import com.baomidou.mybatisplus.annotation.InterceptorIgnore;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.kitex.mom.mes.entity.MesInspectionGenRecordEntity;
 import com.kitex.mom.mes.entity.MesInspectionRevisionAdmissionEntity;
@@ -21,11 +22,28 @@ public interface MesInspectionRevisionAdmissionMapper
     @Select("SELECT mom_mes.mom_workpiece_time_ready()")
     Boolean timingReady();
 
+    /** 已取得根锁后，仅当前保全申请可确认自身的下一原件；刚确认过的同号可安全回读。 */
+    @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+    @Select("""
+            SELECT h.id FROM mom_mes.mes_disposition_return_hold h
+            JOIN mom_mes.mes_inspection_event_state s ON s.tenant_id=h.tenant_id
+                AND s.factory_code=h.factory_code AND s.task_code=h.task_code
+            JOIN mom_mes.mes_inspection_event_inbox e ON e.id=h.id AND e.tenant_id=s.tenant_id
+                AND e.factory_code=s.factory_code AND e.gen_record_id=s.id AND e.task_id=s.inspection_id
+            WHERE h.tenant_id=#{tenant} AND h.factory_code=#{factory} AND h.task_code=#{root}
+                AND h.phase='HELD' AND s.id=#{record} AND s.status='ACTIVE' AND e.event_type='DISP_RETURN'
+                AND (e.sequence_no=s.last_sequence+1 OR e.id=s.last_event_id)
+            """)
+    Long heldReturn(@Param("tenant") Long tenant, @Param("factory") String factory,
+            @Param("root") String root, @Param("record") Long record);
+
     @Select("SELECT current_setting('transaction_isolation')")
     String isolation();
 
     @Select(
-            "SELECT COUNT(*) FROM mom_mes.mes_inspection_revision_admission a WHERE"
+            "SELECT (SELECT COUNT(*) FROM mom_mes.mes_disposition_return_hold h"
+                    + " WHERE h.tenant_id=#{tenant} AND h.factory_code=#{factory} AND h.task_code=#{root} AND h.phase='HELD')"
+                    + " + COUNT(*) FROM mom_mes.mes_inspection_revision_admission a WHERE"
                     + " a.tenant_id=#{tenant} AND a.factory_code=#{factory} AND a.task_code=#{root} AND"
                     + " NOT EXISTS(SELECT 1 FROM mom_mes.mes_inspection_revision_cancel c WHERE"
                     + " c.id=a.id AND c.tenant_id=a.tenant_id AND c.factory_code=a.factory_code AND"

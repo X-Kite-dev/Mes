@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.kitex.common.core.constant.enums.YesNoEnum;
+import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.util.R;
 import com.kitex.common.excel.vo.ErrorMessage;
 import com.kitex.common.security.service.MomUser;
@@ -19,10 +20,10 @@ import com.kitex.mom.mdm.entity.MdmDeviceEntity;
 import com.kitex.mom.mdm.enums.DeviceStateEnum;
 import com.kitex.mom.mdm.feign.RemoteDeviceClassService;
 import com.kitex.mom.mdm.feign.RemoteDeviceService;
-import com.kitex.mom.tpm.entity.TpmDeviceItemEntity;
 import com.kitex.mom.tpm.entity.TpmMaintenancePlanEntity;
 import com.kitex.mom.tpm.enums.DeviceLifeCycleEventEnum;
 import com.kitex.mom.tpm.event.EventPublisherUtil;
+import com.kitex.mom.tpm.mapper.TpmDeviceItemMapper;
 import com.kitex.mom.tpm.service.*;
 import com.kitex.mom.tpm.vo.MdmDeviceExcelVO;
 import lombok.AllArgsConstructor;
@@ -50,7 +51,8 @@ public class TpmDeviceBaseServiceImpl implements TpmDeviceBaseService {
     private final TpmMaintenancePlanService tpmMaintenancePlanService;
     private final TpmMaintenanceTaskService tpmMaintenanceTaskService;
     private final TpmRepairTaskService tpmRepairTaskService;
-    private final TpmDeviceItemService tpmDeviceItemService;
+    private final TpmDeviceItemMapper deviceItems;
+    private final TpmInspectionAccess inspectionAccess;
     private final EventPublisherUtil eventPublisherUtil;
     private final RemotePrintService remotePrintService;
     private final TpmEventRecordService eventRecordService;
@@ -72,7 +74,14 @@ public class TpmDeviceBaseServiceImpl implements TpmDeviceBaseService {
 
     @Override
     public MdmDeviceEntity getById(Long id) {
-        return remoteDeviceService.getById(id).getData();
+        var scope = inspectionAccess.current(false);
+        R<MdmDeviceEntity> receipt = remoteDeviceService.getById(id);
+        if (receipt == null || !receipt.isOk() || receipt.getData() == null || !id.equals(receipt.getData().getId())
+                || !scope.tenant().equals(receipt.getData().getTenantId())
+                || !scope.factory().equals(receipt.getData().getFactoryCode())) {
+            throw new CheckedException("设备主档不可读或已离开当前工厂");
+        }
+        return receipt.getData();
     }
 
     @Override
@@ -87,40 +96,61 @@ public class TpmDeviceBaseServiceImpl implements TpmDeviceBaseService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Boolean updateById(MdmDeviceEntity mdmDeviceEntity) {
-        R<Boolean> data = remoteDeviceService.updateById(mdmDeviceEntity);
-        if (data.getCode() != 0) {
-            throw new RuntimeException("修改失败，请授权设备编辑权限或检查主数据服务是否运行！");
+        var scope = inspectionAccess.current(true);
+        String code = mdmDeviceEntity.getDeviceCode();
+        var current = inspectionAccess.requireDevices(scope, Collections.singletonList(code)).get(code);
+        if (!Objects.equals(current.getId(), mdmDeviceEntity.getId())) {
+            throw new CheckedException("设备编码与原主档不一致，请重新打开当前设备");
         }
-        if (ObjectUtil.isEmpty(data.getData())) {
-            Boolean data1 = data.getData();
-            if (!data1) {
-                throw new RuntimeException("数据为空！");
-            }
+        mdmDeviceEntity.setTenantId(scope.tenant());
+        mdmDeviceEntity.setFactoryCode(scope.factory());
+        R<Boolean> receipt = remoteDeviceService.updateById(mdmDeviceEntity);
+        if (receipt == null || !receipt.isOk() || !Boolean.TRUE.equals(receipt.getData())) {
+            throw new CheckedException("未取得设备主档的修改回执，请重新核对");
         }
         //更改信息时，同时修改保养计划信息
         tpmMaintenancePlanService.update(new UpdateWrapper<TpmMaintenancePlanEntity>().lambda()
                 .set(TpmMaintenancePlanEntity::getDeviceName, mdmDeviceEntity.getDeviceName())
                 .set(TpmMaintenancePlanEntity::getDeviceClass, mdmDeviceEntity.getClassCode())
-                .eq(TpmMaintenancePlanEntity::getDeviceCode, mdmDeviceEntity.getDeviceCode()));
+                .eq(TpmMaintenancePlanEntity::getTenantId, scope.tenant())
+                .eq(TpmMaintenancePlanEntity::getFactoryCode, scope.factory())
+                .eq(TpmMaintenancePlanEntity::getDeviceCode, code));
         return Boolean.TRUE;
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Boolean removeBatchByIds(Long[] ids) {
-        List<MdmDeviceEntity> data = remoteDeviceService.getAllMdmDeviceList().getData();
-        if (CollUtil.isEmpty(data)) {
-            throw new RuntimeException("删除失败，请授权设备编辑权限或检查主数据服务是否运行！");
+        var scope = inspectionAccess.current(true);
+        if (ids == null || ids.length == 0 || Arrays.stream(ids).anyMatch(id -> id == null || id <= 0)) {
+            throw new CheckedException("请选择当前工厂的设备");
         }
-        List<Long> longs = Arrays.asList(ids);
-        List<MdmDeviceEntity> mdmDeviceEntities = data.stream().filter(item -> longs.contains(item.getId())).toList();
-        List<String> deviceCodeList = mdmDeviceEntities.stream().map(MdmDeviceEntity::getDeviceCode).toList();
-
-        remoteDeviceService.removeById(ids).getData();
+        Set<Long> requested = new HashSet<>(Arrays.asList(ids));
+        var receipt = remoteDeviceService.getAllMdmDeviceList();
+        if (receipt == null || !receipt.isOk() || receipt.getData() == null) {
+            throw new CheckedException("无法读取待删除设备的主档");
+        }
+        List<MdmDeviceEntity> selected = receipt.getData().stream()
+                .filter(row -> requested.contains(row.getId()) && scope.tenant().equals(row.getTenantId())
+                        && scope.factory().equals(row.getFactoryCode())).toList();
+        if (selected.size() != requested.size()) {
+            throw new CheckedException("所选设备已变更或不属于当前工厂");
+        }
+        List<String> codes = selected.stream().map(MdmDeviceEntity::getDeviceCode).distinct().sorted().toList();
+        for (String code : codes) {
+            deviceItems.lockDevice(scope.tenant(), scope.factory(), code);
+        }
+        inspectionAccess.requireDevices(scope, codes);
+        // 本地清理先置于待提交事务，MDM 未确认删除时一并回滚。
         tpmMaintenancePlanService.remove(new LambdaQueryWrapper<TpmMaintenancePlanEntity>()
-                .in(TpmMaintenancePlanEntity::getDeviceCode, deviceCodeList));
-        tpmDeviceItemService.remove(new LambdaQueryWrapper<TpmDeviceItemEntity>()
-                .in(TpmDeviceItemEntity::getDeviceCode, deviceCodeList));
+                .eq(TpmMaintenancePlanEntity::getTenantId, scope.tenant())
+                .eq(TpmMaintenancePlanEntity::getFactoryCode, scope.factory())
+                .in(TpmMaintenancePlanEntity::getDeviceCode, codes));
+        deviceItems.deleteBindings(scope.tenant(), scope.factory(), null, codes);
+        R<Boolean> removed = remoteDeviceService.removeById(ids);
+        if (removed == null || !removed.isOk() || !Boolean.TRUE.equals(removed.getData())) {
+            throw new CheckedException("未取得设备主档删除回执，请核对原设备");
+        }
         return Boolean.TRUE;
     }
 

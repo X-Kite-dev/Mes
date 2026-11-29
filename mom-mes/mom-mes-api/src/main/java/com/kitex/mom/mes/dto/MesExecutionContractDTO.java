@@ -76,6 +76,10 @@ public class MesExecutionContractDTO {
 
     private List<String> allowedTriggers = new ArrayList<>();
 
+    /** 工站及 PDA 查看实际派工时按原工单填入。为真时，本轮新成品报工须按整件录入。 */
+    @Schema(description = "当前派工的新成品产出须按整件录入")
+    private Boolean wholeFinalOutput;
+
     private Boolean partialReportAllowed;
     private Boolean overReportAllowed;
     private BigDecimal overReportRate;

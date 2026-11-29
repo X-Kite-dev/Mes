@@ -89,6 +89,16 @@ public class MesWrapController {
     @PostMapping("/repack")
     @PreAuthorize("@pms.hasPermission('mesWrap:edit')")
     public R<String> repack(@Valid @RequestBody MesWrapRepackCommand command) {
-        return R.ok(service.repack(command));
+        // 箱码是办理结果；旧客户端同时从成功消息读取箱码。
+        String targetWrapCode = service.repack(command);
+        return R.ok(targetWrapCode, targetWrapCode);
+    }
+
+    /** 回执丢失时先查原号，仓库流水与装箱数量均保持原值。 */
+    @Operation(summary = "核对原重组申请", description = "按首次确认的完整分配查本厂目标箱")
+    @PostMapping("/repack/receipt")
+    @PreAuthorize("@pms.hasPermission('mesWrap:edit')")
+    public R<MesWrapRepackCommand.Receipt> repackReceipt(@Valid @RequestBody MesWrapRepackCommand command) {
+        return R.ok(service.repackReceipt(command));
     }
 }

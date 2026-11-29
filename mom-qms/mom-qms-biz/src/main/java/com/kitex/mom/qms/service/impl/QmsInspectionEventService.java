@@ -11,6 +11,7 @@ import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.jackson.MomJavaTimeModule;
 import com.kitex.common.data.orgFilter.FactoryContextHolder;
 import com.kitex.common.data.tenant.TenantContextHolder;
+import com.kitex.mom.qms.dto.inspection.QmsProcedureReturnContract;
 import com.kitex.mom.qms.entity.QmsInspectionEventEntity;
 import com.kitex.mom.qms.mapper.QmsInspectionEventMapper;
 
@@ -37,7 +38,7 @@ public class QmsInspectionEventService {
                     .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
     private static final Set<String> TYPES = Set.of("PROCEDURE", "PRODUCT");
     private static final Set<String> ACTIONS =
-            Set.of("CREATE", "APPEND", "RESULT", "CANCELED", "EXEMPTION", "DISPOSITION");
+            Set.of("CREATE", "APPEND", "RESULT", "CANCELED", "EXEMPTION", "DISPOSITION", QmsProcedureReturnContract.ACTION);
     private final QmsInspectionEventMapper events;
     private final QmsInspectionHistorySupport access;
     private final QmsInspectionEventPublisher publisher;
@@ -79,6 +80,7 @@ public class QmsInspectionEventService {
         Date time = new Date(((Date) history.get("time")).getTime());
         String action = fact.path("type").asText();
         require(time != null && ACTIONS.contains(action), "检验事件缺少原始时间或合法动作");
+        require(!QmsProcedureReturnContract.ACTION.equals(action), "质量退回须沿已确认实物的原申请登记");
         require("DISPOSITION".equals(action) == (dispositionPayload != null), "处置必须从正式原件入口采集");
         if (dispositionPayload == null) validateSource(fact, JSON.valueToTree(parent), action);
         else {
@@ -384,7 +386,7 @@ public class QmsInspectionEventService {
             require(
                     raw.path("schemaVersion").isInt()
                             && raw.path("schemaVersion").intValue()
-                                    == ("DISPOSITION".equals(row.getEventType()) ? 2 : 1)
+                                    == QmsProcedureReturnContract.schemaVersion(row.getEventType())
                             && "QMS".equals(raw.path("sourceSystem").asText())
                             && row.getId().toString().equals(raw.path("eventId").asText())
                             && row.getTenantId().toString().equals(raw.path("tenantId").asText())
@@ -410,6 +412,14 @@ public class QmsInspectionEventService {
                             && raw.path("firstPassEligible").isBoolean()
                             && !raw.path("firstPassEligible").booleanValue(),
                     "检验事件原文与索引身份不一致");
+            if (QmsProcedureReturnContract.ACTION.equals(row.getEventType())) {
+                QmsProcedureReturnContract.validate(raw);
+                if (chain) {
+                    require(previous != null && !row.getOccurredAt().before(previous.getOccurredAt())
+                                    && raw.path("beforeSource").equals(JSON.readTree(previous.getPayload()).path("source")),
+                            "质量退回与原任务前件不连续");
+                }
+            }
             if ("DISPOSITION".equals(row.getEventType())) {
                 com.kitex.mom.qms.dto.inspection.QmsProcedureDispositionContract.validateEvent(raw);
                 if (chain) {

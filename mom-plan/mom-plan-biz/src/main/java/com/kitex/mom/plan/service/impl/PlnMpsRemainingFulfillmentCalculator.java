@@ -3,11 +3,13 @@ package com.kitex.mom.plan.service.impl;
 import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.util.StrUtil;
 import com.kitex.common.core.exception.CheckedException;
+import com.kitex.mom.mdm.enums.MaterialInboundAllocationMode;
 import com.kitex.mom.plan.dto.PlnMpsExecutionDTO;
 import com.kitex.mom.plan.dto.PlnMpsRemainingCommitmentDTO;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
@@ -29,7 +31,7 @@ public class PlnMpsRemainingFulfillmentCalculator {
     public PlnMpsRemainingCommitmentDTO.Baseline baseline(PlnMpsExecutionDTO.Bucket bucket,
                                                           LocalDateTime observedAt) {
         require(observedAt != null, "基线须使用原观察真实采集时刻");
-        var current = current(bucket);
+        var current = current(bucket, true);
         BigDecimal original = quantity(bucket.getPlanQuantity());
         require(Boolean.TRUE.equals(bucket.getStarted()) && current.total().compareTo(original) < 0,
                 "剩余重承诺仅适用于已有执行事实且来源有效报工尚未满原量的活动桶");
@@ -51,6 +53,7 @@ public class PlnMpsRemainingFulfillmentCalculator {
                 .setProductCode(bucket.getProductCode()).setProductUnit(bucket.getProductUnit().trim())
                 .setOriginalQuantity(decimal(original)).setBaselineQuantity(decimal(current.total()))
                 .setRemainingQuantity(decimal(original.subtract(current.total())))
+                .setWholeRemainingQuantity(decimal(current.wholeRemaining()))
                 .setPlannedDate(bucket.getPlannedDate()).setSourceDueDate(bucket.getSourceDueDate())
                 .setCapacityResourceCode(bucket.getCapacityResourceCode()).setObservedAt(observedAt.toString())
                 .setSources(sources).setEvents(current.events().values().stream()
@@ -68,7 +71,7 @@ public class PlnMpsRemainingFulfillmentCalculator {
         List<PlnMpsRemainingCommitmentDTO.Schedule> ordered = schedules(schedules, quantity(baseline.getRemainingQuantity()));
         var progress = progress(baseline, bucket, now);
         if (progress.evaluation().getGaps().isEmpty()) {
-            progress.evaluation().setBuckets(fulfillment(ordered, progress.fresh(), now, toleranceMinutes));
+            progress.evaluation().setBuckets(fulfillment(baseline, ordered, progress.fresh(), now, toleranceMinutes));
         }
         return progress.evaluation();
     }
@@ -104,7 +107,7 @@ public class PlnMpsRemainingFulfillmentCalculator {
             require(original.signum() > 0, "原计划量必须为正");
             return original;
         }
-        var current = current(bucket);
+        var current = current(bucket, false);
         return quantity(bucket.getPlanQuantity()).subtract(current.total());
     }
 
@@ -115,7 +118,7 @@ public class PlnMpsRemainingFulfillmentCalculator {
             return failed(result, "SOURCE_STALE", "原桶、根计划、数量、单位或原交期身份已变化");
         Current current;
         try {
-            current = current(bucket);
+            current = current(bucket, baseline.getWholeRemainingQuantity() != null);
         } catch (CheckedException exception) {
             return failed(result, "DATA_GAP", exception.getMessage());
         }
@@ -127,6 +130,9 @@ public class PlnMpsRemainingFulfillmentCalculator {
         for (var source : baseline.getSources()) {
             if (source == null || frozenSources.put(sourceKey(source.getTaskId(), source.getAllocationId()), source) != null) {
                 return failed(result, "DATA_GAP", "原基线来源身份缺失或重复");
+            }
+            if (baseline.getWholeRemainingQuantity() != null && source.getInboundAllocationMode() == null) {
+                return failed(result, "DATA_GAP", "原基线缺少来源工单[" + source.getTaskId() + "]的冻结物料口径");
             }
         }
         for (var link : bucket.getLinks()) {
@@ -154,6 +160,7 @@ public class PlnMpsRemainingFulfillmentCalculator {
             return failed(result, "DATA_GAP", "当前来源有效报工低于基线或超过原计划量");
         }
         List<PlnMpsExecutionDTO.ProductionEvent> fresh = new ArrayList<>();
+        BigDecimal freshWhole = BigDecimal.ZERO;
         for (var event : current.events().values()) {
             if (frozenEvents.containsKey(eventKey(event))) continue;
             var source = frozenSources.get(sourceKey(event.getTaskId(), event.getAllocationId()));
@@ -166,6 +173,14 @@ public class PlnMpsRemainingFulfillmentCalculator {
                 return failed(result, "BACKFILLED_BASELINE", "新增报工" + event.getReportId() + "早于或等于原MES采集边界，须重采基线");
             }
             fresh.add(event);
+            if (MaterialInboundAllocationMode.WHOLE_IN_ORDER.name().equals(source.getInboundAllocationMode())) {
+                freshWhole = freshWhole.add(quantity(event.getQuantity()));
+            }
+        }
+        // 原整件余额须与当前整件余额及基线后的整件贡献守恒，避免整件被误纳入可分割余量。
+        if (baseline.getWholeRemainingQuantity() != null
+                && current.wholeRemaining().add(freshWhole).compareTo(quantity(baseline.getWholeRemainingQuantity())) != 0) {
+            return failed(result, "DATA_GAP", "原基线整件余额与来源工单、后续报工不守恒，请重新核对来源");
         }
         BigDecimal freshTotal = fresh.stream().map(event -> quantity(event.getQuantity())).reduce(BigDecimal.ZERO, BigDecimal::add);
         require(freshTotal.compareTo(current.total().subtract(base)) == 0, "基线后完整贡献与当前推进量不守恒");
@@ -179,7 +194,7 @@ public class PlnMpsRemainingFulfillmentCalculator {
     /**
      * 完整来源范围、每来源贡献及原量分别核对，合批物理量不参与累计。
      */
-    private Current current(PlnMpsExecutionDTO.Bucket bucket) {
+    private Current current(PlnMpsExecutionDTO.Bucket bucket, boolean verifyMaterialMode) {
         require(bucket != null && Boolean.TRUE.equals(bucket.getActive()) && bucket.getGaps() != null
                         && bucket.getGaps().isEmpty() && bucket.getLinks() != null && !bucket.getLinks().isEmpty()
                         && bucket.getQuantityGaps() != null && bucket.getQuantityGaps().isEmpty()
@@ -192,6 +207,7 @@ public class PlnMpsRemainingFulfillmentCalculator {
         date(bucket.getPlannedDate());
         date(bucket.getSourceDueDate());
         BigDecimal original = quantity(bucket.getPlanQuantity());
+        BigDecimal wholeRemaining = BigDecimal.ZERO;
         BigDecimal allocated = BigDecimal.ZERO;
         BigDecimal total = BigDecimal.ZERO;
         Set<String> sourceKeys = new HashSet<>();
@@ -203,6 +219,7 @@ public class PlnMpsRemainingFulfillmentCalculator {
                             && hashValue(link.getSourceFingerprint()) && link.getProductionEvents().size() <= 20000,
                     "完整类型化产出依据缺失或超限；旧观察不能补造新版事件");
             id(link.getTaskId());
+            boolean whole = verifyMaterialMode && wholeSource(link);
             require(Set.of("DIRECT_PLAN", "APS_BATCH_ALLOCATION").contains(StrUtil.blankToDefault(link.getRelationType(), "UNKNOWN")),
                     "来源类型不可核验");
             if ("APS_BATCH_ALLOCATION".equals(link.getRelationType())) {
@@ -226,6 +243,10 @@ public class PlnMpsRemainingFulfillmentCalculator {
                 BigDecimal contribution = quantity(event.getQuantity());
                 require(contribution.signum() > 0 && contribution.compareTo(quantity(event.getPhysicalEffectiveQuantity())) <= 0,
                         "来源事件须为正贡献且不得超过原报工物理有效量");
+                if (whole && contribution.stripTrailingZeros().scale() > 0) {
+                    throw new CheckedException("整件物料[" + bucket.getProductCode() + "] 来源工单[" + link.getTaskId()
+                            + "] 报工[" + event.getReportId() + "] 的有效贡献为 " + decimal(contribution) + "，请核对来源报工");
+                }
                 require(events.put(eventKey(event), event) == null && events.size() <= 100000,
                         "完整事件重复或超过100000条，禁止截断");
                 sourceTotal = sourceTotal.add(contribution);
@@ -234,13 +255,41 @@ public class PlnMpsRemainingFulfillmentCalculator {
             require(sourceQuantity.signum() > 0 && sourceTotal.compareTo(quantity(link.getCompletedQuantity())) == 0
                             && sourceTotal.compareTo(sourceQuantity) <= 0,
                     "逐来源事件/完成量/原分配量不守恒");
+            if (whole) {
+                require(sourceQuantity.stripTrailingZeros().scale() <= 0, "整件来源工单[" + link.getTaskId()
+                        + "] 原分配量 " + decimal(sourceQuantity) + " 含小数，请核对原计划");
+                wholeRemaining = wholeRemaining.add(sourceQuantity.subtract(sourceTotal));
+            }
             allocated = allocated.add(sourceQuantity);
             total = total.add(sourceTotal);
         }
         require(original.signum() > 0 && allocated.compareTo(original) == 0
                         && total.compareTo(quantity(bucket.getCompletedQuantity())) == 0 && total.compareTo(original) <= 0,
                 "原MPS量、全部来源分配及当前有效报工量不守恒");
-        return new Current(events, total);
+        return new Current(events, total, wholeRemaining);
+    }
+
+    /** 新承诺须有每张原工单的冻结值，缺字段的历史观察必须重新采集。 */
+    private boolean wholeSource(PlnMpsExecutionDTO.SourceLink link) {
+        require(link.getInboundAllocationMode() != null, "来源工单[" + link.getTaskId()
+                + "] 未返回冻结物料口径，请核对 MES 版本后重新采集并确认观察");
+        return MaterialInboundAllocationMode.fromCode(link.getInboundAllocationMode())
+                == MaterialInboundAllocationMode.WHOLE_IN_ORDER;
+    }
+
+    /** 老待审版只冻结了小数分期；含整件来源须重编，已发布旧版仍按原冻结合同回读。 */
+    boolean needsNewBaseline(PlnMpsRemainingCommitmentDTO.Baseline baseline, PlnMpsExecutionDTO.Bucket current) {
+        if (baseline.getWholeRemainingQuantity() != null) {
+            return false;
+        }
+        boolean whole = false;
+        for (var link : current.getLinks()) {
+            // 即使前一来源为整件也继续核验，避免将取证缺口误记为确定失效。
+            if (wholeSource(link)) {
+                whole = true;
+            }
+        }
+        return whole;
     }
 
     private List<PlnMpsRemainingCommitmentDTO.Schedule> schedules(
@@ -265,7 +314,12 @@ public class PlnMpsRemainingFulfillmentCalculator {
         return ordered;
     }
 
+    /**
+     * 按原报工时间依次认领最早可兑现的日期。可分割来源只能使用各日小数余量和多出的整数空间，
+     * 为尚未兑现的整件预留完整位置。两个游标分别跳过已无法容纳本类数量的日期。
+     */
     private List<PlnMpsRemainingCommitmentDTO.Fulfillment> fulfillment(
+            PlnMpsRemainingCommitmentDTO.Baseline baseline,
             List<PlnMpsRemainingCommitmentDTO.Schedule> schedules,
             List<PlnMpsExecutionDTO.ProductionEvent> events, LocalDateTime now, int tolerance) {
         List<PlnMpsRemainingCommitmentDTO.Fulfillment> result = new ArrayList<>();
@@ -275,25 +329,61 @@ public class PlnMpsRemainingFulfillmentCalculator {
                     .setFulfilledQuantity("0").setRemainingQuantity(decimal(quantity(schedule.getQuantity())))
                     .setTimeBasis("NONE"));
         }
-        int index = 0;
+        BigDecimal wholeRequired = baseline.getWholeRemainingQuantity() == null
+                ? BigDecimal.ZERO : quantity(baseline.getWholeRemainingQuantity());
+        Set<String> wholeSources = new HashSet<>();
+        if (baseline.getWholeRemainingQuantity() != null) {
+            for (var source : baseline.getSources()) {
+                if (MaterialInboundAllocationMode.fromCode(source.getInboundAllocationMode())
+                        == MaterialInboundAllocationMode.WHOLE_IN_ORDER) {
+                    wholeSources.add(sourceKey(source.getTaskId(), source.getAllocationId()));
+                }
+            }
+        }
+        BigDecimal slots = schedules.stream().map(row -> wholePart(quantity(row.getQuantity())))
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal spareSlots = slots.subtract(wholeRequired);
+        require(spareSlots.signum() >= 0, "需求[" + baseline.getDemandNo() + "] 物料[" + baseline.getProductCode()
+                + "] 原剩余量含 " + decimal(wholeRequired) + " 个整件，各日期只能容纳 " + decimal(slots)
+                + " 个，请调整分期数量");
+
+        int wholeIndex = 0;
+        int divisibleIndex = 0;
         for (var event : events) {
+            boolean whole = wholeSources.contains(sourceKey(event.getTaskId(), event.getAllocationId()));
+            int index = whole ? wholeIndex : divisibleIndex;
             BigDecimal quantityLeft = quantity(event.getQuantity());
             while (quantityLeft.signum() > 0) {
-                require(index < result.size(), "新增贡献超过原R，不允许填充虚构日桶");
+                require(index < result.size(), "报工[" + event.getReportId() + "] 的来源贡献超出可兑现的日期数量");
                 var row = result.get(index);
                 BigDecimal remaining = quantity(row.getRemainingQuantity());
-                BigDecimal share = remaining.min(quantityLeft);
+                BigDecimal units = wholePart(remaining);
+                BigDecimal available = whole ? units : remaining.subtract(units).add(units.min(spareSlots));
+                if (available.signum() == 0) {
+                    index++;
+                    continue;
+                }
+                BigDecimal share = available.min(quantityLeft);
+                BigDecimal balance = remaining.subtract(share);
+                if (!whole) {
+                    spareSlots = spareSlots.subtract(units.subtract(wholePart(balance)));
+                }
                 row.getShares().add(new PlnMpsRemainingCommitmentDTO.Share().setReportId(event.getReportId())
                         .setTaskId(event.getTaskId()).setAllocationId(event.getAllocationId()).setQuantity(decimal(share)));
                 row.setFulfilledQuantity(decimal(quantity(row.getFulfilledQuantity()).add(share)))
-                        .setRemainingQuantity(decimal(remaining.subtract(share)));
+                        .setRemainingQuantity(decimal(balance));
                 row.setTimeBasis("REPORT_REGISTERED".equals(row.getTimeBasis()) || "REPORT_REGISTERED".equals(event.getTimeBasis())
                         ? "REPORT_REGISTERED" : "DEVICE_EVENT");
                 quantityLeft = quantityLeft.subtract(share);
-                if (quantity(row.getRemainingQuantity()).signum() == 0) {
+                if (balance.signum() == 0) {
                     row.setReachedAt(eventTime(event).toString());
                     index++;
                 }
+            }
+            if (whole) {
+                wholeIndex = index;
+            } else {
+                divisibleIndex = index;
             }
         }
         for (var row : result) {
@@ -309,9 +399,15 @@ public class PlnMpsRemainingFulfillmentCalculator {
         return result;
     }
 
+    /** 某日期桶当前可单独容纳的整件数量，不对来源、报工或责任数量取整。 */
+    private BigDecimal wholePart(BigDecimal value) {
+        return value.setScale(0, RoundingMode.DOWN);
+    }
+
     private PlnMpsRemainingCommitmentDTO.SourceIdentity identity(PlnMpsExecutionDTO.SourceLink link) {
         return new PlnMpsRemainingCommitmentDTO.SourceIdentity().setTaskId(link.getTaskId())
                 .setRelationType(link.getRelationType()).setAllocationId(link.getAllocationId())
+                .setInboundAllocationMode(link.getInboundAllocationMode())
                 .setSourceIssueId(link.getSourceIssueId()).setProductCode(link.getProductCode())
                 .setSourceQuantity(decimal(quantity(link.getSourceQuantity()))).setSourceFingerprint(link.getSourceFingerprint());
     }
@@ -333,6 +429,8 @@ public class PlnMpsRemainingFulfillmentCalculator {
                                PlnMpsRemainingCommitmentDTO.SourceIdentity current) {
         return frozen != null && Objects.equals(frozen.getTaskId(), current.getTaskId())
                 && Objects.equals(frozen.getRelationType(), current.getRelationType())
+                && (frozen.getInboundAllocationMode() == null
+                || Objects.equals(frozen.getInboundAllocationMode(), current.getInboundAllocationMode()))
                 && Objects.equals(frozen.getAllocationId(), current.getAllocationId())
                 && Objects.equals(frozen.getSourceIssueId(), current.getSourceIssueId())
                 && Objects.equals(frozen.getProductCode(), current.getProductCode())
@@ -417,7 +515,8 @@ public class PlnMpsRemainingFulfillmentCalculator {
         if (!condition) throw new CheckedException(message);
     }
 
-    private record Current(Map<String, PlnMpsExecutionDTO.ProductionEvent> events, BigDecimal total) {
+    private record Current(Map<String, PlnMpsExecutionDTO.ProductionEvent> events, BigDecimal total,
+                           BigDecimal wholeRemaining) {
     }
 
     private record Progress(PlnMpsRemainingCommitmentDTO.Evaluation evaluation,

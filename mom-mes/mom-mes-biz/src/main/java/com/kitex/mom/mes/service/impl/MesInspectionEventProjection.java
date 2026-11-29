@@ -14,6 +14,7 @@ import com.kitex.mom.mes.entity.MesInspectionGenRecordEntity;
 import com.kitex.mom.mes.mapper.MesInspectionEventStateMapper;
 import com.kitex.mom.qms.entity.QmsInspectionProcedureTaskEntity;
 import lombok.RequiredArgsConstructor;
+import com.kitex.mom.qms.dto.inspection.QmsProcedureReturnContract;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
@@ -144,7 +145,7 @@ public class MesInspectionEventProjection {
                         "存在待应用后件，暂不采用旧通过",
                         value.time());
             if (revisionHolds.held(record.getTaskCode()))
-                return missing(state, "REVISION_HELD", "生产工单正在进行质检修订核验", null);
+                return missing(state, "REVISION_HELD", "生产工单正在进行质检修订或放行退回保全", null);
             return value;
         } catch (Conflict | CheckedException | MesQualityGateSourceEvidence.Rejected bad) {
             return missing(
@@ -297,6 +298,12 @@ public class MesInspectionEventProjection {
             QmsInspectionProcedureTaskEntity q,
             QmsInspectionProcedureTaskEntity previous) {
         String result = Objects.toString(q.getResult(), "");
+        if (QmsProcedureReturnContract.ACTION.equals(e.getEventType())) {
+            // 已应用的前件由 candidate 锁定。核原选中处置、前件快照和本厂永久实物回执才允许减量。
+            require(previous != null && states.matchesReturn(e.getTenantId(), e.getFactoryCode(),
+                    e.getGenRecordId(), e.getPayload()), "质量退回与原处置、连续前件或实物入账回执不符");
+            return;
+        }
         switch (e.getEventType()) {
             case "CREATE" -> require(result.isEmpty() && "WAIT".equals(q.getStatus()), "CREATE不能补造已判定事实");
             case "APPEND" -> require(

@@ -11,11 +11,12 @@ import com.kitex.mom.mes.util.MesPredecessorPassEvidence;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * 新报工的实际节点与逐标识前序门。调用者负责持有原工单/派工事务锁；成功原号先恢复而不重判。
+ * 新报工的实际节点、前序数量及逐标识前序校验。调用者负责持有原工单/派工事务锁；成功原号先恢复而不重判。
  * 不是持久实体CRUD服务，不管理过站、库存、数量或批准退回的生命周期。
  */
 @Component
@@ -23,15 +24,21 @@ import java.util.stream.Collectors;
 public class MesReportNodeGate {
     private final MesExecutionNodeReader nodes;
     private final MesTaskReportMapper reports;
+    private final MesPredecessorReportQuantity predecessorQuantity;
 
+    /** 按冻结节点校验新报工数量或规范标识，批准的退回轮次单独执行原退回规则。 */
     public MesExecutionNodeReader.NodeContext validate(MesTaskArrangeEntity arrange, ReportModeEnum mode,
-                                                       String identifier, boolean approvedReturn) {
+            String identifier, boolean approvedReturn, BigDecimal requested) {
         var context = nodes.read(arrange);
         if (mode != ReportModeEnum.fromCodes(arrange.getReportMode(), arrange.getRouteType())) {
             throw new CheckedException("报工对象模式与原实际派工不一致");
         }
         // 退回下一站/轮次已由原批准协调器办理，不能用普通首轮历史前序替它放行。
-        if (approvedReturn || !Set.of(ReportModeEnum.ONE_CODE, ReportModeEnum.PACKAGE_ONE_CODE,
+        if (approvedReturn) {
+            return context;
+        }
+        predecessorQuantity.requireAvailable(mode, context, requested);
+        if (!Set.of(ReportModeEnum.ONE_CODE, ReportModeEnum.PACKAGE_ONE_CODE,
                 ReportModeEnum.TRANSFER_CARD).contains(mode)) {
             return context;
         }

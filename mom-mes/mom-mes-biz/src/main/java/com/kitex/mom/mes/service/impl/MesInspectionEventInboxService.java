@@ -15,6 +15,7 @@ import com.kitex.mom.qms.entity.QmsInspectionProcedureTaskEntity;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.access.AccessDeniedException;
+import com.kitex.mom.qms.dto.inspection.QmsProcedureReturnContract;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -34,7 +35,7 @@ public class MesInspectionEventInboxService {
                     .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                     .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final Set<String> ACTIONS =
-            Set.of("CREATE", "APPEND", "RESULT", "CANCELED", "EXEMPTION", "DISPOSITION");
+            Set.of("CREATE", "APPEND", "RESULT", "CANCELED", "EXEMPTION", "DISPOSITION", QmsProcedureReturnContract.ACTION);
     private static final Set<String> SOURCE_FIELDS =
             Set.of(
                     "sourceTaskCode",
@@ -371,9 +372,7 @@ public class MesInspectionEventInboxService {
                             && j.isObject()
                             && j.path("schemaVersion").isInt()
                             && j.get("schemaVersion").intValue()
-                            == ("DISPOSITION".equals(j.path("eventType").textValue())
-                            ? 2
-                            : 1)
+                            == QmsProcedureReturnContract.schemaVersion(j.path("eventType").asText(""))
                             && "QMS".equals(text(j, "sourceSystem", false))
                             && "PROCEDURE".equals(text(j, "inspectionType", false))
                             && ACTIONS.contains(Objects.toString(text(j, "eventType", false), ""))
@@ -385,6 +384,10 @@ public class MesInspectionEventInboxService {
             if ("DISPOSITION".equals(j.path("eventType").textValue())) {
                 require(Integer.valueOf(1).equals(inbox.dispositionReady()), "请先安装并核验工序处置结构366");
                 com.kitex.mom.qms.dto.inspection.QmsProcedureDispositionContract.validateEvent(j);
+            }
+            if (QmsProcedureReturnContract.ACTION.equals(j.path("eventType").textValue())) {
+                require(Integer.valueOf(1).equals(inbox.dispositionReady()), "工序处置目录未就绪");
+                QmsProcedureReturnContract.validate(j);
             }
             var source = j.get("source");
             var fields = new HashSet<String>();

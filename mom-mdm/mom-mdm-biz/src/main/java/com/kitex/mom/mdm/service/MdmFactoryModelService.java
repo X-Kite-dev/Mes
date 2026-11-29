@@ -1,5 +1,6 @@
 package com.kitex.mom.mdm.service;
 
+import com.kitex.mom.mdm.dto.MdmReportRuleOption;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.IService;
 import com.kitex.common.core.util.R;
@@ -59,6 +60,18 @@ public interface MdmFactoryModelService extends IService<MdmFactoryModelEntity> 
      * @return 由真实工厂节点绑定归属的启用子节点
      */
     List<MdmFactoryModelTreeVO> getScopedNodesByType(String type, String factoryCode);
+
+    /**
+     * 返回当前用户有权读取的工厂内，车间、产线和工位均启用的实际生产位置。
+     * @param factoryCode 当前请求工厂
+     * @param stationCode 精确工位编码，空值查询当前工厂全部生产位置
+     * @return 工位及其完整生产位置，按产线和工位排序
+     */
+    List<MdmFactoryModelAncestorVO> dispatchStations(String factoryCode, String stationCode);
+
+    /** 搜索当前可读工厂的设备、工序或工位；精确模式用于保存前核对唯一编码。 */
+    List<MdmReportRuleOption> reportRuleOptions(String factoryCode, String kind, String keyword, boolean exact);
+
 
     /**
      * 根据类型获取节点列表（带缓存）

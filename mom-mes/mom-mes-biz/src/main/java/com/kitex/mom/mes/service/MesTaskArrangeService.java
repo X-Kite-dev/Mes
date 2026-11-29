@@ -8,6 +8,7 @@ import com.kitex.mom.mes.entity.MesChangeoverExecutionEntity;
 import com.kitex.mom.mes.entity.MesTaskArrangeEntity;
 import com.kitex.mom.mes.entity.MesTaskExecutionSegmentEntity;
 import com.kitex.mom.mes.entity.MesToolingExecutionEntity;
+import com.kitex.mom.mes.vo.MesDispatchAllocationVO.Worksite;
 import com.kitex.mom.tpm.dto.DeviceCheckTaskStartDto;
 import com.kitex.mom.tpm.dto.TpmDevicePauseReceipt;
 
@@ -75,14 +76,16 @@ public interface MesTaskArrangeService extends IService<MesTaskArrangeEntity> {
     IPage<MesRunningDispatchVO> runningCandidates(Page<MesTaskArrangeEntity> page,
             String shiftCode, String workshopCode, String worksiteCode, String keyword);
 
-    /**
-     * 获取正在加工任务的设备
-     *
-     * @return
-     */
+    /** 按当前作业者、车间、班次及实际接收工位查看设备，多份活动派工时返回可选原单。 */
     MesArrangeDeviceVO getCurrentDevice(String shiftCode, String workshopCode, String worksiteCode);
 
-    MesArrangeDeviceVO getRunningDevice(String shiftCode, String workshopCode, String worksiteCode);
+    /** 按班次、车间和实际接收工位查询设备，多份活动派工时返回候选。 */
+    default MesArrangeDeviceVO getRunningDevice(String shiftCode, String workshopCode, String worksiteCode) {
+        return getRunningDevice(shiftCode, workshopCode, worksiteCode, null);
+    }
+
+    /** 明确选择派工时，重新核对该派工仍属于当前工站，已离站或完工须重新选择。 */
+    MesArrangeDeviceVO getRunningDevice(String shiftCode, String workshopCode, String worksiteCode, Long arrangeId);
 
     /**
      * 获取bom信息
@@ -132,9 +135,24 @@ public interface MesTaskArrangeService extends IService<MesTaskArrangeEntity> {
      */
     void receive(Long id, String worksiteCode);
 
+    /**
+     * 由获派人员提交整套扫码编码，按原工艺节点、设备和冻结寿命用量复核后领用。
+     * @param dto 原派工主键和本次扫描的实物编码
+     */
     void checkInToolings(MesToolingCheckInDTO dto);
 
+    /**
+     * 核对当前工厂原派工的实物领用、使用及完工实扣记录。
+     * @param arrangeId 派工主键
+     * @return 按工装编码排序的执行明细，尚未领用时为空
+     */
     List<MesToolingExecutionEntity> listToolingExecutions(Long arrangeId);
+
+    /**
+     * 核对原派工已释放的固定用量，沿用原扣减或补记缺失流水。
+     * @param arrangeId 当前工厂内已实际完工的拆派任务主键
+     */
+    void reconcileFixedTooling(Long arrangeId);
 
     /**
      * 任务开工
@@ -142,6 +160,15 @@ public interface MesTaskArrangeService extends IService<MesTaskArrangeEntity> {
      * @param id
      */
     void start(Long id);
+
+    /** 工站开工或复工，锁内核对终端当前选择与原接收工位。 */
+    void startAtWorksite(Long id, String worksiteCode);
+
+    /**
+     * 从已按租户及工厂读取的原派工获取当前可执行工位，用于现场操作提示。
+     * 已接收的派工仅核其实际站，缺实际站或原位置失效时返回空列表。来源读取失败保留异常。
+     */
+    List<Worksite> executionWorksites(MesTaskArrangeEntity arrange);
 
     /**
      * 首次开工绑定协议内部入口；来源由领域服务完整核验。
@@ -165,11 +192,12 @@ public interface MesTaskArrangeService extends IService<MesTaskArrangeEntity> {
     void finish(Long id);
 
     /**
-     * 设备开机/换模
+     * 按当前工厂、工位和设备办理开机或完成已开始的换模。
      *
-     * @param dto
+     * @param dto 原派工或换型执行账，以及现场点检结果
+     * @return 本次办理结果。实际新增记录时返回记录主键，重复开机返回已在运行
      */
-    void deviceStart(DeviceCheckTaskStartDto dto);
+    MesDevicePowerReceipt deviceStart(DeviceCheckTaskStartDto dto);
 
     /**
      * 明确开始换型；实际组织/观察实名核对，已有活动账必须从只读入口恢复。

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.*;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.mom.qms.dto.inspection.InspectionProcedureSourceContract;
+import com.kitex.mom.qms.dto.inspection.QmsProcedureReturnContract;
 import com.kitex.mom.qms.entity.*;
 
 import java.nio.charset.StandardCharsets;
@@ -17,7 +18,7 @@ final class QmsInspectionEventDeliveryCodec {
                     .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                     .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final Set<String> ACTIONS =
-            Set.of("CREATE", "APPEND", "RESULT", "CANCELED", "EXEMPTION", "DISPOSITION");
+            Set.of("CREATE", "APPEND", "RESULT", "CANCELED", "EXEMPTION", "DISPOSITION", QmsProcedureReturnContract.ACTION);
 
     private QmsInspectionEventDeliveryCodec() {}
 
@@ -72,7 +73,7 @@ final class QmsInspectionEventDeliveryCodec {
                             && j.isObject()
                             && j.path("schemaVersion").isInt()
                             && j.get("schemaVersion").intValue()
-                                    == ("DISPOSITION".equals(e.getEventType()) ? 2 : 1)
+                                    == QmsProcedureReturnContract.schemaVersion(e.getEventType())
                             && "QMS".equals(j.path("sourceSystem").textValue())
                             && same(j, "eventId", e.getId())
                             && same(j, "tenantId", e.getTenantId())
@@ -100,8 +101,12 @@ final class QmsInspectionEventDeliveryCodec {
                             && !j.get("firstPassEligible").booleanValue()
                             && j.path("dataGaps").isArray(),
                     "普通检验原件头部与永久索引不一致");
-            if ("DISPOSITION".equals(e.getEventType()))
+            if (QmsProcedureReturnContract.ACTION.equals(e.getEventType())) {
+                QmsProcedureReturnContract.validate(j);
+            }
+            if ("DISPOSITION".equals(e.getEventType())) {
                 com.kitex.mom.qms.dto.inspection.QmsProcedureDispositionContract.validateEvent(j);
+            }
             return j;
         } catch (CheckedException ex) {
             throw ex;

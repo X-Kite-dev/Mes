@@ -25,9 +25,11 @@ import com.kitex.common.security.service.MomUser;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.common.seq.api.feign.RemoteSeqConfigService;
 import com.kitex.mom.mdm.entity.MdmMaterialEntity;
+import com.kitex.mom.mdm.enums.MaterialInboundAllocationMode;
 import com.kitex.mom.mdm.feign.RemoteBomService;
 import com.kitex.mom.mdm.feign.RemoteClassesService;
 import com.kitex.mom.mdm.feign.RemoteMaterialService;
+import com.kitex.mom.mes.support.MesInspectionLotQuantity;
 import com.kitex.mom.mes.batch.BatchGeneratorService;
 import com.kitex.mom.mes.dto.*;
 import com.kitex.mom.mes.entity.*;
@@ -35,6 +37,7 @@ import com.kitex.mom.mes.enums.*;
 import com.kitex.mom.mes.mapper.*;
 import com.kitex.mom.mes.service.*;
 import com.kitex.mom.mes.support.MesPatrolInterval;
+import com.kitex.mom.mes.support.MesQualityEvidenceSupport;
 import com.kitex.mom.mes.vo.MesTaskReportOmsVO;
 import com.kitex.mom.oms.dto.OmsOrderLifeCycleDTO;
 import com.kitex.mom.oms.enums.OrderLongStateEnum;
@@ -122,6 +125,7 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
     private final MesFormalPlanReceiptVerifier formalPlanReceiptVerifier;
     private final MesManualTaskService manualTasks;
     private final MesProductionOrderService productionOrderService;
+    private final MesTaskIssueRecoveryService issueRecoveryService;
     private final MesPlanCompletionOutboxService planCompletionOutbox;
 	private final MesTaskCommandGuard taskCommands;
 	private final BatchGeneratorService batchGeneratorService;
@@ -804,9 +808,10 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
 	}
 
     /**
-     * 根据生产计划生成生产工单
+     * 按正式计划创建工单并登记来源分配，同组织同请求重试时核对原工单。
      *
-     * @param receive
+     * @param receive 含工厂、永久请求号及冻结合同的下达指令
+     * @return 登记成功的工单号、原接单时间及重放标记
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -823,12 +828,12 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         }
         receive.setSourceRequestId(issueRequestId);
         receive.setSourceRequestFingerprint(issueFingerprint);
-        baseMapper.acquireApsBatchTransactionLock("PLAN_ISSUE:" + issueRequestId);
-        MesTaskEntity requestReplay = this.getOne(new LambdaQueryWrapper<MesTaskEntity>()
-                .eq(MesTaskEntity::getSourceRequestId, issueRequestId), false);
-        if (requestReplay != null) {
+        MesTaskEntity original = issueRecoveryService.lockAndFindOriginalTask(receive.getFactoryCode(), issueRequestId);
+        if (original != null) {
+            MesTaskEntity requestReplay = readVisiblePlanTask(original.getId(), receive);
             requireSamePlanIssue(requestReplay, receive);
-            return issueReceipt(requestReplay, true);
+            issueRecoveryService.requireOriginalBatchAllocations(requestReplay, receive.getApsBatchAllocations());
+            return MesTaskIssueRecoveryService.receiptFromStoredTask(requestReplay, true);
         }
         boolean apsBatch = StrUtil.isNotBlank(receive.getApsBatchNo());
         if (apsBatch) {
@@ -843,19 +848,14 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                     || CollUtil.isEmpty(receive.getApsBatchAllocations())) {
                 throw new CheckedException("APS批次数量和来源分配不能为空");
             }
-            baseMapper.acquireApsBatchTransactionLock(batchNo);
-            MesTaskEntity existing = this.getOne(new LambdaQueryWrapper<MesTaskEntity>()
-                    .eq(MesTaskEntity::getApsBatchNo, batchNo), false);
-            if (existing != null) {
-                if (!Objects.equals(existing.getApsBatchFingerprint(), receive.getApsBatchFingerprint())
-                        || !Objects.equals(existing.getApsTaskId(), receive.getApsTaskId())
-                        || !Objects.equals(existing.getApsBatchId(), receive.getApsBatchId())
-                        || !Objects.equals(existing.getApsBatchType(), receive.getApsBatchType().toUpperCase(Locale.ROOT))
-                        || !sameDecimal(existing.getNoticeNum(), receive.getNoticeNum())
-                        || !sameBatchAllocations(existing.getId(), receive.getApsBatchAllocations())) {
-                    throw new CheckedException("APS批次号已存在，但来源指纹或数量不一致");
-                }
-                return issueReceipt(existing, true);
+            if (!Objects.equals(1, baseMapper.acquireApsBatchTransactionLock(batchNo))) {
+                throw new CheckedException("未能锁定APS批次");
+            }
+            // 同租户的批次号唯一。到此已按原请求排除重放，不能按批次号认领另一张工单。
+            if (this.exists(new LambdaQueryWrapper<MesTaskEntity>()
+                    .eq(MesTaskEntity::getTenantId, TenantContextHolder.getTenantId())
+                    .eq(MesTaskEntity::getApsBatchNo, batchNo))) {
+                throw new CheckedException("APS批次已被其他接单请求占用，请核对原下达单");
             }
             Set<Long> issueIds = new HashSet<>();
             Set<Integer> allocationSeqs = new HashSet<>();
@@ -904,15 +904,38 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         saveTask.setBomId(engineering.source().getBomId());
         saveTask.setBomVersion(engineering.source().getBomVersion());
         saveTask.setBomSnapshot(engineering.bomSnapshot());
-        // 物料规格型号回填
-        if (StrUtil.isNotEmpty(saveTask.getMatCode()) && StrUtil.isEmpty(saveTask.getMatSpec())) {
-            MdmMaterialEntity mat = materialService.getDetails(saveTask.getMatCode()).getData();
-            if (Objects.nonNull(mat)) {
-                saveTask.setMatSpec(mat.getSpecificationModel());
+        // 直下与 APS 的正式计划接单都冻结物料口径。原请求重试已在上方取回原工单。
+        var response = materialService.getDetails(saveTask.getMatCode());
+        MdmMaterialEntity material = response == null ? null : response.getData();
+        if (response == null || !response.isOk() || material == null
+                || !Objects.equals(material.getTenantId(), TenantContextHolder.getTenantId())
+                || !Objects.equals(material.getFactoryCode(), receive.getFactoryCode())
+                || !Objects.equals(material.getMaterialCode(), saveTask.getMatCode())
+                || !Boolean.TRUE.equals(material.getStatus())) {
+            throw new CheckedException("计划接单未取得当前租户工厂的启用物料[" + saveTask.getMatCode() + "]，无法冻结分摊方式");
+        }
+        var mode = MaterialInboundAllocationMode.fromCode(material.getInboundAllocationMode());
+        if (apsBatch) {
+            for (var source : receive.getApsBatchAllocations()) {
+                mode.checkPlanSource(receive.getApsBatchNo(), saveTask.getMatCode(), source.getIssueNo(),
+                        source.getIssueQuantitySnapshot(), source.getAllocatedQuantity());
             }
+        } else {
+            mode.checkWorkOrderQuantity(receive.getNoticeNum());
+        }
+        saveTask.setInboundAllocationMode(mode.name());
+        if (StrUtil.isEmpty(saveTask.getMatSpec())) {
+            saveTask.setMatSpec(material.getSpecificationModel());
         }
         saveTask.setCode(remoteSeqConfigService.create("mes_task").getData());
         saveTask.setStatus(MesTaskStatusEnum.CREATE.name());
+        // 首次接单只有计划需求，车间尚未派工、报工或申请入库。初始数量须与新建的来源分配账一致。
+        saveTask.setPlannedNum(BigDecimal.ZERO);
+        saveTask.setAlreadyNoticeNum(BigDecimal.ZERO);
+        saveTask.setCompleteNum(BigDecimal.ZERO);
+        saveTask.setUnPassNum(BigDecimal.ZERO);
+        saveTask.setUnInStockNum(BigDecimal.ZERO);
+        saveTask.setInStockNum(BigDecimal.ZERO);
         if (!this.save(saveTask)) {
             throw new CheckedException("生产工单保存失败");
         }
@@ -940,7 +963,21 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                 allocationSeq++;
             }
         }
-        return issueReceipt(saveTask, false);
+        // 数据库决定接单时间的精度。首次回执也从原行取值，保证续办与首发返回同一时刻。
+        return MesTaskIssueRecoveryService.receiptFromStoredTask(readVisiblePlanTask(saveTask.getId(), receive), false);
+    }
+
+    /** 历史接收记录仅用于防重，当前调用方仍须按工单的数据权限读取接单凭证。 */
+    private MesTaskEntity readVisiblePlanTask(Long taskId, MesTaskReceiveDTO receive) {
+        MesTaskEntity task = baseMapper.selectOne(new LambdaQueryWrapper<MesTaskEntity>()
+                .eq(MesTaskEntity::getId, taskId)
+                .eq(MesTaskEntity::getTenantId, TenantContextHolder.getTenantId())
+                .eq(MesTaskEntity::getFactoryCode, receive.getFactoryCode())
+                .eq(MesTaskEntity::getSourceRequestId, receive.getSourceRequestId()));
+        if (task == null) {
+            throw new CheckedException("原接单工单已删除或当前不可见，请核对原下达单");
+        }
+        return task;
     }
 
     /**
@@ -951,6 +988,11 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                 || !Objects.equals(existing.getPlanNo(), incoming.getPlanNo())
                 || !Objects.equals(existing.getMatCode(), incoming.getMatCode())
                 || !Objects.equals(existing.getFactoryCode(), incoming.getFactoryCode())
+                || !Objects.equals(existing.getApsTaskId(), incoming.getApsTaskId())
+                || !Objects.equals(existing.getApsBatchId(), incoming.getApsBatchId())
+                || !Objects.equals(existing.getApsBatchNo(), incoming.getApsBatchNo())
+                || !StrUtil.equalsIgnoreCase(existing.getApsBatchType(), incoming.getApsBatchType())
+                || !Objects.equals(existing.getApsBatchFingerprint(), incoming.getApsBatchFingerprint())
                 || !Objects.equals(existing.getFormalPlanContractNo(), incoming.getFormalPlanContractNo())
                 || !Objects.equals(existing.getFormalPlanContractVersion(), incoming.getFormalPlanContractVersion())
                 || !Objects.equals(existing.getFormalPlanContractFingerprint(),
@@ -963,38 +1005,6 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                 || !sameDecimal(existing.getNoticeNum(), incoming.getNoticeNum())) {
             throw new CheckedException("生产计划下达请求号已使用，但载荷指纹或核心计划事实不一致");
         }
-    }
-
-    private MesTaskIssueReceiptDTO issueReceipt(MesTaskEntity task, boolean replayed) {
-        return new MesTaskIssueReceiptDTO()
-                .setRequestId(task.getSourceRequestId())
-                .setRequestFingerprint(task.getSourceRequestFingerprint())
-                .setTaskId(task.getId())
-                .setTaskCode(task.getCode())
-                .setPlanNo(task.getPlanNo())
-                .setAcceptedTime(task.getCreateTime() == null ? LocalDateTime.now() : task.getCreateTime())
-                .setReplayed(replayed);
-    }
-
-    private boolean sameBatchAllocations(Long mesTaskId, List<MesApsBatchAllocationDTO> incoming) {
-        List<MesApsBatchAllocationEntity> existing = apsBatchAllocationMapper.selectList(
-                new LambdaQueryWrapper<MesApsBatchAllocationEntity>()
-                        .eq(MesApsBatchAllocationEntity::getMesTaskId, mesTaskId));
-        if (incoming == null || existing.size() != incoming.size()) return false;
-        Map<Long, MesApsBatchAllocationEntity> byIssue = existing.stream().collect(Collectors.toMap(
-                MesApsBatchAllocationEntity::getIssueId, Function.identity()));
-        int ordinal = 1;
-        Set<Long> seenIssues = new HashSet<>();
-        for (MesApsBatchAllocationDTO source : incoming) {
-            MesApsBatchAllocationEntity saved = source == null ? null : byIssue.get(source.getIssueId());
-            Integer incomingSeq = source == null || source.getAllocationSeq() == null ? ordinal : source.getAllocationSeq();
-            if (saved == null || !seenIssues.add(source.getIssueId()) || !Objects.equals(saved.getIssueNo(), source.getIssueNo())
-                    || !Objects.equals(saved.getAllocationSeq(), incomingSeq)
-                    || !sameDecimal(saved.getIssueQuantitySnapshot(), source.getIssueQuantitySnapshot())
-                    || !sameDecimal(saved.getAllocatedQuantity(), source.getAllocatedQuantity())) return false;
-            ordinal++;
-        }
-        return true;
     }
 
     @Override
@@ -1058,6 +1068,11 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         if (!Objects.equals(source.getMatCode(), receive.getMatCode())) {
             throw new CheckedException("质量处置物料与原生产工单不一致");
         }
+        // 同物料返工沿用原工单计量口径。原号重投已在上方返回，不重新解释历史返工数量。
+        MaterialInboundAllocationMode reworkMode = MesBatchInboundAllocation.mode(source);
+        reworkMode.checkWorkOrderQuantity(receive.getNoticeNum());
+        // 这条 QMS 处置链须按原数量创建复检批，建单前核实数量能由复检接口精确接收。
+        MesInspectionLotQuantity.exact(receive.getNoticeNum());
 
         List<MdmProcessRouteWorkingDTO> sourceRoute;
         try {
@@ -1067,27 +1082,14 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
             throw new CheckedException("原生产工单工艺路线快照损坏，不能生成返工工单");
         }
         ReworkRouteSelection selection = selectReworkRoute(source, sourceRoute, receive);
-        MdmProcessRouteWorkingDTO reworkRoute = selection.route();
+        String reworkSnapshot = engineeringPackages.singleNodeReworkRoute(
+                source.getProcessRouteSnapshot(), selection.route());
+        MdmProcessRouteWorkingDTO reworkRoute = engineeringPackages.executionRoutes(
+                reworkSnapshot, source.getTenantId().toString(), source.getFactoryCode()).get(0);
         String processCode = StrUtil.blankToDefault(reworkRoute.getProcessCode(), reworkRoute.getRouteCode());
-        reworkRoute.setPreRouteCode(new String[0]);
-        reworkRoute.setNextRouteCode(new String[0]);
-        // 新返工图是独立的单节点图，两套关系必须同时裁剪；已批准的历史图不在下达时修写。
-        reworkRoute.setPreRouteNodeCodes(new String[0]);
-        reworkRoute.setNextRouteNodeCodes(new String[0]);
-        reworkRoute.setOrderNum(1);
-        reworkRoute.setRouteOrder(1);
-        reworkRoute.setLastRoute(Boolean.TRUE);
-        reworkRoute.setOverlapEnabled(Boolean.FALSE);
-        reworkRoute.setTransferBatchQuantity(null);
-        // 正式返工是QMS批准的独立工单，原正常路线的前序时间规则不能在缺少跨工单来源证据时移植。
-        reworkRoute.setTimeCheck(Boolean.FALSE);
-        reworkRoute.setTimeVal(null);
-        reworkRoute.setTimingRulesJson(null);
-        reworkRoute.setNodeTimingRulesJson(null);
-        // 返工完成后由返工协调单生成独立复检，避免普通首/中/末检规则提前把返工工序锁死。
-        reworkRoute.setIsInspection("0");
 
         MesTaskEntity rework = new MesTaskEntity();
+        // QMS 返工有独立的处置请求号。原接单回执和合同分配只属于来源工单，按 sourceTaskCode 追溯。
         BeanUtil.copyProperties(
                 source,
                 rework,
@@ -1095,6 +1097,16 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                 "code",
                 "status",
                 "planNo",
+                "sourceRequestId",
+                "sourceRequestFingerprint",
+                "formalPlanContractId",
+                "formalPlanContractNo",
+                "formalPlanContractVersion",
+                "formalPlanContractFingerprint",
+                "formalPlanAllocationSnapshot",
+                "formalPlanAllocationVersion",
+                "sourcePlanNo",
+                "sourcePlanVersion",
                 "materialReservationSnapshot",
                 "apsOperationSnapshot",
                 "createBy",
@@ -1136,7 +1148,7 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         rework.setReinspectionMessage("返工尚未完工");
         rework.setReworkQualifiedNum(BigDecimal.ZERO);
         rework.setReworkRejectedNum(BigDecimal.ZERO);
-        rework.setProcessRouteSnapshot(JSONUtil.toJsonStr(List.of(reworkRoute)));
+        rework.setProcessRouteSnapshot(reworkSnapshot);
         if (StrUtil.isNotBlank(selection.routeNodeCode())) {
             // 返工创建就核原节点正式SOP证据，不让用户完成方案复核后才在下达时发现来源不可用。
             sopFreezeService.validateReworkSnapshot(rework, List.of(reworkRoute));
@@ -1153,6 +1165,7 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         rework.setApsTaskId(null);
         rework.setApsBatchId(null);
         rework.setApsBatchNo(null);
+        rework.setInboundAllocationMode(reworkMode.name());
         rework.setApsBatchType(null);
         rework.setApsBatchFingerprint(null);
         rework.setPlanNo(null);
@@ -1319,6 +1332,11 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         if (!Objects.equals(task.getReinspectionTaskId(), result.getQmsTaskId())) {
             throw new CheckedException("复检任务与MES返工工单登记不一致");
         }
+        // 工序检和成品检分别存表。已登记类型的返工单须同时匹配类型和任务号，避免同号串单。
+        if (StrUtil.isNotBlank(task.getSourceInspectionType())
+                && !Objects.equals(task.getSourceInspectionType(), result.getInspectionType())) {
+            throw new CheckedException("复检类型与MES返工工单登记不一致");
+        }
         MesProduceTaskEntity finalTask = produceTaskService.getOne(new LambdaQueryWrapper<MesProduceTaskEntity>()
                 .eq(MesProduceTaskEntity::getTenantId, tenant)
                 .eq(MesProduceTaskEntity::getFactoryCode, factory)
@@ -1361,16 +1379,12 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         BigDecimal rejectedDelta = newRejected.subtract(oldRejected);
         boolean hasSourcePlan = sourceTask.getPlanNo() != null || sourceTask.getApsBatchNo() != null;
         if (hasSourcePlan && qualifiedDelta.signum() > 0) {
-            sourceQuantityService.record(sourceTask,
-                    "REWORK-QUALIFIED:" + task.getReworkRequestId() + ":" + newQualified.stripTrailingZeros().toPlainString(),
-                    MesSourceQuantityKind.REWORK_QUALIFIED, qualifiedDelta, String.valueOf(result.getQmsTaskId()),
-                    "返工工单【" + task.getCode() + "】复检累计放行【" + newQualified + "】");
+            sourceQuantityService.recordReinspection(sourceTask, task, MesSourceQuantityKind.REWORK_QUALIFIED,
+                    qualifiedDelta, newQualified);
         }
         if (hasSourcePlan && rejectedDelta.signum() > 0) {
-            sourceQuantityService.record(sourceTask,
-                    "REWORK-REJECTED:" + task.getReworkRequestId() + ":" + newRejected.stripTrailingZeros().toPlainString(),
-                    MesSourceQuantityKind.REWORK_REJECTED, rejectedDelta, String.valueOf(result.getQmsTaskId()),
-                    "返工工单【" + task.getCode() + "】复检累计拒绝【" + newRejected + "】");
+            sourceQuantityService.recordReinspection(sourceTask, task, MesSourceQuantityKind.REWORK_REJECTED,
+                    rejectedDelta, newRejected);
         }
         String status;
         if (Objects.requireNonNullElse(quantity.getPendingQuantity(), BigDecimal.ZERO).signum() > 0) {
@@ -1616,6 +1630,10 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
 		if (!MesTaskStatusEnum.CREATE.name().equals(mesTask.getStatus())) {
 			throw new CheckedException("生产工单已下达或状态已变化，禁止重复下达");
 		}
+		if (MesManualTaskService.owns(mesTask) || "REWORK".equals(mesTask.getResourceType())) {
+			// 手工工单按建单时口径，返工按创建返工单时继承的口径。下达均读取本单冻结值。
+			MesBatchInboundAllocation.mode(mesTask).checkWorkOrderQuantity(mesTask.getNoticeNum());
+		}
 		// 批次规则只能在草稿维护；首次下达前核实际生成器，避免冻结成无法派工的工单。
 		if (batchGeneratorService.getBatchGenerator(mesTask.getBatchRuleCode()) == null) {
 			throw new CheckedException("请先在编辑工单中选择有效的批次类型并保存，再下达");
@@ -1633,7 +1651,8 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
 		}
 		// 根据工艺路线保存生产工序任务表
 		List<MdmProcessRouteWorkingDTO> routeList = engineering == null
-				? JSONUtil.toList(mesTask.getProcessRouteSnapshot(), MdmProcessRouteWorkingDTO.class)
+				? engineeringPackages.executionRoutes(
+						mesTask.getProcessRouteSnapshot(), mesTask.getTenantId().toString(), mesTask.getFactoryCode())
 				: engineeringPackages.executionRoutes(engineering);
 		normalizeRouteGraph(routeList);
 		if (engineering != null) {
@@ -2021,6 +2040,7 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
             return;
         }
         MesQualityGateSourceEvidence.scope();
+        MesInspectionLotQuantity.exact(task.getNoticeNum());
         MesInspectionRuleEntity rule = inspectionRuleService.getRuleByMatCode(task.getMatCode());
         if (rule == null || !Objects.equals(rule.getTenantId(), task.getTenantId())
                 || !Objects.equals(rule.getFactoryCode(), task.getFactoryCode())
@@ -2353,11 +2373,13 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         if (requestId.length() > 64) throw new CheckedException("入库幂等号长度不能超过64");
         String fingerprint = inWmsFingerprint(mesTaskInWmsDTO);
         taskInWmsReceiptMapper.lockRequest(requestId);
+        boolean outboundStarted = false;
         if (isInWmsV2(mesTaskInWmsDTO)) {
             MesTaskInWmsCommandEntity original = taskInWmsCommands.original(mesTaskInWmsDTO);
             if (original == null || "CANCELLED_BEFORE_DISPATCH".equals(original.getStatus())) {
                 throw new CheckedException("原入库命令未登记或已经结束，禁止执行");
             }
+            outboundStarted = "OUTBOUND_STARTED".equals(original.getStatus());
         }
         MesTaskInWmsReceiptEntity existing = taskInWmsReceiptMapper.permanentRequest(
                 com.kitex.common.data.tenant.TenantContextHolder.getTenantId(), requestId);
@@ -2377,10 +2399,9 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         if (StrUtil.isNotBlank(initial.getApsBatchNo())) {
             baseMapper.acquireApsBatchTransactionLock(initial.getApsBatchNo());
         }
-        MesTaskEntity mesTask = Optional.ofNullable(this.getOne(new LambdaQueryWrapper<MesTaskEntity>()
-                        .eq(MesTaskEntity::getId, mesTaskInWmsDTO.getId())
-                        .eq(MesTaskEntity::getFactoryCode, actualFactory).last("FOR UPDATE"), false))
-                .orElseThrow(() -> new CheckedException("工单查询失败"));
+        // 历史回执已在上方回读。新入库须与放行退回先争同一工单互斥，保全期间不能再向仓库发单。
+        MesTaskEntity mesTask = taskCommands.lock(mesTaskInWmsDTO.getId());
+        MesBatchInboundAllocation.mode(mesTask).checkQuantity(mesTaskInWmsDTO.getInWmsNum());
         // 处理待入库数量
         BigDecimal unInStockNum = Optional.ofNullable(mesTask.getUnInStockNum()).orElseThrow(() -> new CheckedException("待入库数量不存在"));
         // 检查入库数量是否超过待入库数量
@@ -2391,18 +2412,29 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                 mesTask, mesTaskInWmsDTO.getInWmsNum(), true);
         String actualSourceFingerprint = inWmsAllocationFingerprint(
                 mesTask, mesTaskInWmsDTO.getInWmsNum(), reportAllocations);
-        if (!Objects.equals(expectedSourceFingerprint, actualSourceFingerprint)) {
-            throw new CheckedException("入库来源在核验后已变化，请重新核验末工序报工来源");
+        boolean verifyExistingNotice = !Objects.equals(expectedSourceFingerprint, actualSourceFingerprint);
+        if (verifyExistingNotice) {
+            if (isInWmsV2(mesTaskInWmsDTO) && !outboundStarted) {
+                throw new CheckedException("入库来源在核验后已变化，请重新核验末工序报工来源");
+            }
+            // 升级前已经开始发送的原命令可沿原号续发。来源经过纠正、占用或无法证明原选择时，只确认仓库已有原单。
+            verifyExistingNotice = !outboundStarted || !matchesLegacyOutboundOffer(
+                    mesTask, mesTaskInWmsDTO.getInWmsNum(), reportAllocations, expectedSourceFingerprint);
         }
-        // 更新待入库数量和已入库数量
+        // 先在工单锁内核对原来源并冻结本次份额，避免来源缺失或数量异常时仓库已生成通知。
+        var planAllocations = batchAllocations(mesTask, true);
+        List<BigDecimal> planAdditions = List.of();
+        String planShares = null;
+        if (!planAllocations.isEmpty()) {
+            planAdditions = MesBatchInboundShares.additions(mesTask, planAllocations, mesTaskInWmsDTO.getInWmsNum());
+            planShares = MesBatchInboundShares.freeze(mesTask, planAllocations, planAdditions);
+        }
         mesTask.setUnInStockNum(unInStockNum.subtract(mesTaskInWmsDTO.getInWmsNum()));
-        mesTask.setInStockNum(Optional.ofNullable(mesTask.getInStockNum()).orElse(BigDecimal.ZERO).add(mesTaskInWmsDTO.getInWmsNum()));
-
-        // 推送仓库
-        this.wmsProductInNotice(mesTask, mesTaskInWmsDTO, reportAllocations);
-        // 推送生产计划模块
-        if (StrUtil.isNotBlank(mesTask.getPlanNo())) {
-            planMesFinishUpdate(mesTask, mesTaskInWmsDTO);
+        mesTask.setInStockNum(Objects.requireNonNullElse(mesTask.getInStockNum(), BigDecimal.ZERO)
+                .add(mesTaskInWmsDTO.getInWmsNum()));
+        this.wmsProductInNotice(mesTask, mesTaskInWmsDTO, reportAllocations, verifyExistingNotice);
+        if (StrUtil.isNotBlank(mesTask.getPlanNo()) || !planAllocations.isEmpty()) {
+            planMesFinishUpdate(mesTask, mesTaskInWmsDTO, planAllocations, planAdditions);
         }
         // 更新工单信息
         boolean updated = this.updateById(mesTask);
@@ -2414,7 +2446,8 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
             MesTaskInWmsReceiptEntity receipt = new MesTaskInWmsReceiptEntity()
                     .setRequestId(requestId).setRequestFingerprint(inWmsFingerprint(mesTaskInWmsDTO))
                     .setMesTaskId(mesTask.getId()).setMesTaskCode(mesTask.getCode())
-                    .setApsBatchNo(mesTask.getApsBatchNo()).setWarehouseCode(mesTaskInWmsDTO.getWarehouseCode())
+                    .setApsBatchNo(mesTask.getApsBatchNo()).setApsPlanShares(planShares)
+                    .setWarehouseCode(mesTaskInWmsDTO.getWarehouseCode())
                     .setInStockQuantity(mesTaskInWmsDTO.getInWmsNum()).setHandledTime(LocalDateTime.now())
                     .setFactoryCode(mesTask.getFactoryCode());
             if (taskInWmsReceiptMapper.insert(receipt) != 1) {
@@ -2443,32 +2476,139 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
     }
 
     @Override
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public MesTaskInWmsSourceDTO previewInWmsSource(MesTaskInWmsDTO command) {
-        String actualFactory = factoryAccess.require("read");
         if (command == null || command.getId() == null || command.getInWmsNum() == null
                 || command.getInWmsNum().signum() <= 0) {
             throw new CheckedException("请选择生产工单并填写正数入库数量");
         }
         exactWmsInboundQuantity(command.getInWmsNum());
+        return previewInboundSource(command.getId(), command.getInWmsNum());
+    }
+
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MesTaskInWmsSourceDTO previewAvailableInWms(Long taskId) {
+        return previewInboundSource(taskId, null);
+    }
+
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MesReportInboundBalance reportInboundBalance(Long reportId) {
+        String factory = factoryAccess.require("read");
+        Long tenant = TenantContextHolder.getTenantId();
+        if (tenant == null || tenant <= 0 || reportId == null || reportId <= 0) {
+            throw new CheckedException("请选择当前工厂的原报工");
+        }
+        var report = mesTaskReportMapper.selectOne(new LambdaQueryWrapper<MesTaskReportEntity>()
+                .eq(MesTaskReportEntity::getTenantId, tenant)
+                .eq(MesTaskReportEntity::getFactoryCode, factory)
+                .eq(MesTaskReportEntity::getId, reportId));
+        if (report == null || !ReportStatusEnum.EFFECTIVE.name().equals(report.getStatus())) {
+            throw new CheckedException("当前工厂未找到这笔有效报工");
+        }
+        var task = taskCommands.readByCode(report.getTaskCode());
+        var rows = collectInboundReports(task, pendingInboundQuantity(task), false, reportId);
+        var source = rows.stream().filter(row -> reportId.equals(row.report().getId())).findFirst()
+                .orElseThrow(() -> new CheckedException("本笔报工未归属该工单的有效末工序派工"));
+        if (StrUtil.isBlank(report.getReportUnit())) {
+            throw new CheckedException("原报工缺少数量单位，请核对报工原件");
+        }
+        var restriction = taskCommands.inboundPreviewRestriction(task);
+        if (restriction == null && source.quantity().signum() > 0) {
+            // 本笔可能只占整单的一部分。以整批实际分配核对质量来源、仓库精度和物料单位。
+            var offer = rows.stream().filter(row -> row.quantity().signum() > 0).toList();
+            verifyInboundOffer(task, offer, allocationTotal(offer));
+        }
+        return new MesReportInboundBalance(tenant.toString(), factory, task.getCode(), report.getArrangeCode(),
+                reportId.toString(), report.getReportUnit(), decimalText(source.eligible()), decimalText(source.allocated()),
+                decimalText(source.eligible().subtract(source.allocated())),
+                restriction == null ? decimalText(source.quantity()) : null, restriction);
+    }
+
+    private String decimalText(BigDecimal quantity) {
+        return quantity.stripTrailingZeros().toPlainString();
+    }
+
+    private BigDecimal pendingInboundQuantity(MesTaskEntity task) {
+        BigDecimal pending = task.getUnInStockNum();
+        if (pending == null || pending.signum() < 0) {
+            throw new CheckedException("工单待入库数量缺失或为负，请先核对原工单");
+        }
+        return pending;
+    }
+
+    /** 工单预览与单笔核账共用整批正式来源、质量证据和仓库数量单位的校验。 */
+    private String verifyInboundOffer(MesTaskEntity task, List<InboundReportAllocation> allocations,
+                                      BigDecimal quantity) {
+        exactWmsInboundQuantity(quantity);
+        String unit = inboundReportUnit(task, allocations);
+        qualityReceiptEvidence(allocations);
+        return unit;
+    }
+
+    /** 未指定数量时以工单待入库量为上限，按正式 FIFO 顺序取已放行且尚未被其他申请占用的来源。 */
+    private MesTaskInWmsSourceDTO previewInboundSource(Long taskId, BigDecimal requested) {
+        String actualFactory = factoryAccess.require("read");
+        Long tenant = TenantContextHolder.getTenantId();
+        if (taskId == null || taskId <= 0 || tenant == null || tenant <= 0) {
+            throw new CheckedException("请选择当前租户与工厂的生产工单");
+        }
         MesTaskEntity task = Optional.ofNullable(this.getOne(new LambdaQueryWrapper<MesTaskEntity>()
-                        .eq(MesTaskEntity::getId, command.getId())
+                        .eq(MesTaskEntity::getId, taskId)
+                        .eq(MesTaskEntity::getTenantId, tenant)
                         .eq(MesTaskEntity::getFactoryCode, actualFactory), false))
                 .orElseThrow(() -> new CheckedException("当前实际工厂内不存在该生产工单"));
-        BigDecimal unInStock = Objects.requireNonNullElse(task.getUnInStockNum(), BigDecimal.ZERO);
-        if (command.getInWmsNum().compareTo(unInStock) > 0) {
+        taskCommands.requireInboundPreviewOpen(task);
+        BigDecimal unInStock = pendingInboundQuantity(task);
+        if (requested != null && requested.compareTo(unInStock) > 0) {
             throw new CheckedException("预览入库数量大于工单待入库数量");
         }
-        List<InboundReportAllocation> allocations = allocateInboundReports(task, command.getInWmsNum(), false);
-        String reportUnit = inboundReportUnit(task, allocations);
+        var mode = MesBatchInboundAllocation.mode(task);
+        if (requested != null) {
+            mode.checkQuantity(requested);
+        }
+        var allocations = requested == null ? collectInboundReports(task, unInStock, false, null)
+                : allocateInboundReports(task, requested, false);
+        BigDecimal quantity = requested == null ? allocationTotal(allocations) : requested;
+        if (requested == null && mode == MaterialInboundAllocationMode.WHOLE_IN_ORDER
+                && quantity.stripTrailingZeros().scale() > 0) {
+            // QMS 可分次放行，零头留在原报工，等累计足一件后再推荐申请。
+            quantity = quantity.setScale(0, RoundingMode.DOWN);
+            allocations = quantity.signum() == 0 ? List.of() : allocateInboundReports(task, quantity, false);
+        }
+        var preview = new MesTaskInWmsSourceDTO().setTenantId(tenant.toString()).setFactoryCode(actualFactory)
+                .setTaskId(task.getId()).setTaskCode(task.getCode())
+                .setInboundAllocationLabel(StrUtil.isBlank(task.getApsBatchNo()) ? null : mode.getLabel())
+                .setRequestQuantity(quantity).setPendingQuantityText(unInStock.stripTrailingZeros().toPlainString())
+                .setCurrentInStockQuantity(task.getInStockNum())
+                .setCurrentTrackedQuantity(Objects.requireNonNullElse(task.getInStockNum(), BigDecimal.ZERO));
+        if (allocations.isEmpty()) {
+            return preview.setLines(List.of());
+        }
+        String reportUnit = verifyInboundOffer(task, allocations, quantity);
         List<MesTaskInWmsSourceDTO.Line> lines = allocations.stream()
                 .map(this::toInWmsSourceLine).toList();
-        String evidence = inWmsAllocationFingerprint(task, command.getInWmsNum(), allocations);
-        return new MesTaskInWmsSourceDTO().setTaskId(task.getId()).setTaskCode(task.getCode())
-                .setRequestQuantity(command.getInWmsNum()).setReportUnit(reportUnit)
-                .setCurrentInStockQuantity(task.getInStockNum())
-                .setCurrentTrackedQuantity(Objects.requireNonNullElse(task.getInStockNum(), BigDecimal.ZERO))
-                .setEvidenceFingerprint(evidence).setLines(lines);
+        return preview.setReportUnit(reportUnit).setLines(lines).setPlanLines(previewInboundPlans(task, quantity))
+                .setEvidenceFingerprint(inWmsAllocationFingerprint(task, quantity, allocations));
+    }
+
+    /** 从同一只读快照预估本笔计划分摊，保留零份额行，方便车间核对整件的冻结顺序。 */
+    private List<MesTaskInWmsSourceDTO.PlanLine> previewInboundPlans(MesTaskEntity task, BigDecimal quantity) {
+        var plans = batchAllocations(task, false);
+        if (plans.isEmpty()) {
+            return List.of();
+        }
+        var additions = MesBatchInboundShares.additions(task, plans, quantity);
+        List<MesTaskInWmsSourceDTO.PlanLine> lines = new ArrayList<>(plans.size());
+        for (int i = 0; i < plans.size(); i++) {
+            var plan = plans.get(i);
+            lines.add(new MesTaskInWmsSourceDTO.PlanLine(plan.getAllocationSeq(), plan.getIssueNo(),
+                    decimalText(plan.getAllocatedQuantity()),
+                    decimalText(Objects.requireNonNullElse(plan.getInStockQuantity(), BigDecimal.ZERO)),
+                    decimalText(additions.get(i))));
+        }
+        return lines;
     }
 
     /**
@@ -2477,6 +2617,30 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
      */
     private List<InboundReportAllocation> allocateInboundReports(MesTaskEntity task, BigDecimal inboundQuantity,
                                                                  boolean lock) {
+        var allocations = collectInboundReports(task, inboundQuantity, lock, null);
+        if (allocationTotal(allocations).compareTo(inboundQuantity) != 0) {
+            throw new CheckedException("末工序有效且质量可用的未入库报工数量不足，禁止用工单汇总量猜测来源");
+        }
+        return allocations;
+    }
+
+    private BigDecimal allocationTotal(List<InboundReportAllocation> allocations) {
+        return allocations.stream().map(InboundReportAllocation::quantity).reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+
+    /** 核对全工单已有净占用，并按上限分配。只读查单笔时额外保留该行的零分配，方便追查已占满的报工。 */
+    private List<InboundReportAllocation> collectInboundReports(MesTaskEntity task, BigDecimal inboundQuantity,
+                                                               boolean lock, Long observedReportId) {
+        // 派工及净占用均按工单编码回查。历史同码单不能共用同一组报工来源。
+        var owners = this.list(new LambdaQueryWrapper<MesTaskEntity>()
+                .select(MesTaskEntity::getId)
+                .eq(MesTaskEntity::getTenantId, task.getTenantId())
+                .eq(MesTaskEntity::getFactoryCode, task.getFactoryCode())
+                .eq(MesTaskEntity::getCode, task.getCode())
+                .last("LIMIT 2"));
+        if (StrUtil.isBlank(task.getCode()) || owners.size() != 1 || !Objects.equals(owners.get(0).getId(), task.getId())) {
+            throw new CheckedException("当前组织工单编码未唯一对应本单，请核对成品入库来源");
+        }
         List<MesTaskInWmsReceiptDetailEntity> existingDetails =
                 inboundAllocationService.activeByTask(task.getCode(), task.getFactoryCode(), lock);
         BigDecimal trackedInbound = existingDetails.stream()
@@ -2489,6 +2653,7 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
 
         List<MesTaskArrangeEntity> finalArranges = mesTaskArrangeMapper.selectList(
                 new LambdaQueryWrapper<MesTaskArrangeEntity>()
+                        .eq(MesTaskArrangeEntity::getTenantId, task.getTenantId())
                         .eq(MesTaskArrangeEntity::getTaskCode, task.getCode())
                         .eq(MesTaskArrangeEntity::getFactoryCode, task.getFactoryCode())
                         .eq(MesTaskArrangeEntity::getLastRoute, true)
@@ -2507,6 +2672,7 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         }
         List<MesTaskReportEntity> reports = mesTaskReportMapper.selectList(
                 new LambdaQueryWrapper<MesTaskReportEntity>()
+                        .eq(MesTaskReportEntity::getTenantId, task.getTenantId())
                         .eq(MesTaskReportEntity::getTaskCode, task.getCode())
                         .eq(MesTaskReportEntity::getFactoryCode, task.getFactoryCode())
                         .in(MesTaskReportEntity::getArrangeCode, arrangeCodes)
@@ -2517,6 +2683,8 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         if (reports.size() > 5000) {
             throw new CheckedException("末工序有效报工超过5000条，禁止截断成品入库来源");
         }
+        Map<String, MesTaskArrangeEntity> arrangeByCode = finalArranges.stream()
+                .collect(Collectors.toMap(MesTaskArrangeEntity::getCode, Function.identity()));
         Map<Long, BigDecimal> allocatedByReport = existingDetails.stream()
                 .collect(Collectors.groupingBy(MesTaskInWmsReceiptDetailEntity::getReportId,
                         Collectors.reducing(BigDecimal.ZERO,
@@ -2525,24 +2693,44 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         BigDecimal remaining = inboundQuantity;
         List<InboundReportAllocation> result = new ArrayList<>();
         for (MesTaskReportEntity report : reports) {
-            BigDecimal eligible = QualityQuantityStatusEnum.NOT_REQUIRED.name().equals(report.getQualityQuantityStatus())
-                    ? Objects.requireNonNullElse(report.getReportNum(), BigDecimal.ZERO)
-                    : Objects.requireNonNullElse(report.getQualityReleasedNum(), BigDecimal.ZERO);
-            BigDecimal allocated = allocatedByReport.getOrDefault(report.getId(), BigDecimal.ZERO);
+            BigDecimal allocated = Objects.requireNonNullElse(allocatedByReport.remove(report.getId()), BigDecimal.ZERO);
+            // 本次分配已足额时仍须核对历史净占用，防止后段已纠正或重过站的来源被其他报工抵平。
+            boolean observed = report.getId().equals(observedReportId);
+            if (remaining.signum() == 0 && allocated.signum() == 0 && !observed) {
+                continue;
+            }
+            var arrange = arrangeByCode.get(report.getArrangeCode());
+            if (arrange == null || StrUtil.isBlank(arrange.getProduceTaskCode())
+                    || !arrange.getProduceTaskCode().equals(report.getProduceTaskCode())) {
+                throw new CheckedException("报工[" + report.getId() + "]与末工序派工的工序任务不一致");
+            }
+            BigDecimal eligible = inboundEligibleQuantity(report);
             if (allocated.signum() < 0 || allocated.compareTo(eligible) > 0) {
                 throw new CheckedException("报工[" + report.getId() + "]入库来源数量大于当前质量可入库数量，请先对账");
             }
             BigDecimal available = eligible.subtract(allocated);
-            if (available.signum() <= 0) continue;
             BigDecimal use = available.min(remaining);
-            if (use.signum() > 0) result.add(new InboundReportAllocation(report, use));
-            remaining = remaining.subtract(use);
-            if (remaining.signum() == 0) break;
+            if (use.signum() > 0 || observed) {
+                result.add(new InboundReportAllocation(report, use, eligible, allocated));
+                remaining = remaining.subtract(use);
+            }
         }
-        if (remaining.signum() > 0) {
-            throw new CheckedException("末工序有效且质量可用的未入库报工数量不足，禁止用工单汇总量猜测来源");
+        if (!allocatedByReport.isEmpty()) {
+            throw new CheckedException("工单已有入库净占用未对应有效末序报工，请先核对原入库回执及红冲明细");
         }
         return result;
+    }
+
+    /** 免检报工按纠正后的有效量取数，需检报工只采用已放行量，退回重过站没有新增产出。 */
+    private BigDecimal inboundEligibleQuantity(MesTaskReportEntity report) {
+        MesReportOutputBalance balance = MesReportOutputBalance.read(report);
+        if (balance.effective() == null) {
+            throw new CheckedException("报工[" + report.getId() + "]执行类型、原数量、有效量与纠正量未核平");
+        }
+        if (balance.released() == null) {
+            throw new CheckedException("报工[" + report.getId() + "]放行量与质量状态或有效数量不一致");
+        }
+        return balance.released();
     }
 
     /**
@@ -2588,21 +2776,49 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
     }
 
     /**
-     * 将用户看见的来源分配冻结为确定性指纹；提交事务在数据库锁内使用同一算法重算。
+     * 冻结本次选择的原报工、数量，以及用户核验时的工单待入库量和各报工余额。
+     * 提交时在工单锁内重算，即使本次申请件数相同，也能发现纠正或被其他申请占用。
      */
     private String inWmsAllocationFingerprint(MesTaskEntity task, BigDecimal quantity,
                                               List<InboundReportAllocation> allocations) {
-        StringBuilder evidence = new StringBuilder()
-                .append(task.getId()).append('|').append(task.getCode()).append('|')
-                .append(quantity.stripTrailingZeros().toPlainString());
+        StringBuilder evidence = new StringBuilder("MES_INBOUND_OFFER_V2|")
+                .append(inWmsSelectionFingerprint(task, quantity, allocations)).append('|')
+                .append(task.getUnInStockNum().stripTrailingZeros().toPlainString());
         for (InboundReportAllocation allocation : allocations) {
             MesTaskReportEntity report = allocation.report();
-            evidence.append('|').append(report.getId())
+            BigDecimal effective = Objects.requireNonNullElse(report.getEffectiveReportNum(), report.getReportNum());
+            evidence.append('|').append(effective.stripTrailingZeros().toPlainString())
+                    .append(':').append(allocation.eligible().stripTrailingZeros().toPlainString())
+                    .append(':').append(allocation.allocated().stripTrailingZeros().toPlainString());
+        }
+        return sha256(evidence.toString());
+    }
+
+    /** 保留升级前的来源选择算法；该指纹只证明原报工和分配份额，独立使用时不能证明核验余额。 */
+    private String inWmsSelectionFingerprint(MesTaskEntity task, BigDecimal quantity,
+                                             List<InboundReportAllocation> allocations) {
+        StringBuilder selection = new StringBuilder().append(task.getId()).append('|').append(task.getCode())
+                .append('|').append(quantity.stripTrailingZeros().toPlainString());
+        for (InboundReportAllocation allocation : allocations) {
+            MesTaskReportEntity report = allocation.report();
+            selection.append('|').append(report.getId())
                     .append(':').append(Objects.toString(report.getRequestId(), ""))
                     .append(':').append(inWmsReportSourceFingerprint(report))
                     .append(':').append(allocation.quantity().stripTrailingZeros().toPlainString());
         }
-        return sha256(evidence.toString());
+        return sha256(selection.toString());
+    }
+
+    /** 仅对已有发送记录的命令兼容旧核验凭证。所选报工已有纠正或入库占用时须由 WMS 核原单。 */
+    private boolean matchesLegacyOutboundOffer(MesTaskEntity task, BigDecimal quantity,
+                                               List<InboundReportAllocation> allocations, String expected) {
+        for (InboundReportAllocation allocation : allocations) {
+            BigDecimal corrected = allocation.report().getCorrectedReportNum();
+            if ((corrected != null && corrected.signum() != 0) || allocation.allocated().signum() != 0) {
+                return false;
+            }
+        }
+        return Objects.equals(expected, inWmsSelectionFingerprint(task, quantity, allocations));
     }
 
     private MesTaskInWmsSourceDTO.Line toInWmsSourceLine(InboundReportAllocation allocation) {
@@ -2610,6 +2826,8 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         return new MesTaskInWmsSourceDTO.Line().setReportId(report.getId())
                 .setReportRequestId(report.getRequestId()).setArrangeCode(report.getArrangeCode())
                 .setProduceTaskCode(report.getProduceTaskCode()).setQuantity(allocation.quantity())
+                .setQualityAvailableQuantity(allocation.eligible().toPlainString())
+                .setNetAllocatedQuantity(allocation.allocated().toPlainString())
                 .setQualityQuantityStatus(report.getQualityQuantityStatus())
                 .setQualityTaskIds(report.getQualityTaskIds())
                 .setQualityEvidenceFingerprint(report.getQualityEvidenceFingerprint())
@@ -2644,9 +2862,10 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
      *
      * @param task            工单信息
      * @param mesTaskInWmsDTO 入库信息
+     * @param verifyExistingNotice 仅允许确认已存在的原通知，用于处理发送结果未知且核验余额已变化的重试
      */
     private void wmsProductInNotice(MesTaskEntity task, MesTaskInWmsDTO mesTaskInWmsDTO,
-                                    List<InboundReportAllocation> reportAllocations) {
+                                    List<InboundReportAllocation> reportAllocations, boolean verifyExistingNotice) {
         String reportUnit = inboundReportUnit(task, reportAllocations);
         // 主表处理逻辑
         double inNum = exactWmsInboundQuantity(mesTaskInWmsDTO.getInWmsNum());
@@ -2684,6 +2903,14 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         inNoticeDetail.setSourceQualityEvidenceFingerprint(qualityEvidence.fingerprint());
         inNoticeDetail.setSourceQualityEvidenceSnapshot(qualityEvidence.snapshotJson());
         inNotice.setDetailList(Collections.singletonList(inNoticeDetail));
+        if (verifyExistingNotice) {
+            // 已发送后本地事务可能回滚。只有仓库按原号确认这份通知及逐报工明细时，才可接续原计划回写。
+            R<Boolean> original = inNoticeService.confirmOriginal(inNotice);
+            if (original == null || !original.isOk() || !Boolean.TRUE.equals(original.getData())) {
+                throw new CheckedException("入库核验已变化，仓库未确认匹配的原通知，请按原请求号核对");
+            }
+            return;
+        }
         if (isInWmsV2(mesTaskInWmsDTO)) {
             // 先独立提交；WMS超时、PLAN失败或MES回滚都不能抹去曾开始发送的事实。
             taskInWmsCommands.markOutbound(mesTaskInWmsDTO);
@@ -2704,19 +2931,11 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         List<Map<String, Object>> reportFacts = new ArrayList<>();
         for (InboundReportAllocation allocation : allocations) {
             MesTaskReportEntity report = allocation.report();
-            if (StrUtil.isBlank(report.getQualityEvidenceFingerprint())
-                    || report.getQualityEvidenceFingerprint().length() != 64
-                    || StrUtil.isBlank(report.getQualityEvidenceSnapshot())
-                    || StrUtil.isBlank(report.getQualityTaskIds())) {
-                throw new CheckedException("报工[" + report.getId()
-                        + "]缺少业务发生时冻结的QMS质量证据；历史报工禁止按当前任务猜测来源");
-            }
-            List<Long> reportTaskIds;
-            try {
-                reportTaskIds = JSONUtil.toList(report.getQualityTaskIds(), Long.class);
-            } catch (Exception exception) {
-                throw new CheckedException("报工[" + report.getId() + "]的QMS任务来源格式损坏");
-            }
+            // 只传递这一笔报工确实留存的任务。预览与发送在各自事务内核原文、指纹及独立清单。
+            List<Long> reportTaskIds = MesQualityEvidenceSupport.reportTasks(report).stream()
+                    .map(MesQualityEvidenceSupport.TaskReference::inspectionId)
+                    .distinct()
+                    .toList();
             if (!QualityQuantityStatusEnum.NOT_REQUIRED.name().equals(report.getQualityQuantityStatus())
                     && reportTaskIds.isEmpty()) {
                 throw new CheckedException("报工[" + report.getId()
@@ -2749,45 +2968,31 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
      *
      * @param task            生产工单
      * @param mesTaskInWmsDTO 入库信息
+     * @param allocations 仓库通知前已按冻结顺序锁定的 APS 来源行，普通工单为空
+     * @param additions 本次通知对各来源的入库增量，与永久回执保存的份额一致
      */
-    private void planMesFinishUpdate(MesTaskEntity task, MesTaskInWmsDTO mesTaskInWmsDTO) {
-        List<MesApsBatchAllocationEntity> allocations = batchAllocations(task, true);
+    private void planMesFinishUpdate(MesTaskEntity task, MesTaskInWmsDTO mesTaskInWmsDTO,
+                                     List<MesApsBatchAllocationEntity> allocations, List<BigDecimal> additions) {
         List<OmsOrderLifeCycleDTO> callbacks = new ArrayList<>();
         if (!allocations.isEmpty()) {
-            BigDecimal totalAllocated = allocations.stream().map(MesApsBatchAllocationEntity::getAllocatedQuantity)
-                    .reduce(BigDecimal.ZERO, BigDecimal::add);
-            BigDecimal oldTotal = allocations.stream().map(item -> Objects.requireNonNullElse(
-                    item.getInStockQuantity(), BigDecimal.ZERO)).reduce(BigDecimal.ZERO, BigDecimal::add);
-            BigDecimal newTotal = oldTotal.add(mesTaskInWmsDTO.getInWmsNum());
-            if (newTotal.compareTo(totalAllocated) > 0) {
-                throw new CheckedException("APS批次累计入库量超过来源计划分配总量");
-            }
-            BigDecimal assignedTarget = BigDecimal.ZERO;
             for (int index = 0; index < allocations.size(); index++) {
                 MesApsBatchAllocationEntity allocation = allocations.get(index);
-                BigDecimal target = index == allocations.size() - 1
-                        ? newTotal.subtract(assignedTarget)
-                        : newTotal.multiply(allocation.getAllocatedQuantity())
-                        .divide(totalAllocated, 8, RoundingMode.HALF_UP)
-                        .min(allocation.getAllocatedQuantity());
-                BigDecimal old = Objects.requireNonNullElse(allocation.getInStockQuantity(), BigDecimal.ZERO);
-                BigDecimal delta = target.subtract(old);
-                if (delta.signum() < 0) {
-                    throw new CheckedException("APS批次来源累计入库分摊发生倒退，拒绝回传");
+                BigDecimal delta = additions.get(index);
+                if (delta.signum() == 0) {
+                    continue;
                 }
-                assignedTarget = assignedTarget.add(target);
+                BigDecimal old = Objects.requireNonNullElse(allocation.getInStockQuantity(), BigDecimal.ZERO);
+                BigDecimal target = old.add(delta);
                 allocation.setInStockQuantity(target);
                 if (apsBatchAllocationMapper.updateById(allocation) != 1) {
                     throw new CheckedException("APS来源入库数量保存失败，请保留原入库请求号核对");
                 }
-                if (delta.signum() > 0) {
-                    callbacks.add(lifeCycleCallback(task, allocation.getIssueNo(), allocation.getIssueId(),
-                            "IN_WMS:" + mesTaskInWmsDTO.getRequestId(), null,
-                            OrderLongStateEnum.WAREHOUSE.getCode(), delta, null,
-                            String.format("APS批次【%s】MES工单【%s】本次向来源计划分摊入库【%s】，批次本次入库【%s】，仓库【%s/%s】，操作时间【%s】",
-                                    task.getApsBatchNo(), task.getCode(), delta, mesTaskInWmsDTO.getInWmsNum(),
-                                    mesTaskInWmsDTO.getWarehouseCode(), mesTaskInWmsDTO.getWarehouseName(), LocalDate.now())));
-                }
+                callbacks.add(lifeCycleCallback(task, allocation.getIssueNo(), allocation.getIssueId(),
+                        "IN_WMS:" + mesTaskInWmsDTO.getRequestId(), null,
+                        OrderLongStateEnum.WAREHOUSE.getCode(), delta, null,
+                        String.format("APS批次【%s】MES工单【%s】本次向来源计划分摊入库【%s】，批次本次入库【%s】，仓库【%s/%s】，操作时间【%s】",
+                                task.getApsBatchNo(), task.getCode(), delta, mesTaskInWmsDTO.getInWmsNum(),
+                                mesTaskInWmsDTO.getWarehouseCode(), mesTaskInWmsDTO.getWarehouseName(), LocalDate.now())));
             }
         } else {
             callbacks.add(lifeCycleCallback(task, task.getPlanNo(), null,
@@ -2817,8 +3022,11 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         if (lock) baseMapper.acquireApsBatchTransactionLock(task.getApsBatchNo());
         List<MesApsBatchAllocationEntity> result = apsBatchAllocationMapper.selectList(
                 new LambdaQueryWrapper<MesApsBatchAllocationEntity>()
+                        .eq(MesApsBatchAllocationEntity::getTenantId, task.getTenantId())
+                        .eq(MesApsBatchAllocationEntity::getFactoryCode, task.getFactoryCode())
                         .eq(MesApsBatchAllocationEntity::getMesTaskId, task.getId())
-                        .orderByAsc(MesApsBatchAllocationEntity::getAllocationSeq));
+                        .orderByAsc(MesApsBatchAllocationEntity::getAllocationSeq)
+                        .last(lock, "FOR UPDATE"));
         if (result.isEmpty()) throw new CheckedException("APS批次工单缺少来源分配账：" + task.getApsBatchNo());
         BigDecimal total = result.stream().map(MesApsBatchAllocationEntity::getAllocatedQuantity)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
@@ -2878,7 +3086,7 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                 command.getId().toString(), command.getWarehouseCode(),
                 command.getInWmsNum().stripTrailingZeros().toPlainString(),
                 receipt == null ? null : receipt.getId().toString(),
-                receipt == null ? null : StrUtil.blankToDefault(receipt.getReversalStatus(), "LEGACY_UNSPECIFIED"),
+                receipt == null ? null : receipt.inboundDisposition(),
                 original == null ? null : original.getId().toString(), original == null ? null : original.getStatus());
     }
 
@@ -2941,7 +3149,7 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         result.setProcessName(task.getRouteName());
         result.setLabelType(ProcedureLabelTypeEnum.FIRST.name());
         result.setStandardId(standard.getId());
-        result.setNum(Math.max(1, task.getNoticeNum().intValue()));
+        result.setNum(MesInspectionLotQuantity.exact(task.getNoticeNum()));
         result.setDeptCode(task.getWorkshopCode());
         result.setOrderNo(task.getTaskCode());
         if (InspectionMethodEnum.PENDING.name().equals(standard.getInspectionMethod())) {
@@ -3134,7 +3342,9 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                                         String routeNodeCode) {
     }
 
-    private record InboundReportAllocation(MesTaskReportEntity report, BigDecimal quantity) {
+    /** 同一末序报工的本次分配、质量可用总量和之前入库申请净占用，单位取自原报工。 */
+    private record InboundReportAllocation(MesTaskReportEntity report, BigDecimal quantity,
+                                           BigDecimal eligible, BigDecimal allocated) {
     }
 
     private record QualityReceiptEvidence(String taskIdsJson, String fingerprint, String snapshotJson) {
