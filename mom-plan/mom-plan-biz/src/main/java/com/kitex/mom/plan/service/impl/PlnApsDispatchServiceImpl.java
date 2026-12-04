@@ -4,6 +4,7 @@ import cn.hutool.core.util.IdUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kitex.common.core.exception.CheckedException;
@@ -12,6 +13,7 @@ import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.mdm.dto.MdmFactoryPlanningPolicyDTO;
 import com.kitex.mom.plan.dto.PlnApsCaseDTO;
 import com.kitex.mom.plan.dto.PlnApsMesDispatchDTO;
+import com.kitex.mom.plan.dto.PlnApsMesDispatchDTO.PlannedSource;
 import com.kitex.mom.plan.dto.PlnFormalPlanContractDTO;
 import com.kitex.mom.plan.entity.*;
 import com.kitex.mom.plan.mapper.*;
@@ -24,6 +26,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -124,27 +127,12 @@ public class PlnApsDispatchServiceImpl
             return toView(existing);
         }
 
-        List<PlnSchedulingTaskDetailEntity> details = taskDetailMapper.selectList(
-                new LambdaQueryWrapper<PlnSchedulingTaskDetailEntity>()
-                        .eq(PlnSchedulingTaskDetailEntity::getTaskId, selectedTaskId)
-                        .eq(PlnSchedulingTaskDetailEntity::getFactoryCode, apsCase.getFactoryCode())
-                        .orderByAsc(PlnSchedulingTaskDetailEntity::getIssueId));
+        var sources = releaseRows(tenantId, apsCase.getFactoryCode(), selectedTaskId);
+        var details = sources.details();
         require(!details.isEmpty(), "已发布APS候选没有可下达的生产计划");
-        List<PlnSchedulingOperationEntity> operations = operationMapper.selectList(
-                new LambdaQueryWrapper<PlnSchedulingOperationEntity>()
-                        .eq(PlnSchedulingOperationEntity::getTaskId, selectedTaskId)
-                        .eq(PlnSchedulingOperationEntity::getFactoryCode, apsCase.getFactoryCode())
-                        .orderByAsc(PlnSchedulingOperationEntity::getIssueId)
-                        .orderByAsc(PlnSchedulingOperationEntity::getOperationSeq)
-                        .orderByAsc(PlnSchedulingOperationEntity::getId));
-        List<PlnSchedulingBatchAllocationEntity> allocations = batchAllocationMapper.selectList(
-                new LambdaQueryWrapper<PlnSchedulingBatchAllocationEntity>()
-                        .eq(PlnSchedulingBatchAllocationEntity::getTaskId, selectedTaskId)
-                        .eq(PlnSchedulingBatchAllocationEntity::getFactoryCode, apsCase.getFactoryCode())
-                        .orderByAsc(PlnSchedulingBatchAllocationEntity::getBatchId)
-                        .orderByAsc(PlnSchedulingBatchAllocationEntity::getAllocationSeq));
-        List<PlnIssueEntity> sourceIssues = issueMapper.selectBatchIds(
-                details.stream().map(PlnSchedulingTaskDetailEntity::getIssueId).distinct().toList());
+        var operations = sources.operations();
+        var allocations = sources.allocations();
+        var sourceIssues = sources.issues();
         require(sourceIssues.size() == details.stream().map(PlnSchedulingTaskDetailEntity::getIssueId).distinct().count(),
                 "已发布APS候选的来源生产计划不完整");
         List<List<Long>> groups = dispatchGroups(details, allocations);
@@ -185,7 +173,8 @@ public class PlnApsDispatchServiceImpl
                     .setWorkshopName(workshopName).setOperationCount(issueOperations.size())
                     .setDispatchEvidenceFingerprint(dispatchEvidence(
                             groupIssues, groupDetails, issueOperations, groupAllocations))
-                    .setOperationEvidenceFingerprint(sha256(json(issueOperations))));
+                    .setOperationEvidenceFingerprint(sha256(json(issueOperations)))
+                    .setPlannedSources(freezeSources(groupDetails, groupIssues, groupAllocations)));
         }
         String requestId = "APS-MES-" + caseId + '-' + publicationFingerprint.substring(0, 16);
         PlnApsMesDispatchDTO.Envelope envelope = new PlnApsMesDispatchDTO.Envelope()
@@ -223,7 +212,7 @@ public class PlnApsDispatchServiceImpl
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public PlnApsMesDispatchDTO.DispatchView detail(Long caseId) {
         var origin = caseService.findCurrentDispatchOrigin(caseId);
-        return toView(originalRow(origin, false)).setPublishRequestId(origin.publishRequestId());
+        return originalView(originalRow(origin, false), origin);
     }
 
     /** {@inheritDoc} */
@@ -231,9 +220,233 @@ public class PlnApsDispatchServiceImpl
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public PlnApsMesDispatchDTO.OriginalDispatch readOriginal(String publishRequestId, Long outboxId) {
         var origin = caseService.findDispatchOrigin(publishRequestId, outboxId);
-        var view = toView(originalRow(origin, false)).setPublishRequestId(origin.publishRequestId());
+        var view = originalView(originalRow(origin, false), origin);
         return new PlnApsMesDispatchDTO.OriginalDispatch(origin, view);
     }
+
+    /** 原发布审批已消费时才读取原计划数量。回执正常但数量原件缺失时可继续查询原单。 */
+    private PlnApsMesDispatchDTO.DispatchView originalView(
+            PlnApsMesDispatchOutboxEntity row, PlnApsMesDispatchDTO.Origin origin) {
+        var view = toView(row).setPublishRequestId(origin.publishRequestId());
+        if (StrUtil.isNotBlank(origin.publishRequestId())) {
+            view.setPlannedSources(originalPlannedSources(row));
+        }
+        return view;
+    }
+
+    /** 源范围通过原下达行的租户、工厂和候选主键一次性读取。 */
+    private ReleaseRows releaseRows(Long tenant, String factory, Long selectedTaskId) {
+        var details = taskDetailMapper.selectList(new LambdaQueryWrapper<PlnSchedulingTaskDetailEntity>()
+                .eq(PlnSchedulingTaskDetailEntity::getTenantId, tenant)
+                .eq(PlnSchedulingTaskDetailEntity::getFactoryCode, factory)
+                .eq(PlnSchedulingTaskDetailEntity::getTaskId, selectedTaskId)
+                .orderByAsc(PlnSchedulingTaskDetailEntity::getIssueId));
+        if (details.isEmpty()) {
+            return new ReleaseRows(List.of(), List.of(), List.of(), List.of());
+        }
+        var operations = operationMapper.selectList(new LambdaQueryWrapper<PlnSchedulingOperationEntity>()
+                .eq(PlnSchedulingOperationEntity::getTenantId, tenant)
+                .eq(PlnSchedulingOperationEntity::getFactoryCode, factory)
+                .eq(PlnSchedulingOperationEntity::getTaskId, selectedTaskId)
+                .orderByAsc(PlnSchedulingOperationEntity::getIssueId)
+                .orderByAsc(PlnSchedulingOperationEntity::getOperationSeq)
+                .orderByAsc(PlnSchedulingOperationEntity::getId));
+        var allocations = batchAllocationMapper.selectList(new LambdaQueryWrapper<PlnSchedulingBatchAllocationEntity>()
+                .eq(PlnSchedulingBatchAllocationEntity::getTenantId, tenant)
+                .eq(PlnSchedulingBatchAllocationEntity::getFactoryCode, factory)
+                .eq(PlnSchedulingBatchAllocationEntity::getTaskId, selectedTaskId)
+                .orderByAsc(PlnSchedulingBatchAllocationEntity::getBatchId)
+                .orderByAsc(PlnSchedulingBatchAllocationEntity::getAllocationSeq));
+        var issues = issueMapper.selectList(new LambdaQueryWrapper<PlnIssueEntity>()
+                .eq(PlnIssueEntity::getTenantId, tenant)
+                .eq(PlnIssueEntity::getFactoryCode, factory)
+                .in(PlnIssueEntity::getId, details.stream().map(PlnSchedulingTaskDetailEntity::getIssueId).distinct().toList())
+                .orderByAsc(PlnIssueEntity::getId));
+        return new ReleaseRows(details, operations, allocations, issues);
+    }
+
+    /**
+     * 数量来自已锁定的原计划明细。拆合批核对同一计划的分配合计，普通无批次来源核原计划数量。
+     * 数量证据不足时省略比例依据，原下达单仍可按既有规则办理。
+     */
+    private List<PlannedSource> freezeSources(List<PlnSchedulingTaskDetailEntity> details, List<PlnIssueEntity> issues,
+                                              List<PlnSchedulingBatchAllocationEntity> allocations) {
+        if (details.isEmpty() || details.size() != issues.size()) {
+            return null;
+        }
+        Map<Long, PlnIssueEntity> originalIssues = new HashMap<>();
+        for (var issue : issues) {
+            if (issue.getId() == null || originalIssues.putIfAbsent(issue.getId(), issue) != null) {
+                return null;
+            }
+        }
+        Map<Long, BigDecimal> allocatedByIssue = new HashMap<>();
+        Set<List<String>> allocationSlots = new HashSet<>();
+        for (var allocation : allocations) {
+            var issue = originalIssues.get(allocation.getIssueId());
+            if (issue == null || allocation.getBatchId() == null || StrUtil.isBlank(allocation.getBatchNo())
+                    || allocation.getAllocationSeq() == null || allocation.getAllocationSeq() <= 0
+                    || !allocationSlots.add(List.of(allocation.getBatchId().toString(), allocation.getAllocationSeq().toString()))
+                    || !Objects.equals(issue.getIssueNo(), allocation.getIssueNo())
+                    || !Objects.equals(issue.getProductCode(), allocation.getProductCode())
+                    || !sameQuantity(issue.getNum(), allocation.getIssueQuantitySnapshot())
+                    || allocation.getAllocatedQuantity() == null || allocation.getAllocatedQuantity().signum() <= 0) {
+                return null;
+            }
+            allocatedByIssue.merge(allocation.getIssueId(), allocation.getAllocatedQuantity(), BigDecimal::add);
+        }
+        var result = new ArrayList<PlannedSource>();
+        for (var detail : details) {
+            var issue = originalIssues.remove(detail.getIssueId());
+            if (issue == null || !Boolean.TRUE.equals(detail.getLockStatus())
+                    || !Objects.equals(issue.getIssueNo(), detail.getIssueNo())
+                    || !Objects.equals(issue.getProductCode(), detail.getProductCode())
+                    || !sameQuantity(issue.getNum(), detail.getNum())
+                    || (!allocations.isEmpty() && !sameQuantity(detail.getNum(), allocatedByIssue.get(detail.getIssueId())))) {
+                return null;
+            }
+            result.add(new PlannedSource(text(detail.getIssueId()), detail.getIssueNo(), detail.getProductCode(),
+                    detail.getNum().stripTrailingZeros().toPlainString()));
+        }
+        return List.copyOf(result);
+    }
+
+    private static boolean sameQuantity(BigDecimal expected, BigDecimal actual) {
+        return expected != null && expected.signum() > 0 && actual != null && expected.compareTo(actual) == 0;
+    }
+
+    /** 同时核不可变载荷指纹、原单身份以及不重复的全部下达单元，缺项不展示跨单合计。 */
+    private List<PlannedSource> originalPlannedSources(PlnApsMesDispatchOutboxEntity row) {
+        var envelope = readReleaseEnvelope(row);
+        if (envelope == null) {
+            return null;
+        }
+        var items = envelope.getItems();
+        var seenIssues = new HashSet<String>();
+        var result = new ArrayList<PlannedSource>();
+        int frozenItemCount = 0;
+        for (var item : items) {
+            if (!validItem(item, seenIssues)) {
+                return null;
+            }
+            if (item.getPlannedSources() == null) {
+                continue;
+            }
+            frozenItemCount++;
+            if (!matchesItem(item, item.getPlannedSources())) {
+                return null;
+            }
+            result.addAll(item.getPlannedSources());
+        }
+        if (frozenItemCount == items.size()) {
+            return List.copyOf(result);
+        }
+        return frozenItemCount == 0 ? recoverReleaseSources(row, items) : null;
+    }
+
+    private PlnApsMesDispatchDTO.Envelope readReleaseEnvelope(PlnApsMesDispatchOutboxEntity row) {
+        String raw = row.getPayloadJson();
+        if (raw == null || !Objects.equals(sha256(raw), row.getRequestFingerprint())) {
+            return null;
+        }
+        Integer dispatched = row.getDispatchedCount();
+        Integer failed = row.getFailedCount();
+        if (dispatched == null || failed == null || dispatched < 0 || failed < 0) {
+            return null;
+        }
+        try {
+            PlnApsMesDispatchDTO.Envelope envelope = objectMapper.readerFor(PlnApsMesDispatchDTO.Envelope.class)
+                    .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION).readValue(raw);
+            return envelope != null && "PLAN_APS_MES_DISPATCH_V1".equals(envelope.getContractVersion())
+                    && Objects.equals(row.getRequestId(), envelope.getRequestId())
+                    && Objects.equals(row.getFactoryCode(), envelope.getFactoryCode())
+                    && Objects.equals(text(row.getCaseId()), envelope.getCaseId())
+                    && Objects.equals(text(row.getScenarioId()), envelope.getScenarioId())
+                    && Objects.equals(text(row.getSelectedTaskId()), envelope.getSelectedTaskId())
+                    && isFingerprint(envelope.getPublicationFingerprint())
+                    && Objects.equals(row.getPublicationFingerprint(), envelope.getPublicationFingerprint())
+                    && envelope.getItems() != null && !envelope.getItems().isEmpty()
+                    && envelope.getItems().size() == (long) dispatched + failed ? envelope : null;
+        } catch (IOException invalid) {
+            return null;
+        }
+    }
+
+    private static boolean validItem(PlnApsMesDispatchDTO.PlanItem item, Set<String> knownIssues) {
+        if (item == null || item.getIssueIds() == null || item.getIssueIds().isEmpty()
+                || item.getIssueNos() == null || item.getIssueNos().size() != item.getIssueIds().size()
+                || !Objects.equals(item.getIssueIds().get(0), item.getIssueId())
+                || !Objects.equals(item.getIssueNos().get(0), item.getIssueNo())
+                || StrUtil.isBlank(item.getProductCode()) || item.getOperationCount() == null || item.getOperationCount() <= 0
+                || !isFingerprint(item.getDispatchEvidenceFingerprint()) || !isFingerprint(item.getOperationEvidenceFingerprint())) {
+            return false;
+        }
+        for (int index = 0; index < item.getIssueIds().size(); index++) {
+            String id = item.getIssueIds().get(index);
+            if (id == null || !id.matches("[1-9][0-9]{0,18}") || !knownIssues.add(id)
+                    || StrUtil.isBlank(item.getIssueNos().get(index))) {
+                return false;
+            }
+        }
+        return Objects.equals(item.getDispatchKey(), String.join(",", item.getIssueIds()));
+    }
+
+    private static boolean matchesItem(PlnApsMesDispatchDTO.PlanItem item, List<PlannedSource> sources) {
+        if (sources == null || sources.size() != item.getIssueIds().size()) {
+            return false;
+        }
+        for (int index = 0; index < sources.size(); index++) {
+            var source = sources.get(index);
+            if (source == null || !Objects.equals(source.issueId(), item.getIssueIds().get(index))
+                    || !Objects.equals(source.issueNo(), item.getIssueNos().get(index))
+                    || !Objects.equals(source.productCode(), item.getProductCode())
+                    || source.quantity() == null || !source.quantity().matches("[0-9]+(?:\\.[0-9]+)?")
+                    || new BigDecimal(source.quantity()).signum() <= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 仅从仍能逐单元重算两个原冻结指纹的历史发布补读数量，不更新历史载荷。 */
+    private List<PlannedSource> recoverReleaseSources(PlnApsMesDispatchOutboxEntity row,
+                                                      List<PlnApsMesDispatchDTO.PlanItem> items) {
+        var rows = releaseRows(row.getTenantId(), row.getFactoryCode(), row.getSelectedTaskId());
+        if (rows.details().isEmpty() || rows.details().stream().anyMatch(detail -> detail.getIssueId() == null)
+                || rows.allocations().stream().anyMatch(allocation -> allocation.getIssueId() == null || allocation.getBatchId() == null)) {
+            return null;
+        }
+        var groups = dispatchGroups(rows.details(), rows.allocations()).stream()
+                .map(group -> group.stream().map(String::valueOf).toList()).toList();
+        if (!groups.equals(items.stream().map(PlnApsMesDispatchDTO.PlanItem::getIssueIds).toList())) {
+            return null;
+        }
+        var result = new ArrayList<PlannedSource>();
+        for (var item : items) {
+            var ids = new HashSet<>(item.getIssueIds());
+            var details = rows.details().stream().filter(detail -> ids.contains(text(detail.getIssueId()))).toList();
+            var operations = rows.operations().stream().filter(operation -> ids.contains(text(operation.getIssueId()))).toList();
+            var issues = rows.issues().stream().filter(issue -> ids.contains(text(issue.getId()))).toList();
+            var allocations = rows.allocations().stream().filter(allocation -> ids.contains(text(allocation.getIssueId()))).toList();
+            if (operations.size() != item.getOperationCount()
+                    || !item.getOperationEvidenceFingerprint().equals(sha256(json(operations)))
+                    || !item.getDispatchEvidenceFingerprint().equals(dispatchEvidence(issues, details, operations, allocations))) {
+                return null;
+            }
+            var plannedSources = freezeSources(details, issues, allocations);
+            if (!matchesItem(item, plannedSources)) {
+                return null;
+            }
+            result.addAll(plannedSources);
+        }
+        return List.copyOf(result);
+    }
+
+    /** 一次读取所选候选中的原计划、锁定工序及拆合批来源。 */
+    private record ReleaseRows(List<PlnSchedulingTaskDetailEntity> details,
+                               List<PlnSchedulingOperationEntity> operations,
+                               List<PlnSchedulingBatchAllocationEntity> allocations,
+                               List<PlnIssueEntity> issues) {}
 
     /** 与来源查询共用事务快照；人工重试还需持有原下达单行锁，避免与发送工作器并发改写。 */
     private PlnApsMesDispatchOutboxEntity originalRow(PlnApsMesDispatchDTO.Origin origin, boolean lock) {
@@ -341,6 +554,10 @@ public class PlnApsDispatchServiceImpl
                         && Objects.equals(dispatchEvidence(sourceIssues, details, operations, allocations),
                         item.getDispatchEvidenceFingerprint()),
                 "APS发布后的计划、批次或工序证据已变化，禁止按旧Outbox下达MES");
+        if (item.getPlannedSources() != null) {
+            require(Objects.equals(item.getPlannedSources(), freezeSources(details, sourceIssues, allocations)),
+                    "下达计划数量与原发布锁定来源不一致");
+        }
     }
 
     @Override

@@ -33,6 +33,7 @@
 			<if test="q.taskCode != null">AND source.task_code=#{q.taskCode}</if>
 			<if test="q.produceTaskCode != null">AND source.produce_task_code=#{q.produceTaskCode}</if>
 			<if test="q.arrangeCode != null">AND source.arrange_code=#{q.arrangeCode}</if>
+			<if test="q.arrangeId != null">AND source.arrange_id=CAST(#{q.arrangeId} AS bigint)</if>
 			<if test="q.identifier != null">
 				AND source.identifier=#{q.identifier} AND source.identifier_type=#{q.identifierType}
 			</if>
@@ -47,12 +48,13 @@
 		<if test="q.taskCode != null">AND a.task_code=#{q.taskCode}</if>
 		<if test="q.produceTaskCode != null">AND a.produce_task_code=#{q.produceTaskCode}</if>
 		<if test="q.arrangeCode != null">AND a.code=#{q.arrangeCode}</if>
+		<if test="q.arrangeId != null">AND a.id=CAST(#{q.arrangeId} AS bigint)</if>
 		<if test="q.workshopCode != null">AND a.workshop_code=#{q.workshopCode}</if>
 		<if test="q.shiftCode != null">AND a.shift_code=#{q.shiftCode}</if>
 	</sql>
-	<select id="segments" resultType="com.kitex.mom.mes.dto.MesProductionTimeDTO$Fact">
+	<sql id="segmentFacts">
 		SELECT 'RUN_SEGMENT' AS source_type,CAST(s.id AS varchar) AS source_id,
-			s.task_code,s.produce_task_code,s.arrange_code,a.workshop_code,a.shift_code,
+			s.task_code,s.produce_task_code,s.arrange_code,CAST(a.id AS varchar) AS arrange_id,a.workshop_code,a.shift_code,
 			s.device_code,CASE WHEN s.segment_type='RUN' THEN 'RUN' ELSE 'UNKNOWN' END AS kind,
 			s.start_time,s.end_time,s.status AS state,
 			CASE WHEN s.close_reason='LEGACY_GAP' THEN FALSE
@@ -63,28 +65,164 @@
 			AND a.task_code=s.task_code AND a.produce_task_code=s.produce_task_code
 			AND a.tenant_id=s.tenant_id AND a.factory_code=s.factory_code
 		WHERE s.tenant_id=#{tenant} AND s.factory_code=#{factory} AND s.del_flag='0'
+			<if test="excludePreparation">
+				AND NOT (s.segment_type='SETUP' AND EXISTS (
+					SELECT 1 FROM mom_mes.mes_labor_command_515 preparation
+					WHERE preparation.tenant_id=s.tenant_id AND preparation.factory_code=s.factory_code
+						AND preparation.arrange_id=s.arrange_id AND preparation.segment_id=s.id
+						AND preparation.action='BEGIN_SETUP'
+				))
+			</if>
 			AND (s.start_time &lt; #{q.endTime} OR s.start_time IS NULL)
 			AND (s.end_time &gt; #{q.startTime} OR s.end_time IS NULL OR s.end_time &lt; s.start_time
 				OR (s.end_time=s.start_time AND s.start_time &gt;= #{q.startTime}))
 			<if test="q.identifier != null">AND 1=0</if>
 			AND <include refid="arrangeScope"/>
 		ORDER BY s.id LIMIT #{limit}
+	</sql>
+	<select id="preparationLedgerExists" resultType="boolean">
+		SELECT to_regclass('mom_mes.mes_labor_command_515') IS NOT NULL
 	</select>
-	<select id="labor" resultType="com.kitex.mom.mes.dto.MesProductionTimeDTO$Fact">
+	<select id="segments" resultType="com.kitex.mom.mes.dto.MesProductionTimeDTO$Fact">
+		<bind name="excludePreparation" value="false"/>
+		<include refid="segmentFacts"/>
+	</select>
+	<select id="segmentsWithPreparationLedger" resultType="com.kitex.mom.mes.dto.MesProductionTimeDTO$Fact">
+		<bind name="excludePreparation" value="true"/>
+		<include refid="segmentFacts"/>
+	</select>
+	<sql id="declaredPreparationLabor">
+		(COALESCE(jsonb_extract_path_text(CAST(l.source_json AS jsonb),'segmentType'),'RUN')='SETUP')
+	</sql>
+	<sql id="verifiedPreparationLabor">
+		EXISTS (
+			SELECT 1 FROM mom_mes.mes_task_execution_segment s
+			WHERE (s.id,s.tenant_id,s.factory_code,s.arrange_id,s.task_code,s.produce_task_code)
+				= (l.segment_id,l.tenant_id,l.factory_code,l.arrange_id,l.task_code,l.produce_task_code)
+				AND s.start_time &lt;= l.labor_start AND s.end_time &gt;= l.labor_end
+				AND mom_mes.labor_setup_eligible_515(s.id)
+		)
+	</sql>
+	<sql id="laborFacts">
 		SELECT 'APPROVED_LABOR' AS source_type,CAST(l.id AS varchar) AS source_id,
-			l.task_code,l.produce_task_code,l.arrange_code,a.workshop_code,a.shift_code,
-			l.worker_code,'LABOR' AS kind,l.labor_start AS start_time,l.labor_end AS end_time,
-			l.status AS state,TRUE AS eligible,l.reason
+			l.task_code,l.produce_task_code,l.arrange_code,CAST(a.id AS varchar) AS arrange_id,a.workshop_code,a.shift_code,
+			l.worker_code,CAST(l.worker_id AS varchar) AS worker_id,
+			<choose>
+				<when test="onlyPreparation">'SETUP_LABOR'</when>
+				<otherwise>'LABOR'</otherwise>
+			</choose> AS kind,l.labor_start AS start_time,l.labor_end AS end_time,l.status AS state,
+			<choose>
+				<when test="onlyPreparation"><include refid="verifiedPreparationLabor"/></when>
+				<otherwise>TRUE</otherwise>
+			</choose> AS eligible,l.reason
 		FROM mom_mes.mes_labor_entry l
 		JOIN mom_mes.mes_task_arrange a ON a.id=l.arrange_id AND a.code=l.arrange_code
 			AND a.task_code=l.task_code AND a.produce_task_code=l.produce_task_code
 			AND a.tenant_id=l.tenant_id AND a.factory_code=l.factory_code
 		WHERE l.tenant_id=#{tenant} AND l.factory_code=#{factory} AND l.del_flag='0'
 			AND l.status IN ('APPROVED','VOID_PENDING')
+			<choose>
+				<when test="onlyPreparation">AND <include refid="declaredPreparationLabor"/></when>
+				<when test="excludePreparation">AND NOT <include refid="declaredPreparationLabor"/></when>
+			</choose>
 			AND l.labor_start &lt; #{q.endTime} AND l.labor_end &gt; #{q.startTime}
 			<if test="q.identifier != null">AND 1=0</if>
 			AND <include refid="arrangeScope"/>
 		ORDER BY l.id LIMIT #{limit}
+	</sql>
+	<select id="labor" resultType="com.kitex.mom.mes.dto.MesProductionTimeDTO$Fact">
+		<bind name="excludePreparation" value="false"/>
+		<bind name="onlyPreparation" value="false"/>
+		<include refid="laborFacts"/>
+	</select>
+	<select id="processingLabor" resultType="com.kitex.mom.mes.dto.MesProductionTimeDTO$Fact">
+		<bind name="excludePreparation" value="true"/>
+		<bind name="onlyPreparation" value="false"/>
+		<include refid="laborFacts"/>
+	</select>
+	<select id="preparationLabor" resultType="com.kitex.mom.mes.dto.MesProductionTimeDTO$Fact">
+		<bind name="excludePreparation" value="false"/>
+		<bind name="onlyPreparation" value="true"/>
+		<include refid="laborFacts"/>
+	</select>
+	<!-- 旧异常起止保留可诊断范围。有效原申报仍按左闭右开的统计窗求交。 -->
+	<sql id="personLaborRange">
+		l.tenant_id=#{tenant} AND l.factory_code=#{factory} AND l.del_flag='0'
+		AND (l.labor_start &lt; #{q.endTime} OR l.labor_start IS NULL)
+		AND (l.labor_end &gt; #{q.startTime} OR l.labor_end IS NULL
+			OR (l.labor_end &lt;= l.labor_start AND l.labor_start &gt;= #{q.startTime}))
+	</sql>
+	<sql id="personLaborArrangeIdentity">
+		a.id=l.arrange_id AND a.code=l.arrange_code AND a.task_code=l.task_code
+		AND a.produce_task_code=l.produce_task_code AND a.tenant_id=l.tenant_id AND a.factory_code=l.factory_code
+	</sql>
+	<!-- 审核报表对正式批准数同时核原作业段、本人资格、批准回执及当前状态回执。 -->
+	<sql id="personLaborApproval">
+		EXISTS (
+			SELECT 1 FROM mom_mes.mes_labor_operation approved
+			WHERE approved.tenant_id=l.tenant_id AND approved.factory_code=l.factory_code
+				AND approved.entry_id=l.id AND approved.del_flag='0'
+				AND approved.action='APPROVE' AND approved.after_status='APPROVED'
+				AND approved.operator_id &lt;&gt; l.worker_id AND approved.observed_fingerprint=l.source_fingerprint
+		) AND l.source_fingerprint=encode(sha256(convert_to(l.source_json,'UTF8')),'hex')
+		AND (
+			SELECT current_operation.after_status FROM mom_mes.mes_labor_operation current_operation
+			WHERE current_operation.tenant_id=l.tenant_id AND current_operation.factory_code=l.factory_code
+				AND current_operation.entry_id=l.id AND current_operation.del_flag='0'
+			ORDER BY current_operation.id DESC LIMIT 1
+		)=l.status
+	</sql>
+	<sql id="personLaborWindow">
+		l.labor_start IS NOT NULL AND l.labor_end IS NOT NULL AND l.labor_end &gt; l.labor_start
+		AND date_trunc('second',l.labor_start)=l.labor_start AND date_trunc('second',l.labor_end)=l.labor_end
+		AND l.duration_seconds BETWEEN 1 AND 86400 AND l.duration_seconds=extract(epoch FROM l.labor_end-l.labor_start)
+		AND s.status='CLOSED' AND s.sample_eligible=TRUE AND s.close_reason IS DISTINCT FROM 'LEGACY_GAP'
+		AND s.start_time IS NOT NULL AND s.end_time IS NOT NULL AND s.end_time &gt; s.start_time
+		AND s.duration_seconds &gt; 0 AND s.duration_seconds=floor(extract(epoch FROM s.end_time-s.start_time))
+		AND s.start_time &lt;= l.labor_start AND s.end_time &gt;= l.labor_end
+		AND s.process_code IS NOT DISTINCT FROM a.route_code AND s.material_code IS NOT DISTINCT FROM a.mat_code
+		AND EXISTS (SELECT 1 FROM unnest(string_to_array(s.worker_codes,',')) AS member(code)
+			WHERE trim(member.code)=l.worker_code)
+	</sql>
+	<select id="personLabor" resultType="com.kitex.mom.mes.dto.MesProductionTimeDTO$Fact">
+		SELECT 'LABOR_ENTRY' AS source_type, CAST(l.id AS varchar) AS source_id,
+			l.task_code, l.produce_task_code, l.arrange_code, CAST(a.id AS varchar) AS arrange_id,
+			a.workshop_code, a.shift_code, l.worker_code, CAST(l.worker_id AS varchar) AS worker_id,
+			l.worker_name, CAST(l.segment_id AS varchar) AS labor_segment_id,
+			CASE s.segment_type
+				WHEN 'SETUP' THEN 'SETUP_LABOR'
+				WHEN 'RUN' THEN 'LABOR'
+				ELSE 'UNKNOWN'
+			END AS kind,
+			l.labor_start AS start_time, l.labor_end AS end_time, l.status AS state, l.reason,
+			CASE WHEN (<include refid="personLaborWindow"/>) IS NOT TRUE THEN FALSE
+				WHEN l.status IN ('APPROVED','VOID_PENDING') AND (<include refid="personLaborApproval"/>) IS NOT TRUE THEN FALSE
+				WHEN s.segment_type='SETUP' THEN
+					<choose>
+						<when test="classifiedLabor">mom_mes.labor_setup_eligible_515(s.id)</when>
+						<otherwise>FALSE</otherwise>
+					</choose>
+				ELSE s.segment_type='RUN'
+			END AS eligible
+		FROM mom_mes.mes_labor_entry l
+		JOIN mom_mes.mes_task_arrange a ON <include refid="personLaborArrangeIdentity"/>
+		LEFT JOIN mom_mes.mes_task_execution_segment s ON s.id=l.segment_id AND s.tenant_id=l.tenant_id
+			AND s.factory_code=l.factory_code AND s.arrange_id=l.arrange_id AND s.arrange_code=l.arrange_code
+			AND s.task_code=l.task_code AND s.produce_task_code=l.produce_task_code AND s.del_flag='0'
+		WHERE <include refid="personLaborRange"/>
+			AND <include refid="arrangeScope"/>
+		ORDER BY l.id
+		LIMIT #{limit}
+	</select>
+	<select id="orphanedPersonLabor" resultType="long">
+		SELECT count(*) FROM mom_mes.mes_labor_entry l
+		WHERE <include refid="personLaborRange"/>
+			<if test="q.taskCode != null">AND l.task_code=#{q.taskCode}</if>
+			<if test="q.produceTaskCode != null">AND l.produce_task_code=#{q.produceTaskCode}</if>
+			<if test="q.arrangeCode != null">AND l.arrange_code=#{q.arrangeCode}</if>
+			<if test="q.arrangeId != null">AND l.arrange_id=CAST(#{q.arrangeId} AS bigint)</if>
+			AND NOT EXISTS (SELECT 1 FROM mom_mes.mes_task_arrange a
+				WHERE <include refid="personLaborArrangeIdentity"/> AND a.del_flag='0')
 	</select>
 	<select id="pauses" resultType="com.kitex.mom.mes.dto.MesProductionTimeDTO$Fact">
 		WITH transitions AS (
@@ -97,7 +235,7 @@
 			WHERE e.tenant_id=#{tenant} AND e.factory_code=#{factory} AND e.del_flag='0'
 		)
 		SELECT 'PAUSE_EVENT' AS source_type,CAST(e.id AS varchar) AS source_id,
-			e.task_code,e.produce_task_code,e.arrange_code,a.workshop_code,a.shift_code,
+			e.task_code,e.produce_task_code,e.arrange_code,CAST(a.id AS varchar) AS arrange_id,a.workshop_code,a.shift_code,
 			a.planned_device_code AS device_code,'PAUSE' AS kind,e.event_time AS start_time,
 			e.next_time AS end_time,CASE WHEN e.next_time IS NULL THEN 'OPEN' ELSE 'CLOSED' END AS state,
 			CASE WHEN e.proven=TRUE AND e.event_kind='STATE_CHANGE' AND e.previous_status='PRODUCT'
@@ -120,7 +258,7 @@
 	</select>
 	<select id="workpieces" resultType="com.kitex.mom.mes.dto.MesProductionTimeDTO$Fact">
 		SELECT 'WORKPIECE_TIME' AS source_type,CAST(w.id AS varchar) AS source_id,
-			w.task_code,w.produce_task_code,w.arrange_code,a.workshop_code,a.shift_code,
+			w.task_code,w.produce_task_code,w.arrange_code,CAST(a.id AS varchar) AS arrange_id,a.workshop_code,a.shift_code,
 			w.device_code,w.worker_code,w.identifier,w.identifier_type,
 			CASE WHEN w.kind='RUN' THEN 'WORKPIECE_RUN' WHEN w.kind='PAUSE' THEN 'WORKPIECE_PAUSE' ELSE 'UNKNOWN' END AS kind,
 			w.start_time,w.end_time,w.status AS state,TRUE AS eligible,w.reason_code AS reason

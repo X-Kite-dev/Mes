@@ -6,6 +6,7 @@ import com.kitex.common.feign.annotation.NoToken;
 import com.kitex.mom.qms.Constants;
 import com.kitex.mom.qms.dto.QmsProcedureSourceWithdrawalDTO;
 import com.kitex.mom.qms.dto.inspection.InspectionProcedureCreateParam;
+import com.kitex.mom.qms.dto.inspection.QmsPieceReworkWithdrawalDTO;
 import com.kitex.mom.qms.entity.QmsInspectionProcedureTaskDetailEntity;
 import com.kitex.mom.qms.entity.QmsInspectionProcedureTaskEntity;
 
@@ -43,5 +44,11 @@ public interface RemoteProcedureService {
     @NoToken
     R<QmsProcedureSourceWithdrawalDTO.Receipt> withdrawByMesSource(
             @RequestBody QmsProcedureSourceWithdrawalDTO.Command command);
+
+    /** 保留核准执行人员令牌，向 QMS 提交同一原撤回请求或读取其永久回执。 */
+    @InternalCall(userTokenRequired = true)
+    @PostMapping("/inspection/procedure/task/internal/piece-rework-withdrawal")
+    R<QmsPieceReworkWithdrawalDTO.Receipt> withdrawPieceReworkReinspection(
+            @RequestBody QmsPieceReworkWithdrawalDTO.Command command);
 
 }

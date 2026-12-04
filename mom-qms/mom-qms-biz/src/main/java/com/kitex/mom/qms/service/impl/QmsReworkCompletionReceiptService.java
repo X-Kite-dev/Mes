@@ -62,6 +62,7 @@ public class QmsReworkCompletionReceiptService {
         var snapshot = decode(original, row);
         require(snapshot.command().equals(command(input)), "回传与原始MES完工业务回执不一致，请使用原回执核对");
         binding(row, snapshot.command());
+        require(!orders.isTerminalPieceRework(row), "原返工完工复检已经撤回，不能按原完工编号重新生成复检");
     }
 
     public void record(QmsReworkOrderEntity supplied, QmsReworkCompletionDTO input) {

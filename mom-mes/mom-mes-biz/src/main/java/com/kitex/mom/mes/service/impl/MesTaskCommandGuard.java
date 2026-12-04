@@ -64,6 +64,20 @@ public class MesTaskCommandGuard {
 	}
 
 	/**
+	 * 核对 APS 入库分摊是否存在其他已出站的待核申请。仓库预检只读；实际变更须在原工单行锁内重新检查。
+	 * @param task 当前事务已核实组织的原工单，实际变更时已锁定
+	 * @param resumingRequest 正向办理的永久申请号，红冲、作废和委外归集传空
+	 * @throws CheckedException 同工单存在其他已发仓而本地回执未确认的原申请
+	 */
+	public void requireApsInboundMutationOpen(MesTaskEntity task, String resumingRequest) {
+		String batch = task.getApsBatchNo();
+		if (batch != null && !batch.isBlank() && inboundCommands.hasOtherUnconfirmedOutbound(
+				task.getTenantId(), task.getFactoryCode(), task.getId(), resumingRequest)) {
+			throw new CheckedException("工单有其他已发仓且尚未确认的成品入库申请，请先核对并恢复原申请号");
+		}
+	}
+
+	/**
 	 * 按原始工单编码读取当前实名租户和实际工厂内唯一的未删除父工单。
 	 * 编码不修剪、不补默认；查询最多两条，重复编码不能任取首条作为详情依据。
 	 *

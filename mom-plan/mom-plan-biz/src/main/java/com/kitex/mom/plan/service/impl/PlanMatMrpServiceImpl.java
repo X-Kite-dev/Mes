@@ -688,6 +688,10 @@ public class PlanMatMrpServiceImpl extends ServiceImpl<PlanMatMrpMapper, PlanMat
             line.setReadinessStatus(row.getReadinessStatus());
             line.setSubstituteStatus(row.getSubstituteStatus());
             line.setSubstituteSuggestion(row.getSubstituteSuggestion());
+            if (exactDemandRequired) {
+                PlanShortageApprovedAllocation.attach(row, line);
+                line.setMaterialEvidenceGap(PlanShortageApprovedAllocation.evidenceGap(row, line));
+            }
             line.setReservationNo(row.getMaterialReservationNo());
             line.setReservationStatus(row.getMaterialReservationStatus());
             line.setReservationHealthy(row.getMaterialReservationHealthy());
@@ -761,7 +765,10 @@ public class PlanMatMrpServiceImpl extends ServiceImpl<PlanMatMrpMapper, PlanMat
         boolean unavailable = lines.stream().filter(line -> line.getShortageNum().compareTo(BigDecimal.ZERO) > 0)
                 .anyMatch(line -> line.getExpectedSupplyTime() == null);
         result.setMaterialAvailabilityStatus(!shortageExists ? "READY" : unavailable ? "BLOCKED" : "PLANNED");
-        if (shortageExists && !unavailable) {
+        if (exactDemandRequired && !unavailable && (lines.isEmpty() || lines.stream().anyMatch(line -> line.getMaterialEvidenceGap() != null))) {
+            result.setMaterialAvailabilityStatus("UNKNOWN");
+        }
+        if ("PLANNED".equals(result.getMaterialAvailabilityStatus())) {
             result.setMaterialAvailableDate(lines.stream().map(PlanMrpShortageLineDTO::getExpectedSupplyDate)
                     .filter(Objects::nonNull).max(LocalDate::compareTo).orElse(null));
             result.setMaterialAvailableTime(lines.stream().map(PlanMrpShortageLineDTO::getExpectedSupplyTime)
@@ -795,6 +802,19 @@ public class PlanMatMrpServiceImpl extends ServiceImpl<PlanMatMrpMapper, PlanMat
             value.put("readinessStatus", line.getReadinessStatus());
             value.put("substituteStatus", line.getSubstituteStatus());
             value.put("substituteSuggestion", line.getSubstituteSuggestion());
+            if (line.getMaterialEvidenceGap() != null) {
+                value.put("materialEvidenceGap", line.getMaterialEvidenceGap());
+            }
+            if (Boolean.FALSE.equals(line.getRemainingDemandKnown())) {
+                value.put("remainingDemandKnown", false);
+            }
+            if (line.getApprovedAllocationVerified() != null) {
+                value.put("approvedAllocationVerified", line.getApprovedAllocationVerified());
+                value.put("reservationNo", line.getReservationNo());
+                value.put("approvedAllocations", Optional.ofNullable(line.getApprovedAllocations()).orElse(List.of()).stream()
+                        .map(part -> List.of(part.materialCode(), part.unit(), part.ratio(), part.requirementQty(), part.actualQty()))
+                        .toList());
+            }
             value.put("reservationStatus", line.getReservationStatus());
             value.put("reservationHealthy", line.getReservationHealthy());
             value.put("mainReservationStatus", line.getMainReservationStatus());

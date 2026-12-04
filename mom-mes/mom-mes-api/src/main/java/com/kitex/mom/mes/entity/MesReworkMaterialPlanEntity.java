@@ -5,9 +5,11 @@ import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import com.kitex.common.core.entity.BaseEntity;
 import com.kitex.common.core.util.TenantTable;
+import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 
+/** 返工执行方案与双岗审批时冻结的工艺、用料和原实物依据。 */
 @Data
 @TenantTable
 @TableName("mes_rework_material_plan")
@@ -34,6 +36,9 @@ public class MesReworkMaterialPlanEntity extends BaseEntity<MesReworkMaterialPla
     private Long reviewerId;
     private String reviewReason;
     private String planKind;
+	/** 当前批返工方案编制时关联的实物接收动作 UUID，传统或逐件方案为空。 */
+	@Schema(description = "批返工方案所冻结的实物接收动作UUID")
+	private String batchInputActionId;
     @JsonSerialize(using = ToStringSerializer.class)
     private Long sourcePlanId;
     private String supplementSnapshot;

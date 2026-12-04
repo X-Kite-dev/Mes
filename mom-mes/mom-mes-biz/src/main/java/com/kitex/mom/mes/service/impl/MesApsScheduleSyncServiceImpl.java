@@ -17,6 +17,7 @@ import com.kitex.mom.mes.entity.MesProduceTaskEntity;
 import com.kitex.mom.mes.entity.MesTaskArrangeEntity;
 import com.kitex.mom.mes.entity.MesTaskEntity;
 import com.kitex.mom.mes.mapper.MesApsScheduleSyncMapper;
+import com.kitex.mom.mes.mapper.MesOutsourceCustodyLedger;
 import com.kitex.mom.mes.mapper.MesProduceTaskMapper;
 import com.kitex.mom.mes.mapper.MesTaskArrangeMapper;
 import com.kitex.mom.mes.mapper.MesTaskMapper;
@@ -45,8 +46,10 @@ public class MesApsScheduleSyncServiceImpl implements MesApsScheduleSyncService 
     private final MesTaskArrangeMapper arrangeMapper;
     private final MesApsScheduleSyncMapper syncMapper;
     private final MesShortageBatchOrders batchOrders;
+    private final MesOutsourceCustodyLedger outsourceCustody;
 
     @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public MesApsLocalScheduleDTO.StateBundle operationStates(String planNo, String factoryCode) {
         requireText(planNo, "生产计划号不能为空");
         requireText(factoryCode, "工厂编码不能为空");
@@ -78,13 +81,13 @@ public class MesApsScheduleSyncServiceImpl implements MesApsScheduleSyncService 
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public MesApsLocalScheduleDTO.ApplyReceipt apply(MesApsLocalScheduleDTO.ApplyCommand command) {
         return synchronize(command, null, false);
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public MesApsLocalScheduleDTO.ApplyReceipt applyShortageDecision(MesApsLocalScheduleDTO.ApplyCommand command,
                                                                      boolean receiptOnly) {
         var user = SecurityUtils.getUser();
@@ -166,7 +169,7 @@ public class MesApsScheduleSyncServiceImpl implements MesApsScheduleSyncService 
             if (update == null) continue;
             var arrangements = arrangeByProduceCode.getOrDefault(
                     List.of(produce.getTaskCode(), produce.getCode()), List.of());
-            String block = blockedReason(produce, arrangements);
+            String block = blockedReason(produce, arrangements, facts.operationsWithCustody.contains(produce.getId()));
             require(block == null, "MES工序[" + produce.getRouteCode() + "]" + block);
             apply(produce, update);
             // 显式写计划字段，包含null清空；默认updateById跳过null会留下旧设备/人员/工装。
@@ -275,7 +278,9 @@ public class MesApsScheduleSyncServiceImpl implements MesApsScheduleSyncService 
     private Facts loadOrderFacts(String planNo, String factoryCode, List<MesTaskEntity> tasks, boolean lock) {
         Long tenant = TenantContextHolder.getTenantId();
         List<String> taskCodes = tasks.stream().map(MesTaskEntity::getCode).filter(StrUtil::isNotBlank).toList();
-        if (taskCodes.isEmpty()) return new Facts(planNo, factoryCode, tasks, List.of(), List.of());
+        if (taskCodes.isEmpty()) {
+            return new Facts(planNo, factoryCode, tasks, List.of(), List.of(), Set.of());
+        }
         LambdaQueryWrapper<MesProduceTaskEntity> produceQuery = new LambdaQueryWrapper<MesProduceTaskEntity>()
                 .eq(MesProduceTaskEntity::getTenantId, tenant)
                 .in(MesProduceTaskEntity::getTaskCode, taskCodes).eq(MesProduceTaskEntity::getFactoryCode, factoryCode)
@@ -284,14 +289,18 @@ public class MesApsScheduleSyncServiceImpl implements MesApsScheduleSyncService 
         if (lock) produceQuery.last("FOR UPDATE");
         List<MesProduceTaskEntity> produce = produceTaskMapper.selectList(produceQuery);
         List<String> produceCodes = produce.stream().map(MesProduceTaskEntity::getCode).filter(StrUtil::isNotBlank).toList();
-        if (produceCodes.isEmpty()) return new Facts(planNo, factoryCode, tasks, produce, List.of());
+        var heldOperations = outsourceCustody.operationsWithCustody(tenant, factoryCode,
+                produce.stream().map(MesProduceTaskEntity::getId).toList());
+        if (produceCodes.isEmpty()) {
+            return new Facts(planNo, factoryCode, tasks, produce, List.of(), heldOperations);
+        }
         LambdaQueryWrapper<MesTaskArrangeEntity> arrangeQuery = new LambdaQueryWrapper<MesTaskArrangeEntity>()
                 .eq(MesTaskArrangeEntity::getTenantId, tenant).in(MesTaskArrangeEntity::getTaskCode, taskCodes)
                 .in(MesTaskArrangeEntity::getProduceTaskCode, produceCodes)
                 .eq(MesTaskArrangeEntity::getFactoryCode, factoryCode)
                 .orderByAsc(MesTaskArrangeEntity::getProduceTaskCode).orderByAsc(MesTaskArrangeEntity::getId);
         if (lock) arrangeQuery.last("FOR UPDATE");
-        return new Facts(planNo, factoryCode, tasks, produce, arrangeMapper.selectList(arrangeQuery));
+        return new Facts(planNo, factoryCode, tasks, produce, arrangeMapper.selectList(arrangeQuery), heldOperations);
     }
 
     @Override
@@ -463,18 +472,20 @@ public class MesApsScheduleSyncServiceImpl implements MesApsScheduleSyncService 
 
     private MesApsLocalScheduleDTO.StateBundle toBundle(Facts facts) {
         return new MesApsLocalScheduleDTO.StateBundle().setPlanNo(facts.planNo).setFactoryCode(facts.factoryCode)
-                .setMesTaskPresent(!facts.tasks.isEmpty()).setOperations(operationStates(facts.produceTasks, facts.arrangements))
+                .setMesTaskPresent(!facts.tasks.isEmpty())
+                .setOperations(operationStates(facts.produceTasks, facts.arrangements, facts.operationsWithCustody))
                 .setExecutionFingerprint(fingerprint(facts));
     }
 
-    /** 局部重排和正式回评共用原工序与派工状态，两份输入都由调用方限定到实际工单。 */
+    /** 局部重排和正式回评共用工序、派工和实际委外签收，输入均已限定到同一原工单范围。 */
     static List<MesApsLocalScheduleDTO.OperationState> operationStates(List<MesProduceTaskEntity> operations,
-                                                                      List<MesTaskArrangeEntity> arrangements) {
+            List<MesTaskArrangeEntity> arrangements, Set<Long> operationsWithCustody) {
         Map<List<String>, List<MesTaskArrangeEntity>> byProduce = arrangements.stream()
                 .filter(item -> StrUtil.isNotBlank(item.getProduceTaskCode()))
                 .collect(Collectors.groupingBy(item -> List.of(item.getTaskCode(), item.getProduceTaskCode())));
         return operations.stream().map(item -> {
-            String reason = blockedReason(item, byProduce.getOrDefault(List.of(item.getTaskCode(), item.getCode()), List.of()));
+            var actualArrangements = byProduce.getOrDefault(List.of(item.getTaskCode(), item.getCode()), List.of());
+            String reason = blockedReason(item, actualArrangements, operationsWithCustody.contains(item.getId()));
             return new MesApsLocalScheduleDTO.OperationState().setProduceTaskId(item.getId())
                     .setProduceTaskCode(item.getCode()).setTaskCode(item.getTaskCode())
                     .setSourceRouteNodeCode(item.getSourceRouteNodeCode())
@@ -487,7 +498,11 @@ public class MesApsScheduleSyncServiceImpl implements MesApsScheduleSyncService 
         }).toList();
     }
 
-    private static String blockedReason(MesProduceTaskEntity produce, List<MesTaskArrangeEntity> arrangements) {
+    private static String blockedReason(MesProduceTaskEntity produce, List<MesTaskArrangeEntity> arrangements,
+            boolean hasOutsourceCustody) {
+        if (hasOutsourceCustody) {
+            return "实际委外原件已由车间签收，须沿原工序办理";
+        }
         if (produce.getStatus() == null || !MOVABLE_STATUSES.contains(produce.getStatus())) {
             return "状态为" + produce.getStatus() + "，已进入执行链路，禁止重排";
         }
@@ -606,6 +621,8 @@ public class MesApsScheduleSyncServiceImpl implements MesApsScheduleSyncService 
                 .append(':').append(item.getPlannedWorksiteCode()).append(':').append(item.getPlannedResourceSlotNo())
                 .append(':').append(item.getPlannedDeviceCode()).append(':').append(item.getPlannedWorkerCode())
                 .append(':').append(item.getPlannedToolingCodes()));
+        // 新签收改变可重排事实。没有委外签收的原执行范围继续使用既有指纹。
+        facts.operationsWithCustody.stream().sorted().forEach(id -> raw.append("|OUTSOURCE_CUSTODY:").append(id));
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                     .digest(raw.toString().getBytes(StandardCharsets.UTF_8)));
@@ -634,6 +651,7 @@ public class MesApsScheduleSyncServiceImpl implements MesApsScheduleSyncService 
     }
 
     private record Facts(String planNo, String factoryCode, List<MesTaskEntity> tasks,
-                         List<MesProduceTaskEntity> produceTasks, List<MesTaskArrangeEntity> arrangements) {
+            List<MesProduceTaskEntity> produceTasks, List<MesTaskArrangeEntity> arrangements,
+            Set<Long> operationsWithCustody) {
     }
 }

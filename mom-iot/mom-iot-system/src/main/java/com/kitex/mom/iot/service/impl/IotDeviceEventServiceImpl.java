@@ -6,6 +6,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.kitex.common.core.exception.CheckedException;
 import com.kitex.mom.iot.entity.IotDeviceEventEntity;
 import com.kitex.mom.iot.mapper.IotDeviceEventMapper;
 import com.kitex.mom.iot.service.IotDeviceEventService;
@@ -15,6 +16,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Map;
 
@@ -28,8 +30,6 @@ import java.util.Map;
 @Service
 @RequiredArgsConstructor
 public class IotDeviceEventServiceImpl extends ServiceImpl<IotDeviceEventMapper, IotDeviceEventEntity> implements IotDeviceEventService {
-
-    private static final String PRODUCTION_OUTPUT_EVENT = "PRODUCTION_OUTPUT";
 
     private final IotMesOutboxService outbox;
     private final IotDeviceDataAccess dataAccess;
@@ -75,7 +75,24 @@ public class IotDeviceEventServiceImpl extends ServiceImpl<IotDeviceEventMapper,
                 && event.getMesForwardStatus()==null&&event.getMesForwardMessage()==null,"不能提交伪造MES转发结果");
         com.kitex.mom.iot.service.impl.IotAlarmService.require(StrUtil.isNotBlank(event.getIdentifier())&&event.getIdentifier().length()<=100
                 && StrUtil.isNotBlank(event.getEventType())&&(event.getEventData()==null||event.getEventData().length()<=1000000),"事件标识、类型或载荷不合法");
-        if(StrUtil.isNotBlank(event.getEventData()))JSONUtil.parseObj(event.getEventData());
+        var payload = StrUtil.isBlank(event.getEventData()) ? null : JSONUtil.parseObj(event.getEventData());
+        if (IotMesOutboxService.isMoldCycle(event.getEventType())) {
+            String measuredUntil = payload == null ? null : payload.getStr("measuredUntil");
+            if (StrUtil.isNotBlank(measuredUntil)) {
+                LocalDateTime ended;
+                try {
+                    ended = LocalDateTime.parse(measuredUntil);
+                }
+                catch (DateTimeParseException failure) {
+                    throw new CheckedException("原结束读数须为工厂本地标准时间", failure);
+                }
+                IotAlarmService.require(event.getEventTime() == null || ended.equals(event.getEventTime()),
+                        "事件时刻与原结束读数时刻不一致");
+                event.setEventTime(ended);
+            }
+            IotAlarmService.require(event.getEventTime() != null && event.getEventTime().getNano() % 1000 == 0,
+                    "设备模次须指定精确到微秒以内的原结束读数时刻");
+        }
         event.setTenantId(device.getTenantId());event.setFactoryCode(device.getFactoryCode());event.setScopeVerified(true);
         event.setDeviceId(device.getId());event.setDeviceCode(device.getDeviceCode());event.setProductId(device.getProductId());event.setProductCode(device.getProductCode());
         // PostgreSQL timestamp 精度为微秒；先规范化再冻结指纹，避免入库舍入导致假漂移。
@@ -129,7 +146,9 @@ public class IotDeviceEventServiceImpl extends ServiceImpl<IotDeviceEventMapper,
         event.setName(name);
         event.setEventType(eventType);
         event.setEventData(JSONUtil.toJsonStr(eventData));
-        event.setEventTime(LocalDateTime.now());
+        if (!IotMesOutboxService.isMoldCycle(eventType)) {
+            event.setEventTime(LocalDateTime.now());
+        }
         event.setFactoryCode(factoryCode);
         prepareEvent(event);
 
@@ -148,7 +167,7 @@ public class IotDeviceEventServiceImpl extends ServiceImpl<IotDeviceEventMapper,
     }
 
     private boolean shouldForward(IotDeviceEventEntity event) {
-        return event != null && PRODUCTION_OUTPUT_EVENT.equalsIgnoreCase(event.getEventType())
+        return event != null && IotMesOutboxService.isProductionEvidence(event.getEventType())
                 && StrUtil.isNotBlank(event.getDeviceCode()) && StrUtil.isNotBlank(event.getIdentifier());
     }
 

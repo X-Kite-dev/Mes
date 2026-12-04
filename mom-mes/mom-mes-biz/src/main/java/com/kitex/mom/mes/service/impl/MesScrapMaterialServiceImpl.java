@@ -3,15 +3,19 @@ package com.kitex.mom.mes.service.impl;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.kitex.common.core.exception.CheckedException;
+import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.mes.dto.MesQualityDispositionDTO;
+import com.kitex.mom.mes.dto.MesScrapAuditHistoryDTO;
 import com.kitex.mom.mes.entity.MesScrapMaterialEntity;
 import com.kitex.mom.mes.entity.MesTaskEntity;
 import com.kitex.mom.mes.enums.MesSourceQuantityKind;
+import com.kitex.mom.mes.mapper.MesScrapAuditEventMapper.Entry;
 import com.kitex.mom.mes.mapper.MesScrapMaterialMapper;
 import com.kitex.mom.mes.mapper.MesTaskMapper;
 import com.kitex.mom.mes.service.MesApsSourceQuantityService;
@@ -19,6 +23,7 @@ import com.kitex.mom.mes.service.MesScrapMaterialService;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -43,13 +48,17 @@ public class MesScrapMaterialServiceImpl extends ServiceImpl<MesScrapMaterialMap
 
     private final MesTaskMapper taskMapper;
     private final MesApsSourceQuantityService sourceQuantityService;
+    private final MesActualFactoryAccessService access;
+    private final MesScrapAuditHistoryService history;
 
     @Override
     public IPage<MesScrapMaterialEntity> queryPage(Page<MesScrapMaterialEntity> pageParam, MesScrapMaterialEntity query) {
+        String factory = access.require("read");
         QueryWrapper<MesScrapMaterialEntity> queryWrapper = new QueryWrapper<>();
 
-        // 添加额外的查询条件
         queryWrapper.lambda()
+                .eq(MesScrapMaterialEntity::getTenantId, TenantContextHolder.getTenantId())
+                .eq(MesScrapMaterialEntity::getFactoryCode, factory)
                 .like(StrUtil.isNotBlank(query.getMatCode()), MesScrapMaterialEntity::getMatCode, query.getMatCode())
                 .like(StrUtil.isNotBlank(query.getMatName()), MesScrapMaterialEntity::getMatName, query.getMatName())
                 .like(StrUtil.isNotBlank(query.getOperator()), MesScrapMaterialEntity::getOperator, query.getOperator())
@@ -65,14 +74,26 @@ public class MesScrapMaterialServiceImpl extends ServiceImpl<MesScrapMaterialMap
     }
 
     @Override
+    public MesScrapMaterialEntity read(Long id) {
+        return find(id, access.require("read"), false);
+    }
+
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MesScrapAuditHistoryDTO.View auditHistory(Long id) {
+        return history.view(read(id));
+    }
+
+    @Override
     @Transactional(rollbackFor = Exception.class)
     public void create(MesScrapMaterialEntity entity) {
+        String factory = access.require("write");
         validateDraft(entity);
         String requestId = StrUtil.blankToDefault(StrUtil.trim(entity.getRequestId()), UUID.randomUUID().toString());
         if (requestId.length() > 64) throw new CheckedException("报废记录幂等号不能超过64位");
         String fingerprint = fingerprint(entity);
         baseMapper.lockRequest("MES_SCRAP:" + requestId);
-        MesScrapMaterialEntity existing = this.getOne(new LambdaQueryWrapper<MesScrapMaterialEntity>()
+        MesScrapMaterialEntity existing = this.getOne(scope(factory)
                 .eq(MesScrapMaterialEntity::getRequestId, requestId), false);
         if (existing != null) {
             if (!Objects.equals(existing.getRequestFingerprint(), fingerprint)) {
@@ -80,8 +101,15 @@ public class MesScrapMaterialServiceImpl extends ServiceImpl<MesScrapMaterialMap
             }
             return;
         }
-        bindSourceTask(entity);
+        bindSourceTask(entity, factory);
         entity.setId(null);
+        entity.setTenantId(TenantContextHolder.getTenantId());
+        entity.setFactoryCode(factory);
+        entity.setDelFlag("0");
+        entity.setCreateBy(null);
+        entity.setCreateTime(null);
+        entity.setUpdateBy(null);
+        entity.setUpdateTime(null);
         entity.setRequestId(requestId).setRequestFingerprint(fingerprint)
                 .setSourceType("MANUAL").setSourceReference(null)
                 .setStatus("0").setAuditVersion(0).setAuditor(null).setAuditTime(null);
@@ -91,30 +119,54 @@ public class MesScrapMaterialServiceImpl extends ServiceImpl<MesScrapMaterialMap
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void edit(MesScrapMaterialEntity entity) {
-        if (entity == null || entity.getId() == null) throw new CheckedException("报废记录ID不能为空");
-        MesScrapMaterialEntity current = baseMapper.selectOne(new LambdaQueryWrapper<MesScrapMaterialEntity>()
-                .eq(MesScrapMaterialEntity::getId, entity.getId()).last("FOR UPDATE"));
-        if (current == null) throw new CheckedException("报废品记录不存在");
-        if (!"0".equals(current.getStatus())) throw new CheckedException("已审核报废记录不能修改，请先撤销审核");
+        String factory = access.require("write");
         validateDraft(entity);
-        bindSourceTask(entity);
-        entity.setRequestId(current.getRequestId()).setRequestFingerprint(fingerprint(entity))
-                .setSourceType(current.getSourceType()).setSourceReference(current.getSourceReference())
-                .setStatus("0").setAuditVersion(Objects.requireNonNullElse(current.getAuditVersion(), 0))
-                .setAuditor(null).setAuditTime(null);
-        if (!this.updateById(entity)) throw new CheckedException("报废记录更新失败");
+        MesScrapMaterialEntity current = find(entity.getId(), factory, true);
+        if (!"0".equals(current.getStatus())) {
+            throw new CheckedException("已审核报废记录请先撤审，再修改单据");
+        }
+        bindSourceTask(entity, factory);
+        // 可编辑字段白名单。允许清空非必填值，保留原组织、请求身份、审核轮次和来源类型。
+        var update = updateScope(current)
+                .set(MesScrapMaterialEntity::getUpdateBy, SecurityUtils.getUser().getUsername())
+                .set(MesScrapMaterialEntity::getUpdateTime, MesScrapAuditHistoryService.now())
+                .set(MesScrapMaterialEntity::getMatCode, entity.getMatCode())
+                .set(MesScrapMaterialEntity::getMatName, entity.getMatName())
+                .set(MesScrapMaterialEntity::getMatSpec, entity.getMatSpec())
+                .set(MesScrapMaterialEntity::getQuantity, entity.getQuantity())
+                .set(MesScrapMaterialEntity::getOperator, entity.getOperator())
+                .set(MesScrapMaterialEntity::getWorkOrder, entity.getWorkOrder())
+                .set(MesScrapMaterialEntity::getSourceTaskId, entity.getSourceTaskId())
+                .set(MesScrapMaterialEntity::getApsBatchNo, entity.getApsBatchNo())
+                .set(MesScrapMaterialEntity::getScrapTime, entity.getScrapTime())
+                .set(MesScrapMaterialEntity::getShift, entity.getShift())
+                .set(MesScrapMaterialEntity::getMaterialType, entity.getMaterialType())
+                .set(MesScrapMaterialEntity::getScrapType, entity.getScrapType())
+                .set(MesScrapMaterialEntity::getUnit, entity.getUnit())
+                .set(MesScrapMaterialEntity::getScrapReason, entity.getScrapReason())
+                .set(MesScrapMaterialEntity::getScrapLocation, entity.getScrapLocation())
+                .set(MesScrapMaterialEntity::getRemark, entity.getRemark())
+                .set(MesScrapMaterialEntity::getRequestFingerprint, fingerprint(entity));
+        updateOne(update, "报废记录更新失败");
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void deletePending(List<Long> ids) {
-        if (ids == null || ids.isEmpty()) return;
-        List<MesScrapMaterialEntity> rows = this.listByIds(ids);
+        String factory = access.require("write");
+        if (ids == null || ids.isEmpty()) {
+            return;
+        }
+        List<MesScrapMaterialEntity> rows = baseMapper.selectList(scope(factory)
+                .in(MesScrapMaterialEntity::getId, ids).orderByAsc(MesScrapMaterialEntity::getId)
+                .last("FOR UPDATE"));
         if (rows.size() != ids.stream().distinct().count()) throw new CheckedException("部分报废记录不存在");
         if (rows.stream().anyMatch(item -> !"0".equals(item.getStatus()))) {
             throw new CheckedException("已审核报废记录不能删除，请先撤销审核");
         }
-        if (!this.removeByIds(ids)) throw new CheckedException("报废记录删除失败");
+        if (baseMapper.delete(scope(factory).in(MesScrapMaterialEntity::getId, ids)) != rows.size()) {
+            throw new CheckedException("报废记录删除失败");
+        }
     }
 
     @Override
@@ -156,7 +208,7 @@ public class MesScrapMaterialServiceImpl extends ServiceImpl<MesScrapMaterialMap
             }
         }
         taskMapper.acquireApsBatchTransactionLock("SCRAP_QUANTITY:" + task.getCode());
-        BigDecimal approved = approvedScrap(task.getId());
+        BigDecimal approved = approvedScrap(task);
         if (task.getNoticeNum() == null || approved.add(command.getQuantity()).compareTo(task.getNoticeNum()) > 0) {
             throw new CheckedException("QMS报废后工单累计审批报废数量超过工单数量");
         }
@@ -252,21 +304,29 @@ public class MesScrapMaterialServiceImpl extends ServiceImpl<MesScrapMaterialMap
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public void audit(Long id) {
-        MesScrapMaterialEntity entity = baseMapper.selectOne(new LambdaQueryWrapper<MesScrapMaterialEntity>()
-                .eq(MesScrapMaterialEntity::getId, id).last("FOR UPDATE"));
-        if (entity == null) {
-            throw new CheckedException("报废品记录不存在");
-        }
-
+    public void audit(Long id, Integer expectedVersion) {
+        String factory = access.require("write");
+        MesScrapMaterialEntity entity = find(id, factory, true);
+        int previous = Objects.requireNonNullElse(entity.getAuditVersion(), 0);
         if ("1".equals(entity.getStatus())) {
+            if (expectedVersion != null && (previous < 1 || expectedVersion != previous - 1)) {
+                throw new CheckedException("原审核轮次已变化，请重新读取报废单");
+            }
             return;
         }
-        MesTaskEntity task = bindSourceTask(entity);
-        int auditVersion = Objects.requireNonNullElse(entity.getAuditVersion(), 0) + 1;
+        requireVersion(expectedVersion, previous);
+        if (!"0".equals(entity.getStatus()) || previous == Integer.MAX_VALUE) {
+            throw new CheckedException("原报废单状态或审核轮次异常");
+        }
+        validateDraft(entity);
+        MesTaskEntity task = bindOriginalTask(entity, factory);
+        LocalDateTime occurredAt = MesScrapAuditHistoryService.now();
+        int auditVersion = previous + 1;
+        var event = MesScrapAuditHistoryService.applies(entity)
+                ? prepareApproval(entity, task, auditVersion, occurredAt) : null;
         if (task != null) {
             taskMapper.acquireApsBatchTransactionLock("SCRAP_QUANTITY:" + task.getCode());
-            BigDecimal approved = approvedScrap(task.getId());
+            BigDecimal approved = approvedScrap(task);
             if (task.getNoticeNum() == null || approved.add(entity.getQuantity()).compareTo(task.getNoticeNum()) > 0) {
                 throw new CheckedException("该工单累计审批报废数量超过工单数量");
             }
@@ -277,33 +337,46 @@ public class MesScrapMaterialServiceImpl extends ServiceImpl<MesScrapMaterialMap
                                 + entity.getScrapReason() + "】");
             }
         }
-        entity.setStatus("1");
-        entity.setAuditVersion(auditVersion);
-        entity.setAuditor(SecurityUtils.getUser().getUsername());
-        entity.setAuditTime(LocalDateTime.now());
-
-        this.updateById(entity);
+        String reviewer = SecurityUtils.getUser().getUsername();
+        var update = updateScope(entity)
+                .set(MesScrapMaterialEntity::getStatus, "1")
+                .set(MesScrapMaterialEntity::getAuditVersion, auditVersion)
+                .set(MesScrapMaterialEntity::getAuditor, reviewer)
+                .set(MesScrapMaterialEntity::getAuditTime, occurredAt)
+                .set(MesScrapMaterialEntity::getUpdateBy, reviewer)
+                .set(MesScrapMaterialEntity::getUpdateTime, occurredAt)
+                .set(MesScrapMaterialEntity::getSourceTaskId, entity.getSourceTaskId())
+                .set(MesScrapMaterialEntity::getWorkOrder, entity.getWorkOrder())
+                .set(MesScrapMaterialEntity::getApsBatchNo, entity.getApsBatchNo())
+                .set(MesScrapMaterialEntity::getUnit, entity.getUnit());
+        updateOne(update, "报废原单审核状态保存失败");
+        history.append(event);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public void cancelAudit(Long id) {
-        MesScrapMaterialEntity entity = baseMapper.selectOne(new LambdaQueryWrapper<MesScrapMaterialEntity>()
-                .eq(MesScrapMaterialEntity::getId, id).last("FOR UPDATE"));
-        if (entity == null) {
-            throw new CheckedException("报废品记录不存在");
-        }
-
+    public void cancelAudit(Long id, Integer expectedVersion) {
+        String factory = access.require("write");
+        MesScrapMaterialEntity entity = find(id, factory, true);
+        int auditVersion = Objects.requireNonNullElse(entity.getAuditVersion(), 0);
+        requireVersion(expectedVersion, auditVersion);
         if ("0".equals(entity.getStatus())) {
-            if (Objects.requireNonNullElse(entity.getAuditVersion(), 0) > 0) return;
+            if (auditVersion > 0) {
+                return;
+            }
             throw new CheckedException("该记录尚未审核");
         }
-        if (StrUtil.startWithIgnoreCase(entity.getSourceType(), "QMS_")) {
-            throw new CheckedException("QMS来源报废是已成立的权威事实，MES不得撤销；如需纠正，应由QMS后续形成新的补偿事实");
+        if (!"1".equals(entity.getStatus())) {
+            throw new CheckedException("原报废单状态异常");
         }
-        MesTaskEntity task = bindSourceTask(entity);
-        int auditVersion = Objects.requireNonNullElse(entity.getAuditVersion(), 0);
+        if (StrUtil.startWithIgnoreCase(entity.getSourceType(), "QMS_")) {
+            throw new CheckedException("请从 QMS 原单办理报废纠正");
+        }
+        MesTaskEntity task = bindOriginalTask(entity, factory);
+        LocalDateTime occurredAt = MesScrapAuditHistoryService.now();
+        var event = MesScrapAuditHistoryService.applies(entity) ? prepareWithdrawal(entity, occurredAt) : null;
         if (task != null) {
+            taskMapper.acquireApsBatchTransactionLock("SCRAP_QUANTITY:" + task.getCode());
             if (task.getPlanNo() != null || task.getApsBatchNo() != null) {
                 sourceQuantityService.record(task, "SCRAP-CANCEL:" + id + ":" + auditVersion,
                         MesSourceQuantityKind.SCRAP, entity.getQuantity().negate(), String.valueOf(id),
@@ -311,18 +384,80 @@ public class MesScrapMaterialServiceImpl extends ServiceImpl<MesScrapMaterialMap
                                 + entity.getQuantity() + "】");
             }
         }
-        entity.setStatus("0");
-        entity.setAuditor(null);
-        entity.setAuditTime(null);
+        var update = updateScope(entity)
+                .set(MesScrapMaterialEntity::getStatus, "0")
+                .set(MesScrapMaterialEntity::getAuditor, null)
+                .set(MesScrapMaterialEntity::getAuditTime, null)
+                .set(MesScrapMaterialEntity::getUpdateBy, SecurityUtils.getUser().getUsername())
+                .set(MesScrapMaterialEntity::getUpdateTime, occurredAt);
+        updateOne(update, "报废原单撤审状态保存失败");
+        history.append(event);
+    }
 
-        this.updateById(entity);
+    private Entry prepareApproval(
+            MesScrapMaterialEntity entity, MesTaskEntity task, int version, LocalDateTime occurredAt) {
+        history.requireInstalled();
+        return history.approval(entity, task, version, occurredAt);
+    }
+
+    private Entry prepareWithdrawal(
+            MesScrapMaterialEntity entity, LocalDateTime occurredAt) {
+        history.requireInstalled();
+        return history.withdrawal(entity, occurredAt);
+    }
+
+    /** 读取实际租户工厂的原单，写入时锁定该单，避免审核与修改、撤审并发换版。 */
+    private MesScrapMaterialEntity find(Long id, String factory, boolean lock) {
+        if (id == null || id <= 0) {
+            throw new CheckedException("请选择有效的原报废单");
+        }
+        var query = scope(factory).eq(MesScrapMaterialEntity::getId, id);
+        if (lock) {
+            query.last("FOR UPDATE");
+        }
+        MesScrapMaterialEntity entity = baseMapper.selectOne(query);
+        if (entity == null) {
+            throw new CheckedException("当前工厂未找到原报废单");
+        }
+        return entity;
+    }
+
+    private LambdaQueryWrapper<MesScrapMaterialEntity> scope(String factory) {
+        return new LambdaQueryWrapper<MesScrapMaterialEntity>()
+                .eq(MesScrapMaterialEntity::getTenantId, TenantContextHolder.getTenantId())
+                .eq(MesScrapMaterialEntity::getFactoryCode, factory);
+    }
+
+    private LambdaUpdateWrapper<MesScrapMaterialEntity> updateScope(MesScrapMaterialEntity row) {
+        return new LambdaUpdateWrapper<MesScrapMaterialEntity>()
+                .eq(MesScrapMaterialEntity::getTenantId, row.getTenantId())
+                .eq(MesScrapMaterialEntity::getFactoryCode, row.getFactoryCode())
+                .eq(MesScrapMaterialEntity::getId, row.getId())
+                .eq(MesScrapMaterialEntity::getStatus, row.getStatus());
+    }
+
+    private void updateOne(LambdaUpdateWrapper<MesScrapMaterialEntity> update, String issue) {
+        if (baseMapper.update(null, update) != 1) {
+            throw new CheckedException(issue);
+        }
+    }
+
+    private void requireVersion(Integer expected, int actual) {
+        if (expected != null && expected != actual) {
+            throw new CheckedException("原审核轮次已变化，请重新读取报废单");
+        }
     }
 
     private void validateDraft(MesScrapMaterialEntity entity) {
         if (entity == null || StrUtil.isBlank(entity.getMatCode()) || entity.getQuantity() == null
                 || entity.getQuantity().signum() <= 0 || StrUtil.isBlank(entity.getMaterialType())
-                || StrUtil.isBlank(entity.getScrapType()) || StrUtil.isBlank(entity.getScrapReason())) {
-            throw new CheckedException("报废物料、正数数量、物料类型、废品类型和报废原因不能为空");
+                || StrUtil.isBlank(entity.getScrapType()) || StrUtil.isBlank(entity.getScrapReason())
+                || entity.getScrapTime() == null) {
+            throw new CheckedException("请填写报废物料、正数数量、申报时间、物料类型、废品类型和报废原因");
+        }
+        BigDecimal quantity = entity.getQuantity().stripTrailingZeros();
+        if (quantity.scale() > 8 || quantity.precision() - quantity.scale() > 12) {
+            throw new CheckedException("报废数量最多 12 位整数和 8 位小数");
         }
         if (!List.of("原料报废", "制程报废").contains(entity.getMaterialType())) {
             throw new CheckedException("物料类型仅支持原料报废或制程报废");
@@ -332,14 +467,19 @@ public class MesScrapMaterialServiceImpl extends ServiceImpl<MesScrapMaterialMap
         }
     }
 
-    private MesTaskEntity bindSourceTask(MesScrapMaterialEntity entity) {
+    private MesTaskEntity bindSourceTask(MesScrapMaterialEntity entity, String factory) {
         if (!"制程报废".equals(entity.getMaterialType())) {
             entity.setSourceTaskId(null).setApsBatchNo(null);
             return null;
         }
-        MesTaskEntity task = taskMapper.selectOne(new LambdaQueryWrapper<MesTaskEntity>()
-                .eq(MesTaskEntity::getCode, StrUtil.trim(entity.getWorkOrder())));
-        if (task == null) throw new CheckedException("制程报废关联的生产工单不存在");
+        var matches = taskMapper.selectList(new LambdaQueryWrapper<MesTaskEntity>()
+                .eq(MesTaskEntity::getTenantId, TenantContextHolder.getTenantId())
+                .eq(MesTaskEntity::getFactoryCode, factory)
+                .eq(MesTaskEntity::getCode, StrUtil.trim(entity.getWorkOrder())).last("LIMIT 2"));
+        if (matches.size() != 1) {
+            throw new CheckedException("制程报废须关联当前工厂的唯一生产工单");
+        }
+        MesTaskEntity task = matches.get(0);
         if (!Objects.equals(task.getMatCode(), entity.getMatCode())) {
             throw new CheckedException("报废物料与生产工单产品不一致");
         }
@@ -347,9 +487,19 @@ public class MesScrapMaterialServiceImpl extends ServiceImpl<MesScrapMaterialMap
         return task;
     }
 
-    private BigDecimal approvedScrap(Long taskId) {
-        return this.list(new LambdaQueryWrapper<MesScrapMaterialEntity>()
-                        .eq(MesScrapMaterialEntity::getSourceTaskId, taskId)
+    /** 审核与撤审继承原工单身份，不能用后来同编码的工单替代。 */
+    private MesTaskEntity bindOriginalTask(MesScrapMaterialEntity entity, String factory) {
+        Long originalId = entity.getSourceTaskId();
+        MesTaskEntity task = bindSourceTask(entity, factory);
+        if (task != null && originalId != null && !Objects.equals(originalId, task.getId())) {
+            throw new CheckedException("制程报废单的原生产工单已不一致");
+        }
+        return task;
+    }
+
+    private BigDecimal approvedScrap(MesTaskEntity task) {
+        return this.list(scope(task.getFactoryCode())
+                        .eq(MesScrapMaterialEntity::getSourceTaskId, task.getId())
                         .eq(MesScrapMaterialEntity::getStatus, "1"))
                 .stream().map(MesScrapMaterialEntity::getQuantity).filter(Objects::nonNull)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);

@@ -8,6 +8,7 @@ import com.kitex.mom.mdm.support.MdmPhysicalTransformStandardCodec;
 import com.kitex.mom.mes.dto.MesPhysicalTransformDTO;
 import com.kitex.mom.mes.dto.MesPhysicalTransformSourceBundleDTO;
 import com.kitex.mom.mes.entity.*;
+import com.kitex.mom.mes.mapper.MesPhysicalTransformExecutionMapper;
 import com.kitex.mom.mes.mapper.MesPhysicalTransformSourceLockMapper;
 import com.kitex.mom.mes.mapper.MesTaskReportMapper;
 import com.kitex.mom.mes.mapper.MesWarehouseLiveStockMapper;
@@ -39,6 +40,7 @@ public class MesPhysicalTransformSourceFreezeService {
     private final MesPhysicalTransformSourceService originalSources;
     private final MesPhysicalTransformPolicyValidator policies;
     private final MesPhysicalTransformEngineeringFreezeService engineering;
+    private final MesPhysicalTransformExecutionMapper execution;
     private final MesPhysicalTransformCodec codec;
     private final MesActualFactoryAccessService access;
 
@@ -173,6 +175,7 @@ public class MesPhysicalTransformSourceFreezeService {
 
         MdmPhysicalTransformStandardDTO.Frozen standard = null;
         String configuration = null;
+        List<String> consumedPositions = null;
         if (arrange != null) {
             var policy = policies.readFrozen(arrange);
             configuration = policy.getConfigurationJson();
@@ -187,8 +190,18 @@ public class MesPhysicalTransformSourceFreezeService {
                                 && Objects.equals(task.getProcessRouteCode(), body.path("processRouteCode").textValue())
                                 && Objects.equals(task.getProcessRouteSnapshot(), dependency.path("route").path("procedureSnapshot").textValue()),
                         "原派工正式工程与实际原工单路线不一致，不能用当前路线修补");
-                if ("DEPANEL".equals(codec.policy(configuration).getOperationType()))
-                    blocked.add("当前尚无永久母件实际位置及合格/报废/缺位余额账，批准布局不能代替实物位置");
+                var definition = codec.previewPolicy(configuration);
+                if ("DEPANEL".equals(definition.getOperationType())) {
+                    if (!MesPhysicalTransformCodec.POLICY_VERSION_V2.equals(definition.getVersion())) {
+                        blocked.add(MesPhysicalTransformSourceHoldCodec.POSITION_PENDING);
+                    } else if (!execution.supportsJointDepanel()) {
+                        blocked.add("联产拆板的板位采集及位置消费保护尚未部署");
+                    } else if (blocked.isEmpty()) {
+                        consumedPositions = locks.consumedPanelPositions(report.getTenantId(), report.getFactoryCode(),
+                                report.getId(), codec.code(fact.getIdentifier(), "母板规范标识", 100));
+                        require(consumedPositions != null, "无法核对母板已消费板位");
+                    }
+                }
             }
         } else blocked.add("原派工不存在，不能证明真实转换工程");
 
@@ -210,6 +223,10 @@ public class MesPhysicalTransformSourceFreezeService {
         evidence.put("standard", standard);
         evidence.put("quantityColumns", capacities);
         evidence.put("blockingReasons", List.copyOf(blocked));
+        if (consumedPositions != null) {
+            // 续轮必须重新观察，并从原锁定事实确认没有把已处理的板位带入新转换。
+            evidence.put("consumedPositions", List.copyOf(consumedPositions));
+        }
         var entry = new MesPhysicalTransformSourceBundleDTO.Entry();
         entry.setStockId(fact.getStockId());
         entry.setSourceVersion(SOURCE_VERSION);
@@ -219,6 +236,7 @@ public class MesPhysicalTransformSourceFreezeService {
         entry.setStandardId(standard == null ? null : standard.getStandardId());
         entry.setStandardFingerprint(standard == null ? null : standard.getContentFingerprint());
         entry.setPolicyConfiguration(configuration);
+        entry.setConsumedPositions(consumedPositions);
         entry.setSourceChecksPassed(blocked.isEmpty());
         entry.setBlockingReasons(List.copyOf(blocked));
         // V1本地对象只用于计算适配；保留原V1 raw/SHA于entry，不回写任何旧历史。

@@ -13,6 +13,7 @@ import com.kitex.mom.iot.entity.IotProductEntity;
 import com.kitex.mom.iot.entity.IotProductModelEntity;
 import com.kitex.mom.iot.mapper.IotDeviceMapper;
 import com.kitex.mom.iot.mapper.IotDevicePropertyMapper;
+import com.kitex.mom.iot.mapper.IotEquipmentRuntimeMapper;
 import com.kitex.mom.iot.mapper.IotProductMapper;
 import com.kitex.mom.iot.mapper.IotProductModelMapper;
 import com.kitex.mom.iot.service.IotDevicePropertyService;
@@ -38,6 +39,7 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class IotDevicePropertyServiceImpl extends ServiceImpl<IotDevicePropertyMapper, IotDevicePropertyEntity> implements IotDevicePropertyService {
 
+    private static final String RUNTIME_INTERVAL = "mom_run_interval";
 
     private final IotDeviceMapper iotDeviceMapper;
     private final IotProductMapper iotProductMapper;
@@ -45,6 +47,7 @@ public class IotDevicePropertyServiceImpl extends ServiceImpl<IotDevicePropertyM
     private final IotProductModelMapper iotProductModelMapper;
     private final IotAlarmEvaluator alarmEvaluator;
     private final IotDeviceDataAccess dataAccess;
+    private final IotEquipmentRuntimeMapper equipmentRuntime;
 
     private LambdaQueryWrapper<IotDevicePropertyEntity> scoped(Long id, String code) {
         var device=dataAccess.device(id,code,"read");
@@ -137,6 +140,21 @@ public class IotDevicePropertyServiceImpl extends ServiceImpl<IotDevicePropertyM
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean updateDeviceProperties(String deviceCode, Map<String, Object> properties, Map<String, String> qualityCodes) {
+        return persistProperties(null, deviceCode, properties, qualityCodes);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public boolean updateGatewayDeviceProperties(Long gatewayId, String deviceCode, Map<String, Object> properties,
+                                                 Map<String, String> qualityCodes) {
+        require(gatewayId != null && gatewayId > 0, "运行观察必须来自实际采集网关");
+        return persistProperties(gatewayId, deviceCode, properties, qualityCodes);
+    }
+
+    /** 保留既有属性及告警路径，来源有实际网关证明时才生成产品已启用的物理观察账。 */
+    private boolean persistProperties(Long gatewayId, String deviceCode, Map<String, Object> properties,
+                                      Map<String, String> qualityCodes) {
         log.debug("更新设备属性: deviceId={}", deviceCode);
 
         if (properties == null || properties.isEmpty()) {
@@ -208,10 +226,27 @@ public class IotDevicePropertyServiceImpl extends ServiceImpl<IotDevicePropertyM
         if (!propertyEntities.isEmpty()) {
             saved = saveBatch(propertyEntities);
             require(saved,"原始设备属性保存失败");
+            if (gatewayId != null && modelMap.containsKey(RUNTIME_INTERVAL)) {
+                for (var property : propertyEntities) {
+                    if (RUNTIME_INTERVAL.equals(property.getIdentifier())) {
+                        recordRuntime(property, gatewayId);
+                        break;
+                    }
+                }
+            }
             alarmEvaluator.evaluate(deviceEntity,propertyEntities);
         }
 
         return saved;
+    }
+
+    /** 同事务记录原入站属性，待核原件仍可从原属性及网关凭证回查。 */
+    private void recordRuntime(IotDevicePropertyEntity source, Long gatewayId) {
+        String receipt = equipmentRuntime.record(source.getTenantId(), source.getFactoryCode(), source.getId(), gatewayId);
+        require(StrUtil.isNotBlank(receipt), "设备运行观察未返回入账状态");
+        if (!"RECORDED".equals(receipt)) {
+            log.warn("设备运行观察待核 propertyId={}, gatewayId={}, reason={}", source.getId(), gatewayId, receipt);
+        }
     }
 
     @Override

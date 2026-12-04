@@ -43,6 +43,18 @@ public final class MesDispatchAllocationVO {
 	/** 一条真实冻结工序的权威配额余额。 */
 	@Data
 	public static class Balance {
+		/** 实际生产工单主键文本，供客户端核对当前打开的原单。 */
+		@Schema(description = "实际生产工单主键文本")
+		private String taskId;
+
+		/** 原件受控的批返工仅能向一个工位整批派工。 */
+		@Schema(description = "是否为原件受控的批返工工序")
+		private boolean nativeBatchRework;
+
+		/** 批返工待派工时沿原批准实物的计量单位；其他状态和普通派工为空。 */
+		@Schema(description = "批返工原批准实物计量单位")
+		private String unit;
+
 		/** 生产工单编码。 */
 		@Schema(description = "生产工单编码")
 		private String taskCode;

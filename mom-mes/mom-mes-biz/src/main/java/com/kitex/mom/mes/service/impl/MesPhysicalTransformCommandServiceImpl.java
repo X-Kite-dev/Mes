@@ -6,6 +6,7 @@ import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.mes.dto.MesPhysicalTransformCommandDTO;
 import com.kitex.mom.mes.entity.MesPhysicalTransformCommandEntity;
 import com.kitex.mom.mes.mapper.MesPhysicalTransformCommandMapper;
+import com.kitex.mom.mes.mapper.MesPhysicalTransformExecutionMapper;
 import com.kitex.mom.mes.service.MesPhysicalTransformCommandService;
 import com.kitex.mom.mes.service.MesPhysicalTransformSourceHoldService;
 import lombok.RequiredArgsConstructor;
@@ -37,6 +38,7 @@ public class MesPhysicalTransformCommandServiceImpl
     private final MesActualFactoryAccessService factoryAccess;
     private final PlatformTransactionManager transactionManager;
     private final MesPhysicalTransformSourceHoldService sourceHolds;
+    private final MesPhysicalTransformExecutionMapper executionLedger;
 
     @Override
     @PreAuthorize("@pms.hasPermission('mes_physicalTransform_operate')")
@@ -55,6 +57,18 @@ public class MesPhysicalTransformCommandServiceImpl
                 assertOwner(row, owner);
                 assertOriginal(row, rawJson, fingerprint);
                 return receiptOf(row);
+            }
+			if (body instanceof MesPhysicalTransformCommandDTO.BodyV3) {
+				require(executionLedger.supportsJointOutput(), "正式联产保护尚未部署，未登记本次原命令");
+				if (codec.isJointDepanel(body)) {
+					require(executionLedger.supportsJointDepanel(), "联产拆板保护尚未部署，未登记本次原命令");
+				}
+			}
+			if (body instanceof MesPhysicalTransformCommandDTO.BodyV4) {
+				require(executionLedger.supportsReleasedSourceTransform(), "放行实物再次转换尚未部署，未登记本次原命令");
+			}
+            if (body.getOutputs().stream().anyMatch(output -> "NG".equals(output.getDisposition()))) {
+                require(executionLedger.supportsNgOutput(), "转换 NG 隔离尚未启用，未登记本次原命令");
             }
             row = new MesPhysicalTransformCommandEntity().setFactoryCode(owner.factoryCode()).setRequestId(requestId)
                     .setCommandVersion(body.getVersion()).setRequestFingerprint(fingerprint)
@@ -174,8 +188,7 @@ public class MesPhysicalTransformCommandServiceImpl
     }
 
     private void assertOriginal(MesPhysicalTransformCommandEntity row, String rawJson, String fingerprint) {
-        require(row.getCommandVersion() != null && List.of(MesPhysicalTransformCodec.COMMAND_VERSION,
-                        MesPhysicalTransformCodec.COMMAND_VERSION_V2).contains(row.getCommandVersion())
+        require(codec.isCommandVersion(row.getCommandVersion())
                         && fingerprint != null && fingerprint.matches("[0-9a-f]{64}")
                         && Objects.equals(row.getCommandSnapshot(), rawJson) && Objects.equals(row.getRequestFingerprint(), fingerprint)
                         && fingerprint.equals(codec.fingerprint(row.getCommandVersion(), row.getCommandSnapshot())),

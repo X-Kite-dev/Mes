@@ -3,11 +3,13 @@ package com.kitex.mom.qms.service.impl;
 import static com.kitex.mom.qms.service.impl.QmsInspectionEvidenceChecks.require;
 import static com.kitex.mom.qms.service.impl.QmsInspectionPieceService.id;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.kitex.common.security.component.PermissionService;
 import com.kitex.mom.mes.api.feign.RemoteMesInspectionPieceEntryService;
 import com.kitex.mom.mes.dto.*;
 import com.kitex.mom.qms.dto.QmsInspectionPieceEntryDTO;
 import com.kitex.mom.qms.dto.QmsInspectionPieceEntryDTO.*;
+import com.kitex.mom.qms.dto.inspection.QmsPieceReworkEpochDTO;
 
 import lombok.RequiredArgsConstructor;
 
@@ -55,9 +57,14 @@ public class QmsInspectionPieceEntryService {
 	 * 本域核实过程中的原来源投影，不接收客户端任意回写。
 	 *
 	 * @param view        经过组织与原生产依据核对的本域入站投影。
-	 * @param mesResponse 本次采集实际取得的MES原响应，不以以后查询补造。
+	 * @param mesResponse 本次采集取得的普通报检入站响应。
+	 * @param reworkObservation 本次采集取得的正式复检轮次入站响应。
 	 */
-	public record Resolved(View view, MesInspectionPieceEntryDTO.View mesResponse) {
+	public record Resolved(View view, MesInspectionPieceEntryDTO.View mesResponse,
+			@JsonInclude(JsonInclude.Include.NON_NULL) MesInspectionPieceEntryDTO.ReworkObservation reworkObservation) {
+		public Resolved(View view, MesInspectionPieceEntryDTO.View mesResponse) {
+			this(view, mesResponse, null);
+		}
 	}
 
 	/**
@@ -83,7 +90,8 @@ public class QmsInspectionPieceEntryService {
 		var checked = pieces.checked(collection.piece().getTaskId(), collection.piece().getId());
 		var context = productionContext(checked);
 		var resolved = resolve(checked, context);
-		var assignment = firstPass.claim(checked, context, collection.request(), resolved);
+		var assignment = resolved.reworkObservation() == null
+				? firstPass.claim(checked, context, collection.request(), resolved) : null;
 		origins.save(checked, context, resolved, collection.request(), assignment);
 	}
 
@@ -94,6 +102,9 @@ public class QmsInspectionPieceEntryService {
 			QmsInspectionPieceService.Checked checked) {
 		var frozen = basis.authorizedView("PROCEDURE", checked.task().getId());
 		var context = frozen.original() == null ? null : frozen.original().productionContext();
+		String request = checked.task().getSourceRequestId();
+		require(context == null || request == null || !request.startsWith(QmsPieceReworkEpochDTO.SOURCE_PREFIX),
+				"返工复检不应引用普通报检的冻结生产依据");
 		if (context != null) {
 			QmsInspectionProductionBasisService.matches(context, frozen.current().task());
 			require(
@@ -109,6 +120,22 @@ public class QmsInspectionPieceEntryService {
 	private Resolved resolve(
 			QmsInspectionPieceService.Checked checked,
 			MesInspectionProductionBasisDTO.Evidence context) {
+		String sourceRequest = checked.task().getSourceRequestId();
+		if (sourceRequest != null && sourceRequest.startsWith(QmsPieceReworkEpochDTO.SOURCE_PREFIX)) {
+			var origin = pieces.reworkOrigin(checked.task());
+			if (origin == null) {
+				return new Resolved(project(checked, context, null), null);
+			}
+			require(checked.piece().identifier().equals(origin.canonical()), "当前复检样本不是原返工实物");
+			if (!checked.piece().identifier().matches("[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")) {
+				return new Resolved(project(checked, context, null), null);
+			}
+			var response = remote.reworkObservation(new MesInspectionPieceEntryDTO.ReworkQuery(
+					checked.task().getId().toString(), sourceRequest, checked.piece().identifier(), null));
+			require(response != null && response.isOk() && response.getData() != null,
+					"返工入站来源未取得明确结果，请刷新核对");
+			return new Resolved(projectRework(checked, response.getData()), null, response.getData());
+		}
 		if (context == null || !Set.of("FROZEN", "PARTIAL").contains(context.availability())) {
 			return new Resolved(project(checked, context, null), null);
 		}
@@ -178,26 +205,80 @@ public class QmsInspectionPieceEntryService {
 							&& e.fingerprint() != null
 							&& e.fingerprint().matches("[0-9a-f]{64}"),
 					"MES入站记录与原检验工单工序不符");
-			try {
-				LocalDateTime.parse(e.capturedAt());
-			} catch (RuntimeException invalid) {
-				throw new com.kitex.common.core.exception.CheckedException("MES入站记录开始时间无效");
-			}
-			entry =
-					new Entry(
-							e.sessionId(),
-							e.taskCode(),
-							e.produceTaskCode(),
-							e.sourceRouteNodeCode(),
-							e.workerCode(),
-							e.worksiteCode(),
-							e.requestId(),
-							e.capturedAt(),
-							e.fingerprint());
+			entry = observedEntry(e);
 		} else {
 			require(e == null, "未匹配的MES来源不能携带候选入站");
 		}
 		return view(checked, source.availability(), entry);
+	}
+
+	/** 核对受检样本、完工收件和工件实际入站轮次，复检始终不产生首检资格。 */
+	static View projectRework(QmsInspectionPieceService.Checked checked,
+			MesInspectionPieceEntryDTO.ReworkObservation source) {
+		var task = checked.task();
+		String request = task.getSourceRequestId();
+		require(source != null && MesInspectionPieceEntryDTO.REWORK_SCHEMA.equals(source.schemaVersion())
+						&& task.getTenantId().toString().equals(source.tenantId())
+						&& task.getFactoryCode().equals(source.factoryCode())
+						&& task.getId().toString().equals(source.inspectionId())
+						&& request != null && request.startsWith(QmsPieceReworkEpochDTO.SOURCE_PREFIX)
+						&& request.equals(source.sourceRequestId())
+						&& checked.piece().identifier().equals(source.identifier()),
+				"返工入站来源与实际复检样本不符");
+
+		String availability = source.availability();
+		var attempt = source.attempt();
+		if ("SCHEMA_UNAVAILABLE".equals(availability) || "SOURCE_UNAVAILABLE".equals(availability)) {
+			require(attempt == null && source.entry() == null, "不可用的返工来源不能携带候选证据");
+			return view(checked, "SOURCE_UNAVAILABLE".equals(availability)
+					? "PRODUCTION_BASIS_UNAVAILABLE" : availability, null);
+		}
+		require(availability != null && Set.of("MATCHED", "NOT_RECORDED", "AMBIGUOUS").contains(availability)
+						&& attempt != null && primary(attempt.completionReceiptId()) && primary(attempt.reportId())
+						&& primary(attempt.taskId()) && primary(attempt.arrangeId())
+						&& Objects.equals(task.getOrderNo(), attempt.taskCode())
+						&& Objects.equals(task.getSourceTaskCode(), attempt.produceTaskCode()),
+				"返工入站来源缺少明确报工轮次");
+		if (QmsPieceReworkEpochDTO.isEpochSource(request)) {
+			require(attempt.completionVersion() > 0
+							&& request.equals(QmsPieceReworkEpochDTO.SOURCE_PREFIX + QmsPieceReworkEpochDTO.REQUEST_PREFIX
+									+ attempt.reportId() + ":V" + attempt.completionVersion()),
+					"返工入站与本次独立完工请求不符");
+		} else {
+			require(attempt.completionVersion() == 0, "初次复检不能使用后续返工完工入站记录");
+		}
+
+		var e = source.entry();
+		Entry entry = null;
+		if ("MATCHED".equals(availability)) {
+			require(e != null && primary(e.sessionId())
+							&& attempt.taskCode().equals(e.taskCode())
+							&& attempt.produceTaskCode().equals(e.produceTaskCode())
+							&& e.sourceRouteNodeCode() != null && !e.sourceRouteNodeCode().isBlank()
+							&& e.workerCode() != null && !e.workerCode().isBlank()
+							&& e.requestId() != null && e.requestId().matches("[A-Za-z0-9._:-]{16,100}")
+							&& e.fingerprint() != null && e.fingerprint().matches("[0-9a-f]{64}"),
+					"返工入站记录与本次报工不符");
+			entry = observedEntry(e);
+		} else {
+			require(e == null, "未匹配的返工来源不能携带候选入站");
+		}
+		var evidence = new ReworkEvidence(attempt.completionReceiptId(), attempt.reportId(),
+				attempt.taskId(), attempt.arrangeId(), attempt.completionVersion());
+		return new View(QmsInspectionPieceEntryDTO.SCHEMA, task.getTenantId().toString(), task.getFactoryCode(),
+				task.getId().toString(), checked.piece().id(), checked.piece().identifier(), checked.row().getBasisFingerprint(),
+				availability, entry, false, "CURRENT_READ", null, evidence);
+	}
+
+	private static Entry observedEntry(MesWorkpieceTimeDTO.EntrySource entry) {
+		try {
+			LocalDateTime.parse(entry.capturedAt());
+		} catch (RuntimeException invalid) {
+			throw new com.kitex.common.core.exception.CheckedException("MES入站记录开始时间无效");
+		}
+		return new Entry(entry.sessionId(), entry.taskCode(), entry.produceTaskCode(),
+				entry.sourceRouteNodeCode(), entry.workerCode(), entry.worksiteCode(), entry.requestId(),
+				entry.capturedAt(), entry.fingerprint());
 	}
 
 	/**

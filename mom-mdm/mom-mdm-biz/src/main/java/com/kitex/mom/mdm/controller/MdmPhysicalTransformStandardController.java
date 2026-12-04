@@ -80,4 +80,13 @@ public class MdmPhysicalTransformStandardController {
     public R<MdmPhysicalTransformStandardDTO.Frozen> resolve(@RequestBody MdmPhysicalTransformStandardDTO.ResolveQuery query) {
         return R.ok(service.resolveReleased(query));
     }
+
+    /** 同组织的 MES 执行模板候选查询，仅接受保留本人认证的内部调用。 */
+    @Inner
+    @PostMapping("/internal/template-options")
+    @PreAuthorize("@pms.hasPermission('mesExecutionTemplate:edit')")
+    public R<MdmPhysicalTransformStandardDTO.TemplateOptions> templateOptions(
+            @RequestBody MdmPhysicalTransformStandardDTO.TemplateOptionsQuery query) {
+        return R.ok(service.templateOptions(query));
+    }
 }

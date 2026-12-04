@@ -13,6 +13,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.context.request.RequestContextHolder;
 
+import java.util.function.Predicate;
+
 /**
  * 只从独立后台消费，每条恢复实际组织；收件和人员查询不触发数量事务。
  */
@@ -42,13 +44,24 @@ public class MesInspectionEventApplicationDispatcher {
             if (consume(row.getTenantId(), row.getFactoryCode(), row.getId())) applied++;
         }
         for (var row : plans.candidates())
-            deliverPlan(row.getTenantId(), row.getFactoryCode(), row.getId(), false);
+            deliverPlan(row.getTenantId(), row.getFactoryCode(), row.getId(), plans::deliver);
         for (var row : plans.reworkCandidates())
-            deliverPlan(row.getTenantId(), row.getFactoryCode(), row.getId(), true);
+            deliverPlan(row.getTenantId(), row.getFactoryCode(), row.getId(), plans::deliverRework);
         return applied;
     }
 
-    private void deliverPlan(Long tenant, String factory, Long id, boolean rework) {
+    /** 同一个后台任务扫描再次完工的 PLAN 待发，沿用原来的组织恢复规则。 */
+    public int scanSuccessorPlans(MesPieceReworkSuccessorPlan successors) {
+        int received = 0;
+        for (var row : successors.candidates()) {
+            if (deliverPlan(row.tenantId(), row.factoryCode(), row.id(), successors::deliver)) {
+                received++;
+            }
+        }
+        return received;
+    }
+
+    private boolean deliverPlan(Long tenant, String factory, Long id, Predicate<Long> deliver) {
         Long oldTenant = TenantContextHolder.getTenantId();
         String oldFactory = FactoryContextHolder.getFactoryCode();
         boolean oldSkip = TenantContextHolder.getTenantSkip(),
@@ -60,10 +73,10 @@ public class MesInspectionEventApplicationDispatcher {
             FactoryContextHolder.clear();
             TenantContextHolder.setTenantId(tenant);
             FactoryContextHolder.setFactoryCode(factory);
-            if (rework) plans.deliverRework(id);
-            else plans.deliver(id);
+            return deliver.test(id);
         } catch (RuntimeException failure) {
             log.warn("PLAN来源通知未提交，保留原件，id={}，异常类型={}", id, failure.getClass().getSimpleName());
+            return false;
         } finally {
             TenantContextHolder.clear();
             FactoryContextHolder.clear();

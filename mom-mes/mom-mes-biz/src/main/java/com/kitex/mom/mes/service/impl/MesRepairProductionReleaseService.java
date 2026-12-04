@@ -27,6 +27,7 @@ import com.kitex.mom.mes.service.MesDeviceGateService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -48,6 +49,7 @@ public class MesRepairProductionReleaseService {
     private final RemoteMdmFactoryAccessService factories;
     private final MesDeviceGateService deviceGate;
     private final MesRepairResumeEventService resumeEvents;
+    private final MesRepairRunEvidenceReader resumeRuns;
 
     private static void require(boolean okay, String message) {
         if (!okay) throw new CheckedException(message);
@@ -80,8 +82,9 @@ public class MesRepairProductionReleaseService {
         return stops.selectPage(new Page<>(current, size), query);
     }
 
+    /** 读取原停工门禁、复工来源和适用的 PLAN 投递历史。 */
     @PreAuthorize("@pms.hasPermission('mesTaskArrange:show')")
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public Map<String, Object> view(Long stopId, long current) {
         String factory = access("read");
         require(current >= 1 && current <= 100000, "页码无效");
@@ -98,6 +101,9 @@ public class MesRepairProductionReleaseService {
         result.put("latest", decision.latest());
         result.put("fingerprint", decision.fingerprint());
         var writeback = resumeEvents.byStop(stopId, factory);
+        var actualResume = stopEvidence(stop);
+        readActualResume(stop, actualResume, writeback, factory);
+        result.put("actualResume", actualResume);
         result.put("planWriteback", writeback);
         result.put("planWritebackHistory", resumeEvents.history(writeback == null ? null : writeback.getId(), factory));
         result.put("allowed", decision.allowed());
@@ -109,10 +115,10 @@ public class MesRepairProductionReleaseService {
     }
 
     /**
-     * 从真实停工账逐行复核当前MES复产批准，不把TPM完成或MDM资格恢复自动推断为复产。
-     * 一个维修任务最多投影30条停工；超限明确失败，不能静默裁剪后宣称全部批准。
+     * 按真实停工账逐行复核当前 MES 放行和历史实际开工。
+     * 一个维修任务最多投影 30 条停工；同一数据库快照确定停工窗口、加工段和当时生效的批准。
      */
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public MesRepairAgentReleaseEvidence.Result agentEvidence(MesRepairAgentReleaseEvidence.Query query) {
         String factory = access("read");
         require(query != null && factory.equals(query.getFactoryCode()), "MES维修调查工厂与当前实际工厂不一致");
@@ -137,9 +143,7 @@ public class MesRepairProductionReleaseService {
                 .setVerifiedResumeEventCount(0).setPlanReceivedEventCount(0)
                 .setReleaseApplicable(false).setAllCurrentStopsApproved(false);
         for (MesRepairArrangeStop row : affected) {
-            var item = new MesRepairAgentReleaseEvidence.Stop()
-                    .setStopId(row.getId().toString()).setArrangeCode(row.getArrangeCode())
-                    .setDeviceCode(row.getDeviceCode()).setCurrentStop(false).setApproved(false);
+            var item = stopEvidence(row);
             result.getStops().add(item);
             result.getEvidenceRefs().add("MES:mes_repair_arrange_stop:" + row.getId());
             try {
@@ -177,41 +181,75 @@ public class MesRepairProductionReleaseService {
         return result;
     }
 
-    /**
-     * 从同停工的真实切段 Outbox 核验复工，不把复产批准或 PLAN 收件误记为车间已复工/PLAN 已处理。
-     * 无 Outbox 也可能是无 PLAN 计划号的派工，因此只能说“未见可核验事件”。
-     */
+    /** 汇总逐停工的已核复工来源与独立 PLAN 收件，未知数据保留待核原因。 */
     private void appendActualResume(MesRepairArrangeStop stop, MesRepairAgentReleaseEvidence.Stop item,
                                     MesRepairAgentReleaseEvidence.Result result, String factory) {
         try {
-            MesRepairResumeOutbox event = resumeEvents.byStop(stop.getId(), factory);
-            if (event == null) return;
-            MesRepairResumeEvidence proof = resumeEvents.evidence(event.getId(), factory);
-            if (!Boolean.TRUE.equals(proof.getSourceValid())
-                    || !Objects.equals(proof.getStopId(), stop.getId())
-                    || !Objects.equals(proof.getFactoryCode(), factory)) {
-                result.getResumeDataGaps().add("停工派工" + stop.getId() + "的复工切段来源不一致");
+            readActualResume(stop, item, resumeEvents.byStop(stop.getId(), factory), factory);
+        } catch (RuntimeException unavailable) {
+            item.setResumeEvidenceGap("原复工来源无法核验");
+        }
+        if (item.getResumeEvidenceGap() != null) {
+            result.getResumeDataGaps().add("停工派工" + stop.getId() + "：" + item.getResumeEvidenceGap());
+        }
+        if (item.getResumeProofSource() == null) {
+            return;
+        }
+        result.setVerifiedResumeEventCount(result.getVerifiedResumeEventCount() + 1);
+        if (item.getResumeOutboxId() != null) {
+            result.getEvidenceRefs().add("MES:mes_repair_resume_outbox:" + item.getResumeOutboxId());
+        } else {
+            result.getEvidenceRefs().add("MES:mes_task_execution_segment:" + item.getResumeSegmentId());
+            String releaseRef = "MES:mes_repair_production_release:" + item.getResumeReleaseId();
+            if (!result.getEvidenceRefs().contains(releaseRef)) {
+                result.getEvidenceRefs().add(releaseRef);
+            }
+        }
+        if (item.getPlanInboxId() != null) {
+            result.setPlanReceivedEventCount(result.getPlanReceivedEventCount() + 1);
+        } else if ("DELIVERED".equals(item.getPlanDeliveryStatus())) {
+            result.getResumeDataGaps().add("复工事件" + item.getResumeOutboxId() + "标记已投递但缺少PLAN收件回执");
+        }
+    }
+
+    /** 有发件沿用原核验。仅无发件且原工单确无直接计划号时，回核 MES 原加工段。 */
+    private void readActualResume(MesRepairArrangeStop stop, MesRepairAgentReleaseEvidence.Stop item,
+                                  MesRepairResumeOutbox event, String factory) {
+        try {
+            if (event == null) {
+                resumeRuns.populate(stop, item);
                 return;
             }
-            item.setResumeOutboxId(event.getId().toString())
+            MesRepairResumeEvidence proof = resumeEvents.evidence(event.getId(), factory);
+            require(Boolean.TRUE.equals(proof.getSourceValid())
+                            && Objects.equals(proof.getStopId(), stop.getId())
+                            && Objects.equals(proof.getFactoryCode(), factory)
+                            && proof.getSegmentId() != null && proof.getReleaseId() != null,
+                    "原PLAN发件的复工切段来源不一致");
+            item.setPlanReceiptApplicable(true)
+                    .setResumeSegmentId(proof.getSegmentId().toString())
+                    .setResumeReleaseId(proof.getReleaseId().toString())
+                    .setResumeOutboxId(event.getId().toString())
                     .setResumeEventId(proof.getEventId())
                     .setResumeSourceFingerprint(proof.getPayloadFingerprint())
                     .setResumedAt(proof.getResumedTime())
-                    .setPlanDeliveryStatus(event.getStatus());
-            result.setVerifiedResumeEventCount(result.getVerifiedResumeEventCount() + 1);
-            result.getEvidenceRefs().add("MES:mes_repair_resume_outbox:" + event.getId());
-            if ("DELIVERED".equals(event.getStatus())) {
-                if (event.getPlanInboxId() == null) {
-                    result.getResumeDataGaps().add("复工事件" + event.getId() + "标记已投递但缺少PLAN收件回执");
-                } else {
-                    item.setPlanInboxId(event.getPlanInboxId().toString())
-                            .setPlanEventStatus(event.getPlanEventStatus());
-                    result.setPlanReceivedEventCount(result.getPlanReceivedEventCount() + 1);
-                }
+                    .setPlanDeliveryStatus(event.getStatus())
+                    .setResumeProofSource("PLAN_OUTBOX");
+            if ("DELIVERED".equals(event.getStatus()) && event.getPlanInboxId() != null) {
+                item.setPlanInboxId(event.getPlanInboxId().toString())
+                        .setPlanEventStatus(event.getPlanEventStatus());
             }
+        } catch (CheckedException invalid) {
+            item.setResumeEvidenceGap(invalid.getMessage());
         } catch (RuntimeException unavailable) {
-            result.getResumeDataGaps().add("停工派工" + stop.getId() + "的真实复工事件无法核验");
+            item.setResumeEvidenceGap("原复工来源无法核验");
         }
+    }
+
+    private MesRepairAgentReleaseEvidence.Stop stopEvidence(MesRepairArrangeStop stop) {
+        return new MesRepairAgentReleaseEvidence.Stop()
+                .setStopId(stop.getId().toString()).setArrangeCode(stop.getArrangeCode())
+                .setDeviceCode(stop.getDeviceCode()).setCurrentStop(false).setApproved(false);
     }
 
     /**

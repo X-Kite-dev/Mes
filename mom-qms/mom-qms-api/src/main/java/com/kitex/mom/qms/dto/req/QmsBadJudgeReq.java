@@ -19,6 +19,9 @@ public class QmsBadJudgeReq {
 
     private Long id;
 
+    /** 原工序全检样本标识。逐件返工时按一件登记，其余 NCR 为空。 */
+    private Long procedurePieceId;
+
     /**
      * 不良类型
      */

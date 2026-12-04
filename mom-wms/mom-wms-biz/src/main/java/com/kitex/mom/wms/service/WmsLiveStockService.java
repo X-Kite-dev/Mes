@@ -92,7 +92,7 @@ public interface WmsLiveStockService extends IService<WmsLiveStockEntity> {
     void transferIn(WmsInoutFlowEntity sourceFlow, String warehouseCode, String warehouseName,
                     String siteCode, String siteName, String containerCode);
 
-    /** 组织调拨在接收方实际上下文写入库存并返回独立实物标识。 */
+    /** 在接收方实际租户和工厂写入调拨库存，返回本事务新增的实物库存行主键。 */
     Long transferInWithEvidence(WmsInoutFlowEntity sourceFlow, String warehouseCode, String warehouseName,
                                 String siteCode, String siteName, String containerCode);
 

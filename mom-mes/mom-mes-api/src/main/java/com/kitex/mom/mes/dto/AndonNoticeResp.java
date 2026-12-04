@@ -91,6 +91,10 @@ public class AndonNoticeResp {
      */
     @Schema(description = "故障分类名称", name = "faultName")
     private String faultName;
+
+    /** 安灯受理时的分类规则，历史原单未保留时为空。 */
+    @Schema(description = "受理时的故障分类规则")
+    private String faultClassMode;
     /**
      * 故障描述
      */

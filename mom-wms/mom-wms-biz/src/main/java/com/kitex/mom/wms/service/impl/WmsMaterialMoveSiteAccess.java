@@ -32,6 +32,14 @@ public class WmsMaterialMoveSiteAccess {
         require(ButtonMoveSiteTypeEnum.ADD, warehouseCode);
     }
 
+    /** 反向移库单独核对本仓按钮，普通移动权限不参与判断。 */
+    public boolean canReverse(String warehouseCode) {
+        requireOrganization();
+        return StrUtil.isNotBlank(warehouseCode) && warehouseCode.equals(warehouseCode.strip())
+                && !warehouseCode.contains("*") && !warehouseCode.contains("?")
+                && permissions.hasPermission(ButtonMoveSiteTypeEnum.REVERSE.getCode() + "_" + warehouseCode);
+    }
+
     public void requireViewRow(WmsMaterialMoveSiteEntity row) {
         requireOrganization();
         if (row == null || !Objects.equals(TenantContextHolder.getTenantId(), row.getTenantId())

@@ -3,6 +3,7 @@ package com.kitex.mom.mes.mapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.kitex.mom.mes.entity.MesTerminalExecutionCommandEntity;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 
@@ -39,4 +40,32 @@ public interface MesTerminalExecutionCommandMapper extends BaseMapper<MesTermina
     java.util.List<MesTerminalExecutionCommandEntity> pending(@Param("tenantId") Long tenantId,
                                                               @Param("factoryCode") String factoryCode,
                                                               @Param("arrangeId") Long arrangeId);
+
+	/** 对旧库只查目录，并核当前角色能调用恢复所需入口和原触发器的内部验真。 */
+	@Select("""
+			SELECT NOT EXISTS (
+				SELECT 1 FROM (VALUES
+					('mom_mes.terminal_rework_finish_recovery_ready_467()'),
+					('mom_mes.terminal_rework_finish_basis_467(bigint,text,bigint)'),
+					('mom_mes.capture_terminal_rework_finish_recovery_467(bigint,text,bigint)'),
+					('mom_mes.terminal_rework_finish_recovery_authorized_467(bigint,text,bigint,text,text)')
+				) AS required(signature)
+				WHERE has_function_privilege(to_regprocedure(required.signature), 'EXECUTE') IS DISTINCT FROM true
+			)
+			""")
+	boolean recoveryInstalled();
+
+	/** 读取实际目录是否允许冻结和恢复正轮完工。 */
+	@Select("SELECT mom_mes.terminal_rework_finish_recovery_ready_467()")
+	Boolean recoveryReady();
+
+	/** 读真实派工轮次、有效报工及实际用量可核性，普通移动派工返回空。 */
+	@Select("SELECT mom_mes.terminal_rework_finish_basis_467(#{tenant}, #{factory}, #{arrange})::text")
+	@Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+	String recoveryBasis(@Param("tenant") Long tenant, @Param("factory") String factory, @Param("arrange") Long arrange);
+
+	/** 原工单和原命令均已锁定，在同一事务固化 UNKNOWN 原件与本轮恢复权威。 */
+	@Select("SELECT mom_mes.capture_terminal_rework_finish_recovery_467(#{tenant}, #{factory}, #{command})")
+	@Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+	Boolean captureRecovery(@Param("tenant") Long tenant, @Param("factory") String factory, @Param("command") Long command);
 }

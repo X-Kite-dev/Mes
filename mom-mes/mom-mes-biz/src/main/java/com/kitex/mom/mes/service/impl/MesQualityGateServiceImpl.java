@@ -512,6 +512,9 @@ public class MesQualityGateServiceImpl implements MesQualityGateService {
                         .setGateMode(QualityGateModeEnum.NONE.name())
                         .setPhase(phase);
         if (!"1".equals(produceTask.getIsInspection())) {
+			if ("0".equals(produceTask.getIsInspection())) {
+				decision.setApplicableStages(List.of());
+			}
             return decision.setAllowed(true)
                     .setGateMode(QualityGateModeEnum.NONE.name())
                     .setPassed(true)
@@ -524,6 +527,14 @@ public class MesQualityGateServiceImpl implements MesQualityGateService {
             return decision.setAllowed(true).setPassed(false).setMessage("质量门未启用；未提供检验放行依据");
         }
         Set<String> configuredTypes = inspectionTypes(rule);
+		// 原报工保存普通检验全集；当前门禁仍只阻断该动作适用的阶段。
+		decision.setApplicableStages(List.of(
+						ProcedureLabelTypeEnum.FIRST.name(),
+						ProcedureLabelTypeEnum.MIDDLE.name(),
+						ProcedureLabelTypeEnum.LAST.name())
+				.stream()
+				.filter(configuredTypes::contains)
+				.toList());
         Set<String> requiredTypes =
                 phaseTypes.stream()
                         .filter(configuredTypes::contains)

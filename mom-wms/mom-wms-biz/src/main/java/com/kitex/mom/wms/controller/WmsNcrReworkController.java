@@ -2,11 +2,18 @@ package com.kitex.mom.wms.controller;
 
 import com.kitex.common.core.util.R;
 import com.kitex.common.security.annotation.Inner;
+import com.kitex.mom.wms.dto.WmsNcrReworkActivityDTO.Criteria;
+import com.kitex.mom.wms.dto.WmsNcrReworkActivityDTO.Report;
+import com.kitex.mom.wms.dto.WmsNcrReworkActivityDTO.Warehouse;
 import com.kitex.mom.wms.dto.WmsNcrReworkDTO.*;
+import com.kitex.mom.wms.service.rework.WmsNcrReworkActivityService;
 import com.kitex.mom.wms.service.rework.WmsNcrReworkService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.format.annotation.DateTimeFormat;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.LocalDate;
 import java.util.List;
 
 /**
@@ -18,6 +25,7 @@ import java.util.List;
 @RequestMapping("/material/wmsLiveStock/quality/ncr-rework")
 public class WmsNcrReworkController {
 	private final WmsNcrReworkService service;
+	private final WmsNcrReworkActivityService activity;
 
 	/**
 	 * 读取真实片段并冻结实际基本单位，不写库存。
@@ -63,5 +71,26 @@ public class WmsNcrReworkController {
 			@RequestParam(required = false) String parentOperationId,
 			@RequestParam(required = false) String stockId) {
 		return R.ok(service.results(parentOperationId, stockId));
+	}
+
+	/** 统计选择器仅返回当前工厂可核质量原件的仓库。 */
+	@GetMapping("/activity/warehouses")
+	@PreAuthorize("@pms.hasPermission('bad:show') and @pms.hasPermission('wmsQualityStatus:show')")
+	public R<List<Warehouse>> activityWarehouses() {
+		return R.ok(activity.readableWarehouses());
+	}
+
+	/** 办理时间按原业务日查询，原仓权限在服务内独立核验。 */
+	@GetMapping("/activity")
+	@PreAuthorize("@pms.hasPermission('bad:show') and @pms.hasPermission('wmsQualityStatus:show')")
+	public R<Report> report(
+			@RequestParam String warehouseCode,
+			@RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from,
+			@RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to,
+			@RequestParam(required = false) String materialCode,
+			@RequestParam(required = false) String holdNo,
+			@RequestParam(defaultValue = "1") int page,
+			@RequestParam(defaultValue = "20") int size) {
+		return R.ok(activity.report(new Criteria(warehouseCode, from, to, materialCode, holdNo), page, size));
 	}
 }

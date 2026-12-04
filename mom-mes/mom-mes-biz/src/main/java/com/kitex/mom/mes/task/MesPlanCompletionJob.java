@@ -23,10 +23,12 @@ public class MesPlanCompletionJob {
     private final MesPlanCompletionOutboxMapper outboxes;
     private final MesPlanCompletionWorker worker;
     private final MesPlanCompletionRetryService retries;
+    private final MesOutsourceTerminalPlanDispatch outsourceTerminal;
 
     @XxlJob("mes_plan_completion_dispatch")
     public void dispatch() {
         log.info("MES完工通知已投递数量={}", dispatchDue(100));
+        log.info("委外末序实收计划回写已确认原件数={}", outsourceTerminal.dispatch());
     }
 
     public int dispatchDue(int limit) {

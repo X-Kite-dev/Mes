@@ -32,6 +32,26 @@ import java.time.LocalDateTime;
 @TenantTable
 public class MesTaskArrangeEntity extends BaseEntity<MesTaskArrangeEntity> {
 
+	/** 工站读取时标记批返工待确认判退实物投用，原派工状态仍沿实际单据。 */
+	@Schema(description = "批返工实物投用待确认")
+	@TableField(exist = false)
+	private Boolean batchReworkExecutionHeld;
+
+	/** 该派工归属按原判退份额建立的正式批返工单。 */
+	@Schema(description = "正式批返工派工")
+	@TableField(exist = false)
+	private Boolean nativeBatchRework;
+
+	/** 正式工位点交已使本派工进入已接收，详细实点凭证沿原号查询。 */
+	@Schema(description = "批返工工位实物已接收")
+	@TableField(exist = false)
+	private Boolean batchReworkStationReceived;
+
+	/** 本批实物已经通过专用首次开工，原派工已进入实际生产。 */
+	@Schema(description = "批返工已实际开工")
+	@TableField(exist = false)
+	private Boolean batchReworkStarted;
+
     /**
      * 派工单号
      */

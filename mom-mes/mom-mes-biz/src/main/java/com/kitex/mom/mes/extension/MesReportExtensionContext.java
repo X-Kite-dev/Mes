@@ -18,6 +18,8 @@ public class MesReportExtensionContext {
     private final String requestId;
     private final String factoryCode;
     private final String taskCode;
+    /** 实际派工主键，从已锁定的派工取得。 */
+    private final Long arrangeId;
     private final String arrangeCode;
     private final String produceTaskCode;
     private final String materialCode;
@@ -28,6 +30,12 @@ public class MesReportExtensionContext {
     private final String submittedIdentifier;
     private final String identifierType;
     private final BigDecimal quantity;
+    /** 当前执行的原路线或批准退回种类。 */
+    private final String executionKind;
+    /** 本派工是否已冻结组件装配槽位。 */
+    private final boolean assemblySlotsConfigured;
+    /** 原报工是否带操作员手工选择的耗料份额。 */
+    private final boolean manualMaterialSelection;
     private final ReportModeEnum reportMode;
     private final MesReportChannelEnum channel;
 }

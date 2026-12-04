@@ -1,6 +1,9 @@
 package com.kitex.mom.mes.service.impl;
 
 import com.kitex.mom.mes.dto.MesPhysicalTransformDTO;
+import com.kitex.mom.mes.dto.MesPhysicalTransformDTO.OutputMeasurement;
+import com.kitex.mom.mes.dto.MesPhysicalTransformDTO.OutputSpecification;
+import com.kitex.mom.mes.dto.MesPhysicalTransformSourceBundleDTO;
 import com.kitex.mom.mes.enums.ReportModeEnum;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
@@ -29,10 +32,42 @@ public class MesPhysicalTransformPlanner {
     public MesPhysicalTransformDTO.Calculation calculate(MesPhysicalTransformDTO.Plan plan,
                                                          MesPhysicalTransformDTO.Policy policy,
                                                          List<MesPhysicalTransformDTO.SourceFact> sources) {
+        return calculate(plan, policy, sources, Set.of());
+    }
+
+    /**
+     * 正式母件续轮使用本次锁内读取的永久板位消费。只读试算没有此资格，仍按完整工程布局核计。
+     */
+    public MesPhysicalTransformDTO.Calculation calculateFrozen(MesPhysicalTransformDTO.Plan plan,
+            MesPhysicalTransformDTO.Policy policy, MesPhysicalTransformSourceBundleDTO bundle) {
+        var entries = bundle.getSources();
+        Set<String> consumed = Set.of();
+        if (MesPhysicalTransformCodec.POLICY_VERSION_V2.equals(policy.getVersion())
+                && "DEPANEL".equals(policy.getOperationType())) {
+            require(entries.size() == 1 && entries.get(0).getConsumedPositions() != null,
+                    "联产拆板须核对同一精确母板的已消费板位");
+            var recorded = entries.get(0).getConsumedPositions();
+            consumed = new HashSet<>(recorded);
+            require(consumed.size() == recorded.size() && policy.getPositionCodes().containsAll(consumed),
+                    "已消费板位与母板冻结布局不一致");
+        }
+        return calculate(plan, policy, entries.stream().map(MesPhysicalTransformSourceBundleDTO.Entry::getSource).toList(),
+                consumed);
+    }
+
+    /** 合并原有计量规则与服务端已核板位，保留各板位独立的实物量和当量。 */
+    private MesPhysicalTransformDTO.Calculation calculate(MesPhysicalTransformDTO.Plan plan,
+            MesPhysicalTransformDTO.Policy policy, List<MesPhysicalTransformDTO.SourceFact> sources,
+            Set<String> consumedPositions) {
         require(plan != null && policy != null && sources != null && plan.getInputs() != null
                 && plan.getOutputs() != null && plan.getAllocations() != null, "投入产出完整正文和来源不能为空");
         var inputs = plan.getInputs();
         var outputs = plan.getOutputs();
+		boolean jointOutput = MesPhysicalTransformCodec.POLICY_VERSION_V2.equals(policy.getVersion());
+		Map<String, OutputSpecification> specifications = jointOutput
+				? policy.getOutputSpecifications().stream()
+						.collect(Collectors.toMap(OutputSpecification::getOutputSpecKey, Function.identity()))
+				: Map.of();
         require(!inputs.isEmpty() && inputs.size() <= MesPhysicalTransformCodec.MAX_SOURCES
                 && !outputs.isEmpty() && outputs.size() <= MesPhysicalTransformCodec.MAX_OUTPUTS
                 && !plan.getAllocations().isEmpty()
@@ -69,7 +104,7 @@ public class MesPhysicalTransformPlanner {
                 require(available.compareTo(BigDecimal.ONE) == 0 && used.compareTo(BigDecimal.ONE) == 0, "单件SN须完整1件投入");
             BigDecimal equivalent = used.multiply(factor);
             codec.amount(equivalent);
-            if (depanel) {
+            if (depanel && !jointOutput) {
                 requireWholeSnEquivalent(available.multiply(factor), "拆板完整来源当量");
                 requireWholeSnEquivalent(equivalent, "拆板投入当量");
                 requireWholeSnEquivalent(available.subtract(used).multiply(factor), "拆板剩余当量");
@@ -82,20 +117,28 @@ public class MesPhysicalTransformPlanner {
         }
         assertShape(policy.getOperationType(), inputs.size(), outputs.size());
 
-        Map<String, BigDecimal> outputQuantities = new TreeMap<>();
+        Map<String, BigDecimal> outputEquivalents = new TreeMap<>();
+		List<OutputMeasurement> outputMeasurements = new ArrayList<>();
         Set<String> outputIdentifiers = new HashSet<>();
-        Set<String> positions = new HashSet<>();
+        Set<String> positions = new HashSet<>(consumedPositions);
         Set<String> missingKeys = new HashSet<>();
         BigDecimal good = BigDecimal.ZERO;
+        BigDecimal ng = BigDecimal.ZERO;
         BigDecimal scrap = BigDecimal.ZERO;
         for (var output : outputs) {
             require(output != null, "输出行不能为空");
             codec.code(output.getOutputKey(), "输出键", 100);
-            require(!outputQuantities.containsKey(output.getOutputKey()), "输出键不能重复");
-            require(Objects.equals(policy.getOutputObjectType(), output.getObjectType()), "输出对象与政策不一致");
-            require(Set.of("GOOD", "SCRAP", "MISSING").contains(Objects.toString(output.getDisposition(), "")), "输出处置未明确");
-            boolean missing = "MISSING".equals(output.getDisposition());
+            require(!outputEquivalents.containsKey(output.getOutputKey()), "输出键不能重复");
+			var specification = outputSpecification(output, policy, jointOutput, specifications);
+            String disposition = Objects.toString(output.getDisposition(), "");
+            require(Set.of("GOOD", "NG", "SCRAP", "MISSING").contains(disposition), "输出处置未明确");
+			require(specification == null || !"INSPECTION".equals(specification.getQualityMode())
+					|| !"GOOD".equals(disposition), "需检产出须先登记待判，不能直接判合格");
+            boolean missing = "MISSING".equals(disposition);
             BigDecimal quantity = codec.quantity(output.getQuantity(), missing, "输出量");
+			// 分配边只使用共同当量。SN 是否完整仍取该规格的实物数量，不按折算量判定。
+			BigDecimal equivalent = specification == null ? quantity
+					: quantity.multiply(codec.quantity(specification.getEquivalenceFactor(), false, "产出规格当量系数"));
             if (missing) {
                 require(depanel && quantity.signum() == 0 && "".equals(output.getIdentifier()), "缺位只能是拆板中的零量空标识，不产生虚假实物");
                 missingKeys.add(output.getOutputKey());
@@ -104,25 +147,38 @@ public class MesPhysicalTransformPlanner {
                 require(outputIdentifiers.add(output.getIdentifier()) && !sourceIdentifiers.contains(output.getIdentifier()),
                         "输出实物标识重复或仍是投入母件标识");
                 require(!"SN".equals(output.getObjectType()) || quantity.compareTo(BigDecimal.ONE) == 0, "单件SN输出数量须为1");
-                if ("GOOD".equals(output.getDisposition())) good = good.add(quantity);
-                else scrap = scrap.add(quantity);
+                switch (disposition) {
+                    case "GOOD" -> good = good.add(equivalent);
+                    case "NG" -> ng = ng.add(equivalent);
+                    case "SCRAP" -> scrap = scrap.add(equivalent);
+                    default -> throw new IllegalStateException("非缺位输出处置未核实");
+                }
             }
             if (depanel) {
                 codec.code(output.getPositionCode(), "板位", 100);
                 require(policy.getPositionCodes().contains(output.getPositionCode()) && positions.add(output.getPositionCode()),
-                        "板位重复或不属于政策完整位置集合");
+                        "板位已处理、重复或不属于原工程布局");
+				require(specification == null || specification.getPositionCodes().contains(output.getPositionCode()),
+						"板位与所选工程产出规格不符");
             } else require("".equals(output.getPositionCode()), "非拆板动作不能伪造板位事实");
-            outputQuantities.put(output.getOutputKey(), quantity);
+			outputEquivalents.put(output.getOutputKey(), equivalent);
+			if (specification != null) {
+				outputMeasurements.add(new OutputMeasurement(output.getOutputKey(), specification.getOutputSpecKey(),
+						specification.getRole(), specification.getMaterialCode(), specification.getUnit(),
+						output.getObjectType(), disposition, output.getPositionCode(), codec.amount(quantity), codec.amount(equivalent)));
+			}
         }
         require(!depanel || policy.getPartialInputAllowed() || positions.size() == policy.getPositionCodes().size(),
-                "整拆必须明确全部位置的合格、报废或缺位，不能截断");
+                "整拆必须明确全部位置的合格、待判、报废或缺位，不能截断");
         if (depanel) {
             BigDecimal remaining = remainders.values().stream().map(BigDecimal::new).reduce(BigDecimal.ZERO, BigDecimal::add);
             int remainingPositionCount = policy.getPositionCodes().size() - positions.size();
             require(remainingPositionCount == 0 ? remaining.signum() == 0 : remaining.signum() > 0,
                     "板位已全处理时不能仍留母件余量，未选板位也不能在母件已耗尽后悬空");
-            require(remainingPositionCount == 0 || remaining.multiply(factor).compareTo(BigDecimal.valueOf(remainingPositionCount)) <= 0,
-                    "母件余量当量超过未选逐SN位置数量，不能遗漏实物");
+			BigDecimal positionCapacity = jointOutput ? remainingCapacity(specifications.values(), positions)
+					: BigDecimal.valueOf(remainingPositionCount);
+			require(remainingPositionCount == 0 || remaining.multiply(factor).compareTo(positionCapacity) <= 0,
+					"母件余量当量超过未选板位容量，不能遗漏实物");
         }
 
         Set<String> edges = new HashSet<>();
@@ -130,7 +186,7 @@ public class MesPhysicalTransformPlanner {
         Map<String, BigDecimal> allocatedOutputs = new HashMap<>();
         for (var allocation : plan.getAllocations()) {
             require(allocation != null && equivalents.containsKey(allocation.getStockId())
-                            && outputQuantities.containsKey(allocation.getOutputKey()) && !missingKeys.contains(allocation.getOutputKey()),
+                            && outputEquivalents.containsKey(allocation.getOutputKey()) && !missingKeys.contains(allocation.getOutputKey()),
                     "分配引用范围外投入/输出或零量缺位");
             require(edges.add(codec.snapshot(List.of(allocation.getStockId(), allocation.getOutputKey()))), "投入到输出的当量边重复");
             BigDecimal quantity = codec.quantity(allocation.getQuantity(), false, "分配当量");
@@ -139,10 +195,11 @@ public class MesPhysicalTransformPlanner {
         }
         equivalents.forEach((id, quantity) -> require(quantity.compareTo(allocatedInputs.getOrDefault(id, BigDecimal.ZERO)) == 0,
                 "源库存" + id + "投入当量与完整分配不守恒"));
-        outputQuantities.forEach((key, quantity) -> require(quantity.compareTo(allocatedOutputs.getOrDefault(key, BigDecimal.ZERO)) == 0,
-                "输出" + key + "数量与全部真实来源分配不守恒"));
+        outputEquivalents.forEach((key, quantity) -> require(quantity.compareTo(allocatedOutputs.getOrDefault(key, BigDecimal.ZERO)) == 0,
+                "输出" + key + "当量与全部真实来源分配不守恒"));
         BigDecimal equivalentTotal = equivalents.values().stream().reduce(BigDecimal.ZERO, BigDecimal::add);
-        require(equivalentTotal.compareTo(good.add(scrap)) == 0, "投入与合格/报废总当量不守恒");
+        require(equivalentTotal.compareTo(good.add(ng).add(scrap)) == 0,
+                "投入与合格、待判、报废的总当量不守恒");
 
         var result = new MesPhysicalTransformDTO.Calculation();
         result.setOperationType(policy.getOperationType());
@@ -151,6 +208,9 @@ public class MesPhysicalTransformPlanner {
         result.setInputQuantity(codec.amount(inputTotal));
         result.setInputEquivalent(codec.amount(equivalentTotal));
         result.setGoodQuantity(codec.amount(good));
+        if (ng.signum() > 0) {
+            result.setNgQuantity(codec.amount(ng));
+        }
         result.setScrapQuantity(codec.amount(scrap));
         result.setMissingPositionCount(Integer.toString(missingKeys.size()));
         result.setSourceRemainders(remainders);
@@ -158,8 +218,38 @@ public class MesPhysicalTransformPlanner {
         equivalents.forEach((id, quantity) -> equivalentTexts.put(id, codec.amount(quantity)));
         result.setSourceEquivalents(equivalentTexts);
         result.setRemainingPositions(policy.getPositionCodes().stream().filter(position -> !positions.contains(position)).toList());
+		if (jointOutput) {
+			result.setEquivalentUnit(policy.getOutputUnit());
+			result.setOutputs(List.copyOf(outputMeasurements));
+		}
         return result;
     }
+
+	/** 仅使用预检政策内的唯一规格，旧政策维持同一产出对象。 */
+	private OutputSpecification outputSpecification(MesPhysicalTransformDTO.Output output,
+			MesPhysicalTransformDTO.Policy policy, boolean jointOutput, Map<String, OutputSpecification> specifications) {
+		if (!jointOutput) {
+			require(output.getOutputSpecKey() == null && Objects.equals(policy.getOutputObjectType(), output.getObjectType()),
+					"输出对象与政策不一致");
+			return null;
+		}
+		String key = codec.code(output.getOutputSpecKey(), "产出规格键", 100);
+		var specification = specifications.get(key);
+		require(specification != null && Objects.equals(specification.getObjectType(), output.getObjectType()),
+				"输出规格不存在或实物对象不属于所选工程规格");
+		return specification;
+	}
+
+	/** 联产拆板的未选位置均是一个完整 SN，按其专属系数核对剩余容量。 */
+	private BigDecimal remainingCapacity(Collection<OutputSpecification> specifications, Set<String> selected) {
+		BigDecimal capacity = BigDecimal.ZERO;
+		for (var specification : specifications) {
+			long remaining = specification.getPositionCodes().stream().filter(position -> !selected.contains(position)).count();
+			BigDecimal factor = codec.quantity(specification.getEquivalenceFactor(), false, "产出规格当量系数");
+			capacity = capacity.add(factor.multiply(BigDecimal.valueOf(remaining)));
+		}
+		return capacity;
+	}
 
     /**
      * 每个板位对应完整单件；来源、投入和余量均不能留下分数SN或依赖舍入。
@@ -181,6 +271,13 @@ public class MesPhysicalTransformPlanner {
     }
 
     private void assertInputObject(String objectType, MesPhysicalTransformDTO.SourceFact source) {
+        if (source.getPhysicalObjectType() != null) {
+            require(source.getSourceReportId() == null && objectType.equals(source.getPhysicalObjectType())
+                            && Set.of("BATCH", "SN", "TRAVELER").contains(source.getPhysicalObjectType())
+                            && source.getIdentifier() != null && !source.getIdentifier().isBlank(),
+                    "原放行实物的对象类型或标识与目标工程不一致");
+            return;
+        }
         ReportModeEnum mode;
         try {
             mode = ReportModeEnum.fromCode(source.getReportMode());

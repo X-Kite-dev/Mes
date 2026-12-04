@@ -128,8 +128,16 @@ public class PlanIncomingAvailabilityImpactQueryService {
                 readiness = "UNKNOWN";
             }
         }
+        boolean allocationGap = lines.stream().anyMatch(line -> line.getMaterialEvidenceGap() != null);
+        if (allocationGap && !incomplete) {
+            gaps.add("PLAN需求" + lineage.demandNo() + "有待核的物料批准或预留，请核对对应需求行");
+        }
+        if ((allocationGap || !missingMaterials.isEmpty()) && !"BLOCKED".equals(readiness)) {
+            readiness = "UNKNOWN";
+        }
         List<PlanMrpShortageLineDTO> relevant = lines.stream()
                 .filter(line -> lineage.materialCodes.contains(line.getMaterialCode())
+                        || line.getMaterialEvidenceGap() != null
                         || line.getRecordedRemainingDemandNum() == null
                         || line.getRecordedRemainingDemandNum().signum() != 0)
                 .sorted(Comparator.comparing((PlanMrpShortageLineDTO line) ->
@@ -142,7 +150,7 @@ public class PlanIncomingAvailabilityImpactQueryService {
                 .setPurchaseOrderDetailIds(List.copyOf(lineage.orderDetailIds))
                 .setPurchasePlanNos(List.copyOf(lineage.purchasePlanNos))
                 .setMaterialAvailabilityStatus(readiness)
-                .setMaterialAvailableTime(incomplete ? null : source.getMaterialAvailableTime())
+                .setMaterialAvailableTime("UNKNOWN".equals(readiness) || incomplete ? null : source.getMaterialAvailableTime())
                 .setMaterialCount(source.getMaterialCount())
                 .setShortageCount(incomplete ? null : source.getShortageCount())
                 .setReservationRiskCount(source.getReservationRiskCount())
@@ -164,7 +172,7 @@ public class PlanIncomingAvailabilityImpactQueryService {
         return new PlanIncomingAvailabilityImpactDTO.MaterialBalance(line.getMrpId().toString(), receiptMaterial,
                 line.getMaterialCode(), line.getMaterialName(), line.getMaterialUnit(), line.getDemandWarehouseCode(),
                 quantityText(line.getGrossDemandNum()), quantityText(line.getAllocatedNum()),
-                quantityText(line.getRecordedRemainingDemandNum()));
+                quantityText(line.getRecordedRemainingDemandNum()), line.getMaterialEvidenceGap());
     }
 
     private String quantityText(BigDecimal quantity) {

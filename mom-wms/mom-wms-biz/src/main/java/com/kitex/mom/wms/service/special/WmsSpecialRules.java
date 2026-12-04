@@ -2,6 +2,7 @@ package com.kitex.mom.wms.service.special;
 
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.mom.wms.dto.WmsSpecialMovementDTO.*;
+import com.kitex.mom.wms.dto.WmsSpecialMovementQuantity;
 
 import java.math.BigDecimal;
 import java.util.*;
@@ -28,13 +29,7 @@ public final class WmsSpecialRules {
 	}
 
 	public static BigDecimal quantity(String value) {
-		require(value != null && value.matches("(?:0|[1-9][0-9]{0,14})(?:\\.[0-9]{1,6})?"),
-				"数量须为普通十进制正数，最多六位小数");
-		var number = new BigDecimal(value);
-		require(number.signum() > 0 && Double.isFinite(number.doubleValue()) &&
-						BigDecimal.valueOf(number.doubleValue()).compareTo(number) == 0,
-				"数量超出现有库存引擎的精确计量范围，请拆分办理");
-		return number;
+		return WmsSpecialMovementQuantity.read(value);
 	}
 
 	public static String number(BigDecimal value) {

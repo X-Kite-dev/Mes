@@ -48,6 +48,15 @@ public class QmsReworkResultPublisherImpl implements QmsReworkResultPublisher {
     @Transactional(rollbackFor = Exception.class)
     public void publish(String inspectionType, Long qmsTaskId) {
         if (qmsTaskId == null || StrUtil.isBlank(inspectionType)) return;
+        if ("PROCEDURE".equalsIgnoreCase(inspectionType.strip()) && outbox.epochInstalled()) {
+            Long tenant = TenantContextHolder.getTenantId();
+            String factory = FactoryContextHolder.getFactoryCode();
+            Long original = outbox.captureEpoch(tenant, factory, qmsTaskId, IdWorker.getId());
+            if (original != null) {
+                afterEpochCommit(tenant, factory, original);
+                return;
+            }
+        }
         QmsReworkOrderEntity order =
                 reworkOrderMapper.selectOne(
                         scopedOrders()
@@ -56,7 +65,9 @@ public class QmsReworkResultPublisherImpl implements QmsReworkResultPublisher {
                                         inspectionType.trim().toUpperCase(Locale.ROOT))
                                 .eq(QmsReworkOrderEntity::getReinspectionTaskId, qmsTaskId)
                                 .last("FOR UPDATE"));
-        if (order == null) return;
+        if (order == null || reworkOrderMapper.isTerminalPieceRework(order)) {
+            return;
+        }
         publish(order);
     }
 
@@ -70,6 +81,15 @@ public class QmsReworkResultPublisherImpl implements QmsReworkResultPublisher {
                                 .last("FOR UPDATE"));
         if (order == null || order.getReinspectionTaskId() == null) {
             throw new IllegalStateException("返工协调单不存在或尚未生成复检任务");
+        }
+        if (reworkOrderMapper.isTerminalPieceRework(order)) {
+            Long event = outbox.epochInstalled()
+                    ? outbox.retryEpoch(order.getTenantId(), order.getFactoryCode(), order.getId()) : null;
+            if (event == null) {
+                throw new IllegalStateException("原复检已撤回，当前新尝试没有可重试的结果");
+            }
+            afterEpochCommit(order.getTenantId(), order.getFactoryCode(), event);
+            return;
         }
         var pending =
                 outbox.selectOne(
@@ -202,6 +222,16 @@ public class QmsReworkResultPublisherImpl implements QmsReworkResultPublisher {
                         dispatcher.dispatch(row.getTenantId(), row.getFactoryCode(), row.getId());
                     }
                 });
+    }
+
+    /** 新版本的结果事务提交后才能交给 MES，传输失败由原件队列接管。 */
+    private void afterEpochCommit(Long tenant, String factory, Long event) {
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                dispatcher.dispatchEpoch(tenant, factory, event);
+            }
+        });
     }
 
     private void installed() {

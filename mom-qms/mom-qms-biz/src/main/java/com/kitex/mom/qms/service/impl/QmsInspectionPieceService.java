@@ -9,6 +9,7 @@ import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.qms.dto.QmsInspectionPieceDTO.*;
 import com.kitex.mom.qms.dto.inspection.InspectionItemResultRecord;
+import com.kitex.mom.qms.dto.inspection.QmsPieceReworkEpochDTO;
 import com.kitex.mom.qms.entity.*;
 import com.kitex.mom.qms.mapper.QmsInspectionPieceMapper;
 import com.kitex.mom.qms.mapper.QmsInspectionPieceMapper.Row;
@@ -49,7 +50,30 @@ public class QmsInspectionPieceService {
     }
 
     void anonymous(QmsInspectionProcedureTaskEntity task) {
-        if (installed()) require(count(task) == 0, "此任务已采用逐件全检，请从逐件检验入口继续");
+        if (installed()) {
+            requireAnonymousAllowed(task);
+            require(count(task) == 0, "此任务已采用逐件全检，请从逐件检验入口继续");
+        }
+    }
+
+    /** 逐件返工的子检验不能免检或用匿名结果替代原件复检。 */
+    void requireAnonymousAllowed(QmsInspectionProcedureTaskEntity task) {
+        require(reworkOrigin(task) == null, "本件返工须复扫原规范码逐件复检");
+    }
+
+    /** 同厂原协调单确定首检样本和规范码，普通复检沿原采样方案办理。 */
+    QmsInspectionPieceMapper.ReinspectionOrigin reworkOrigin(QmsInspectionProcedureTaskEntity task) {
+        String request = task.getSourceRequestId();
+        if (QmsPieceReworkEpochDTO.isEpochSource(request)) {
+            var origin = mapper.epochOrigin(task.getTenantId(), task.getFactoryCode(), task.getId(), request);
+            require(origin != null, "该次复检缺少正式收件和原件规范码");
+            return origin;
+        }
+        String prefix = QmsPieceReworkEpochDTO.SOURCE_PREFIX;
+        if (request == null || !request.startsWith(prefix) || !mapper.reworkIdentityInstalled()) {
+            return null;
+        }
+        return mapper.reinspectionOrigin(task.getTenantId(), task.getFactoryCode(), request.substring(prefix.length()));
     }
 
     private long count(QmsInspectionProcedureTaskEntity task) {
@@ -179,6 +203,10 @@ public class QmsInspectionPieceService {
         ready();
         var original = original(command);
         require(Objects.equals(task.getId(), id(command.taskId())), "逐件检验父任务不一致");
+        var expected = reworkOrigin(task);
+        if (expected != null) {
+            require(expected.canonical().equals(command.identifier()), "请复扫返工原件的规范码：" + expected.canonical());
+        }
         var previous = existing(original);
         if (previous != null) return new Context(previous, null, Map.of(), receipt(previous));
         require(
@@ -349,7 +377,7 @@ public class QmsInspectionPieceService {
         var actual =
                 details.list(
                         new LambdaQueryWrapper<QmsInspectionProcedureTaskDetailEntity>()
-                                .eq(QmsInspectionProcedureTaskDetailEntity::getTaskId, task.getId())
+                                .apply("CAST(task_id AS text) = {0}", task.getId().toString())
                                 .eq(
                                         QmsInspectionProcedureTaskDetailEntity::getTenantId,
                                         task.getTenantId())
@@ -430,7 +458,7 @@ public class QmsInspectionPieceService {
         var actual =
                 details.list(
                         new LambdaQueryWrapper<QmsInspectionProcedureTaskDetailEntity>()
-                                .eq(QmsInspectionProcedureTaskDetailEntity::getTaskId, taskId)
+                                .apply("CAST(task_id AS text) = {0}", taskId.toString())
                                 .eq(
                                         QmsInspectionProcedureTaskDetailEntity::getTenantId,
                                         task.getTenantId())

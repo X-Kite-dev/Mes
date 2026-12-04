@@ -38,6 +38,7 @@ public class MesDispatchAllocationService {
 	private final MesTaskArrangeService arrangements;
 	private final MesIdentifierBindingGroupService taskLocks;
 	private final MesProductionTaskMutex productionMutex;
+	private final MesBatchReworkDispatchAuthority batchReworkDispatches;
 
 	/**
 	 * 在原ROOT互斥与修订hold内整体受理1至200行，保证SUM新配额不超过原冻结工序剩余额度。
@@ -89,12 +90,13 @@ public class MesDispatchAllocationService {
 		}
 		// 与报工、工程修订及既有派工共用原工单ROOT锁和修订hold，不能只锁新配额表。
 		taskLocks.lockDispatchTask(command.getTaskCode());
+		boolean batchReworkAuthorized = batchReworkDispatches.authorize(tenant, factory, command);
 		ledger.requireAvailable(command);
 		AtomicReference<MesDispatchAllocationVO.Receipt> accepted = new AtomicReference<>();
 		var rows = arrangements.arrangeAllocated(command.getTaskCode(), command.getLines(), actual -> {
 			require(accepted.get() == null, "真实派工builder重复触发出生回调");
 			accepted.set(ledger.accept(command, actual));
-		});
+		}, batchReworkAuthorized);
 		require(accepted.get() != null && rows != null && rows.size() == command.getLines().size(),
 				"真实派工builder没有完成逐行配额出生，整笔派工回滚");
 		return accepted.get();

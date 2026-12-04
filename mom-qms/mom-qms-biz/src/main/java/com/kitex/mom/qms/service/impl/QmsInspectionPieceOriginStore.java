@@ -229,8 +229,13 @@ public class QmsInspectionPieceOriginStore {
 						&& row.getCapturedAt() >= Long.parseLong(piece.piece().occurredAt())
 						&& s.resolved() != null,
 				"采集来源原件与原样本、请求或冻结生产依据不一致");
-		var projected =
-				QmsInspectionPieceEntryService.project(piece, context, s.resolved().mesResponse());
+		var resolved = s.resolved();
+		require(resolved.reworkObservation() == null
+						|| (resolved.mesResponse() == null && context == null && s.originalInspection() == null),
+				"返工采集来源不能携带普通报检依据或首检归属");
+		var projected = resolved.reworkObservation() == null
+				? QmsInspectionPieceEntryService.project(piece, context, resolved.mesResponse())
+				: QmsInspectionPieceEntryService.projectRework(piece, resolved.reworkObservation());
 		require(projected.equals(s.resolved().view()), "采集来源原件与留存MES响应不一致");
 		if (s.originalInspection() != null) {
 			QmsInspectionPieceFirstPassService.validate(
@@ -248,6 +253,7 @@ public class QmsInspectionPieceOriginStore {
 				projected.entry(),
 				false,
 				"COLLECTION_SNAPSHOT",
-				s.capturedAt());
+				s.capturedAt(),
+				projected.reworkEvidence());
 	}
 }

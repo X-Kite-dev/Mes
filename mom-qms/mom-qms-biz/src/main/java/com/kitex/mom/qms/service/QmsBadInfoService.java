@@ -62,6 +62,9 @@ public interface QmsBadInfoService extends IService<QmsBadInfoEntity> {
      */
     void add(QmsBadInfoEntity qmsBadInfoEntity);
 
+    /** 从正式工序检验原任务创建不合格品单，并按已启用的实际工序规则核对原生批量来源。 */
+    void addFromProcedureInspection(QmsBadInfoEntity qmsBadInfoEntity);
+
     /**
      * 判定
      *

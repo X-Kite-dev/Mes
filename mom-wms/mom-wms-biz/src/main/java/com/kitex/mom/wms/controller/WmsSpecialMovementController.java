@@ -7,6 +7,7 @@ import com.kitex.mom.wms.dto.WmsSpecialMovementDTO.*;
 import com.kitex.mom.wms.service.special.*;
 import org.springframework.web.bind.annotation.*;
 
+/** WMS 特殊收发管理入口。 */
 @RestController
 @RequestMapping("/wmsSpecialMovement")
 public class WmsSpecialMovementController extends WmsSpecialMovementEndpoints {

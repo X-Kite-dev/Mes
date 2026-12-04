@@ -1,5 +1,7 @@
 package com.kitex.mom.mes.dto;
 
+import com.kitex.mom.mdm.dto.MdmProcedureLaborQuotaDTO;
+
 import java.util.List;
 
 /**
@@ -34,6 +36,7 @@ public final class MesEngineeringLaborStandardDTO {
 			/** 原来源更新账号；未知为null。 */String sourceUpdatedBy,
 			/** 原活动基本批量及单位，不以1/默认单位填补。 */Basis basis,
 			/** 准备/人工加工/机器加工/拆卸四类原标准。 */List<Measure> standards,
+			/** 原批准工程节点冻结的人工定额规则，未配置为空。 */MdmProcedureLaborQuotaDTO laborQuota,
 			/** 本节点工时批准层；手工批准或PLAN的APPLIED，无批准时为null，原标准保持。 */Approved approved,
 			/** 本节点接收时永久冻结的实际采用来源，历史无账保持空。 */List<Adoption> adoptions) {
 	}

@@ -256,7 +256,10 @@ public class QmsInspectionFirstPassCohortService {
 			}
 		}
 		var items = new ArrayList<Item>();
+		var origins = new HashMap<Long, QmsInspectionPieceFirstPassService.CandidateOrigin>();
+		String orderId = source.collection().context().orderId();
 		long pass = 0, fail = 0, pending = 0, unknown = 0, excluded = 0, excludedSamples = 0;
+		long competing = 0;
 		for (var member : source.collection().members()) {
 			var inspections = new ArrayList<Inspection>();
 			var gaps = new ArrayList<String>();
@@ -267,32 +270,36 @@ public class QmsInspectionFirstPassCohortService {
 				var v = a.view();
 				String issue = a.issue();
 				String qualification = v == null ? "UNVERIFIED" : v.qualification();
-				boolean relevant =
-						v == null
-								|| v.routeNodeCode() == null
-								|| q.inspectionNodeCode().equals(v.routeNodeCode());
-				if (v != null && !relevant) {
+				String candidateNode = v == null ? null : v.routeNodeCode();
+				boolean sameNode = q.inspectionNodeCode().equals(candidateNode);
+				if (candidateNode != null && !sameNode) {
 					issue = "OTHER_INSPECTION_NODE";
+				} else if ("REINSPECTION".equals(qualification)) {
+					if (sameNode) {
+						reinspections++;
+						excludedSamples++;
+					}
+				} else if ("NOT_ORIGINAL_ASSIGNMENT".equals(qualification)) {
+					issue = "NOT_ORIGINAL_ASSIGNMENT";
+				} else if (v != null && sameNode && matching(v, member, source)) {
+					good.add(v);
 				} else {
-					if (v == null || v.routeNodeCode() == null) {
+					var origin = origins.computeIfAbsent(a.row().getTaskId(), firstPass::candidateOrigin);
+					if (origin.orderId() != null && !orderId.equals(origin.orderId())) {
+						issue = "OTHER_MANUFACTURING_ORDER";
+					} else if (origin.routeNodeCode() != null && !q.inspectionNodeCode().equals(origin.routeNodeCode())) {
+						issue = "OTHER_INSPECTION_NODE";
+					} else if (origin.samplingBasisFingerprint() != null
+							&& origin.samplingBasisFingerprint().equals(a.row().getBasisFingerprint())) {
+						issue = "NON_FULL_INSPECTION_PLAN";
+					} else {
 						uncertain = true;
 						if (issue == null) {
-							issue = "INSPECTION_NODE_UNVERIFIED";
+							issue = "ORIGINAL_ASSIGNMENT_UNVERIFIED";
 						}
-					} else {
-						if (v.firstPassEligible() && matching(v, member, source)) {
-							good.add(v);
-						} else {
-							if (v != null && "REINSPECTION".equals(qualification)) {
-								reinspections++;
-								excludedSamples++;
-							} else {
-								uncertain = true;
-								if (issue == null) {
-									issue = "ORIGINAL_ASSIGNMENT_UNVERIFIED";
-								}
-							}
-						}
+					}
+					if (candidateNode == null) {
+						candidateNode = origin.routeNodeCode();
 					}
 				}
 				inspections.add(
@@ -300,7 +307,7 @@ public class QmsInspectionFirstPassCohortService {
 								a.row().getTaskId().toString(),
 								a.row().getId().toString(),
 								qualification,
-								v == null ? null : v.routeNodeCode(),
+								candidateNode,
 								issue));
 			}
 			String state;
@@ -313,6 +320,7 @@ public class QmsInspectionFirstPassCohortService {
 					fail++;
 				}
 				if (uncertain) {
+					competing++;
 					gaps.add("ADDITIONAL_UNVERIFIED_INSPECTION");
 				}
 			} else {
@@ -344,6 +352,9 @@ public class QmsInspectionFirstPassCohortService {
 		if (complete < registered) {
 			gaps.add("INCOMPLETE_VERIFIED_COVERAGE");
 		}
+		if (competing > 0) {
+			gaps.add("ADDITIONAL_UNVERIFIED_INSPECTION");
+		}
 		return new View(
 				QmsInspectionFirstPassCohortDTO.SCHEMA,
 				source,
@@ -359,7 +370,9 @@ public class QmsInspectionFirstPassCohortService {
 						Long.toString(excluded),
 						Long.toString(excludedSamples),
 						ratio(complete, registered),
-						ratio(pass, complete)),
+						ratio(pass, complete),
+						Long.toString(competing),
+						complete == registered && competing == 0 ? ratio(pass, registered) : null),
 				items,
 				gaps);
 	}

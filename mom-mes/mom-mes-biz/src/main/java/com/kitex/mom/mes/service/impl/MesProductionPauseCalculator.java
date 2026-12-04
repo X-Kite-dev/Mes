@@ -79,7 +79,7 @@ final class MesProductionPauseCalculator {
 		var query = snapshot.query();
 		return new MesProductionPauseDTO.Scope(time(query.getStartTime()), time(query.getEndTime()),
 				query.getTaskCode(),
-				query.getProduceTaskCode(), query.getArrangeCode(), query.getWorkshopCode(), query.getShiftCode(),
+				query.getProduceTaskCode(), query.getArrangeCode(), query.getArrangeId(), query.getWorkshopCode(), query.getShiftCode(),
 				query.getIdentifier(), query.getIdentifierType(), query.getGroupBy(), query.getDetailPage(),
 				query.getDetailSize());
 	}
@@ -90,7 +90,7 @@ final class MesProductionPauseCalculator {
 	private MesProductionPauseDTO.Interval interval(Detail row) {
 		var fact = row.getFact();
 		var source = new MesProductionPauseDTO.Source(fact.getSourceType(), fact.getSourceId(), fact.getTaskCode(),
-				fact.getProduceTaskCode(), fact.getArrangeCode(), fact.getWorkshopCode(), fact.getShiftCode(),
+				fact.getProduceTaskCode(), fact.getArrangeCode(), fact.getArrangeId(), fact.getWorkshopCode(), fact.getShiftCode(),
 				fact.getDeviceCode(), fact.getWorkerCode(), fact.getIdentifier(), fact.getIdentifierType(),
 				fact.getKind(),
 				time(fact.getStartTime()), time(fact.getEndTime()), fact.getState(), fact.getEligible(),
@@ -131,7 +131,7 @@ final class MesProductionPauseCalculator {
 	}
 
 	/**
-	 * 同实际工单/工序/派工、工件类型及原标识内去重，不合并不同工序的同名实物。
+	 * 在同一类暂停内沿工时的原派工或实物身份求并集。
 	 */
 	private String union(List<Detail> rows) {
 		if (rows.isEmpty()) {
@@ -140,8 +140,7 @@ final class MesProductionPauseCalculator {
 		Map<List<String>, List<Detail>> resources = new LinkedHashMap<>();
 		for (Detail row : rows) {
 			var fact = row.getFact();
-			List<String> resource = Arrays.asList(fact.getTaskCode(), fact.getProduceTaskCode(), fact.getArrangeCode(),
-					fact.getKind(), fact.getIdentifierType(), fact.getIdentifier());
+			List<String> resource = MesProductionTimeCalculator.resourceKey(fact);
 			resources.computeIfAbsent(resource, ignored -> new ArrayList<>()).add(row);
 		}
 		long total = 0;

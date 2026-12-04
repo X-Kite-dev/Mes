@@ -67,7 +67,7 @@ public class MesMaterialListServiceImpl extends ServiceImpl<MesMaterialListMappe
     @Transactional(rollbackFor = Exception.class)
     public boolean createMaterialListByTask(Long taskId) {
         var task = lockTask(taskId, factoryAccess.require("write"));
-        reworkMaterialPlans.assertReady(task);
+        reworkMaterialPlans.assertMaterialPreparationReady(task);
         var head = getOne(new LambdaQueryWrapper<MesMaterialListEntity>()
                 .eq(MesMaterialListEntity::getTaskId, taskId)
                 .eq(MesMaterialListEntity::getTenantId, task.getTenantId())
@@ -119,7 +119,7 @@ public class MesMaterialListServiceImpl extends ServiceImpl<MesMaterialListMappe
     @Transactional(rollbackFor = Exception.class)
     public boolean regenerateMaterialList(Long id) {
         var locked = lockList(id);
-        reworkMaterialPlans.assertReady(locked.task());
+        reworkMaterialPlans.assertMaterialPreparationReady(locked.task());
         return synchronizeFrozenList(locked.head(), locked.task());
     }
 

@@ -3,6 +3,8 @@ package com.kitex.mom.wms.service.special;
 import cn.hutool.core.util.IdUtil;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.kitex.mom.wms.dto.WmsMesOutsourceDTO.InspectionSource;
+import com.kitex.mom.wms.dto.WmsMesOutsourceDTO.Source;
 import com.kitex.mom.wms.dto.WmsSpecialMovementDTO.*;
 import com.kitex.mom.wms.service.special.WmsSpecialAccess.Scope;
 import lombok.RequiredArgsConstructor;
@@ -10,6 +12,9 @@ import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
+import java.math.BigDecimal;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -34,6 +39,17 @@ public class WmsSpecialRepository {
 	public record RegisteredOperation(Receipt receipt, String registeredAt) {
 	}
 
+	/**
+	 * @param orderId 原 WMS 外协申请主键
+	 * @param warehouseCode 原实际收发仓
+	 * @param materialCode 建单时确认的委外加工品编码
+	 * @param unit 建单时冻结的加工品基本单位
+	 * @param plannedQuantity 按该基本单位冻结的实际 MES 工序下达量
+	 */
+	record MesOutsourceLink(String orderId, String warehouseCode, String materialCode,
+	                       String unit, BigDecimal plannedQuantity) {
+	}
+
 	private void lock(String key) {
 		require(Boolean.TRUE.equals(db.execute((ConnectionCallback<Boolean>) c -> !c.getAutoCommit())) &&
 						"read committed".equals(
@@ -48,6 +64,166 @@ public class WmsSpecialRepository {
 
 	public void lockWarehouse(Scope scope) {
 		lock("WMS_SPECIAL_WAREHOUSE:" + scope.tenant() + ":" + scope.factory() + ":" + scope.warehouse());
+	}
+
+	/** 原仓锁后、外协原件库存行锁前核定并锁住实际原申请。 */
+	void lockOutsourceOrder(Scope scope, String orderId) {
+		require(db.queryForList("""
+				SELECT 1 FROM mom_wms.wms_special_order
+				WHERE id = ? AND tenant_id = ? AND factory_code = ? AND warehouse_code = ? FOR UPDATE
+				""", Integer.class, id(orderId), scope.tenant(), scope.factory(), scope.warehouse()).size() == 1,
+				"当前原仓未找到待办理的实际外协申请");
+	}
+
+	/** 仓锁之后取得同一工厂工序的跨仓锁，与第 516 节的绑定校验采用同一键。 */
+	void lockMesOutsource(Long tenant, String factory, long operationId) {
+		lock("WMS_MES_OUTSOURCE_516:" + tenant + ":" + factory + ":" + operationId);
+	}
+
+	/** 旧库可正常办理原特殊收发。检查函数存在后才调用实际就绪核验。 */
+	boolean mesOutsourceReady() {
+		return Boolean.TRUE.equals(db.queryForObject("""
+				SELECT pg_catalog.to_regprocedure('mom_wms.wms_mes_outsource_ready_516()') IS NOT NULL
+				""", Boolean.class)) && Boolean.TRUE.equals(db.queryForObject("""
+				SELECT mom_wms.wms_mes_outsource_ready_516()
+				""", Boolean.class));
+	}
+
+	/**
+	 * 只认原 WMS 与 MES 的正式绑定。历史自由文本申请沿原入库规则，已绑定申请要求隔离保护就绪。
+	 *
+	 * @param scope 已持有原仓锁的实际业务范围
+	 * @param order 本次收货的原特殊收发申请
+	 * @return 本次加工品须按原件形成待检隔离库存
+	 */
+	boolean requiresOutsourceInspection(Scope scope, OrderDocument order) {
+		if (!text(order.plan().reference()).startsWith("MES-OUTSOURCE:")) {
+			return false;
+		}
+		boolean installed = Boolean.TRUE.equals(db.queryForObject("""
+				SELECT pg_catalog.to_regclass('mom_wms.wms_mes_outsource_origin_516') IS NOT NULL
+				""", Boolean.class));
+		if (!installed) {
+			return false;
+		}
+		boolean linked = Boolean.TRUE.equals(db.queryForObject("""
+				SELECT EXISTS (
+					SELECT 1 FROM mom_wms.wms_mes_outsource_origin_516
+					WHERE tenant_id = ? AND factory_code = ? AND warehouse_code = ? AND wms_order_id = ?
+				)
+				""", Boolean.class, scope.tenant(), scope.factory(), scope.warehouse(), id(order.id())));
+		if (linked) {
+			require(outsourceInspectionReady(), "正式委外回货检验尚未启用，请核对V4第517节");
+		}
+		return linked;
+	}
+
+	/** 核准当前库的委外实收入账及原件保护就绪，再使用实际来源登记。 */
+	boolean outsourceInspectionReady() {
+		return Boolean.TRUE.equals(db.queryForObject("""
+				SELECT pg_catalog.to_regprocedure('mom_wms.wms_outsource_inspection_ready_517()') IS NOT NULL
+				""", Boolean.class)) && Boolean.TRUE.equals(db.queryForObject("""
+				SELECT mom_wms.wms_outsource_inspection_ready_517()
+				""", Boolean.class));
+	}
+
+	/**
+	 * @param tenant 实际租户
+	 * @param factory 实际工厂
+	 * @param flowId 精确实收流水主键，或与 billNo 二选一
+	 * @param billNo 原建议检验单据的实际入库单号
+	 * @return 仍保留完整隔离原件的收货事实。仓库授权由调用方核定
+	 */
+	List<InspectionSource> inspectableOutsourceSources(Long tenant, String factory, Long flowId, String billNo) {
+		require((flowId == null) != (billNo == null), "须选择实际流水或填写原收货单号");
+		String condition = flowId == null ? "r.bill_no = ?" : "r.flow_id = ?";
+		return db.query("""
+				SELECT r.*
+				FROM mom_wms.wms_outsource_receipt_517 r
+				JOIN mom_wms.wms_live_stock s
+					ON (s.id, s.tenant_id, s.factory_code, s.warehouse_code, s.source_in_bill_id,
+						s.source_in_bill_detail_id, s.mat_code, s.mat_unit)
+					= (r.stock_id, r.tenant_id, r.factory_code, r.warehouse_code, r.bill_id,
+						r.bill_detail_id, r.material_code, r.unit)
+				WHERE r.tenant_id = ? AND r.factory_code = ?
+					AND s.del_flag = '0' AND s.status = 1 AND s.quality_status = 'ISOLATED'
+					AND s.quality_source_type = 'WMS_OUTSOURCE_OUTPUT'
+					AND s.quality_source_id = r.bill_detail_id::text AND s.is_quality_test = '1'
+					AND s.quality_hold_no = 'OUTSOURCE:' || r.bill_detail_id::text
+					AND s.quality_result IS NULL AND s.quality_task_id IS NULL
+					AND coalesce(s.mat_batch, '') = coalesce(r.batch_no, '')
+					AND coalesce(s.mat_barcode, '') = coalesce(r.barcode, '')
+					AND s.serial_managed IS NOT DISTINCT FROM r.serial_managed
+					AND s.supplier_code = r.supplier_code
+					AND s.mat_produce_date IS NOT DISTINCT FROM r.produced_at
+					AND s.mat_num::text::numeric = r.quantity
+					AND %s
+				ORDER BY r.flow_id LIMIT 201
+				""".formatted(condition), this::inspectionSource, tenant, factory, flowId == null ? billNo : flowId);
+	}
+
+	private InspectionSource inspectionSource(ResultSet row, int rowNum) throws SQLException {
+		return new InspectionSource(row.getString("tenant_id"), row.getString("factory_code"),
+				row.getString("warehouse_code"), row.getString("order_id"), row.getString("operation_id"),
+				row.getString("flow_id"), row.getString("stock_id"), row.getString("bill_id"), row.getString("bill_no"),
+				row.getString("bill_detail_id"), row.getString("material_code"), row.getString("material_name"),
+				row.getString("unit"), number(row.getBigDecimal("quantity")), row.getString("batch_no"),
+				row.getString("barcode"), row.getBoolean("serial_managed"), row.getString("supplier_code"),
+				row.getString("produced_at"));
+	}
+
+	/** 只读同组织工序的正式绑定，包含可替换的终止历史。 */
+	List<MesOutsourceLink> mesOutsourceLinks(Long tenant, String factory, long operationId) {
+		return db.query("""
+				SELECT wms_order_id, warehouse_code, material_code, material_unit, planned_qty
+				FROM mom_wms.wms_mes_outsource_origin_516
+				WHERE tenant_id = ? AND factory_code = ? AND mes_operation_id = ?
+				ORDER BY warehouse_code COLLATE "C", wms_order_id
+				""", (r, n) -> new MesOutsourceLink(r.getString("wms_order_id"), r.getString("warehouse_code"),
+						r.getString("material_code"), r.getString("material_unit"), r.getBigDecimal("planned_qty")),
+				tenant, factory, operationId);
+	}
+
+	/** 在工序锁内跨仓核对当前有效申请。关闭仍保留原工序的正式执行归属。 */
+	boolean hasActiveMesOutsource(Scope scope, long operationId) {
+		return Boolean.TRUE.equals(db.queryForObject("""
+				SELECT EXISTS (
+					SELECT 1
+					FROM mom_wms.wms_mes_outsource_origin_516 origin
+					JOIN mom_wms.wms_special_order native_order ON native_order.id = origin.wms_order_id
+					WHERE origin.tenant_id = ? AND origin.factory_code = ? AND origin.mes_operation_id = ?
+						AND native_order.state NOT IN ('REJECTED', 'CANCELLED')
+				)
+				""", Boolean.class, scope.tenant(), scope.factory(), operationId));
+	}
+
+	/** 同原申请和永久建单凭据一起提交正式委外来源。 */
+	void insertMesOutsourceLink(Scope scope, String orderId, Source source, BigDecimal plannedQuantity) {
+		require(db.update("""
+				INSERT INTO mom_wms.wms_mes_outsource_origin_516 (
+					wms_order_id, tenant_id, factory_code, warehouse_code, mes_operation_id, mes_task_id,
+					operation_code, task_code, source_route_node_code, aps_operation_id,
+					material_code, material_unit, planned_qty
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				""", id(orderId), scope.tenant(), scope.factory(), scope.warehouse(), id(source.operationId()),
+				id(source.taskId()), source.operationCode(), source.taskCode(), source.routeNodeCode(),
+				id(source.apsOperationId()), source.materialCode(), source.unit(), plannedQuantity) == 1,
+				"MES委外原工序绑定保存未确认");
+	}
+
+	/** 核对关闭回执来自同组织实际登记的原指令、人员及非库存凭证。 */
+	boolean matchesMesOutsourceClosure(Scope scope, Receipt closure) {
+		return Boolean.TRUE.equals(db.queryForObject("""
+				SELECT EXISTS (
+					SELECT 1
+					FROM mom_wms.wms_special_operation
+					WHERE tenant_id = ? AND factory_code = ? AND warehouse_code = ? AND order_id = ?
+						AND request_id = ? AND actor = ? AND action = 'CLOSE' AND status = 'REGISTERED'
+						AND in_bill_id IS NULL AND out_bill_id IS NULL AND end_reason IS NULL
+						AND command_json = CAST(? AS jsonb)
+				)
+				""", Boolean.class, scope.tenant(), scope.factory(), scope.warehouse(), id(closure.orderId()),
+				closure.requestId(), closure.operatorCode(), encode(closure.original())));
 	}
 
 	public String encode(Object value) {

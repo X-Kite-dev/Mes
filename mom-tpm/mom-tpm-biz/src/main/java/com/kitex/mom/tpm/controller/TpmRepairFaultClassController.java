@@ -11,6 +11,7 @@ import com.kitex.common.core.entity.SearchPage;
 import com.kitex.common.core.util.R;
 import com.kitex.common.excel.annotation.ResponseExcel;
 import com.kitex.common.log.annotation.SysLog;
+import com.kitex.mom.tpm.dto.TpmAndonFaultDirectory;
 import com.kitex.mom.tpm.entity.TpmRepairFaultClassEntity;
 import com.kitex.mom.tpm.service.TpmRepairFaultClassService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -65,6 +66,17 @@ public class TpmRepairFaultClassController {
         return R.ok(tpmRepairFaultClassService.list());
     }
 
+    /**
+     * 已授权安灯岗位查同一工厂的真实故障分类。
+     *
+     * @param faultId 可空的分类主键，首次受理安灯时核对该条分类
+     * @return 当前工厂的分类目录
+     */
+    @GetMapping("/andon-options")
+    @PreAuthorize("@pms.hasPermission('andonRecord:add','andonExceptionType:add','andonExceptionType:edit')")
+    public R<TpmAndonFaultDirectory> andonOptions(@RequestParam(required = false) Long faultId) {
+        return R.ok(tpmRepairFaultClassService.andonDirectory(faultId));
+    }
 
     /**
      * 通过id查询故障类型表

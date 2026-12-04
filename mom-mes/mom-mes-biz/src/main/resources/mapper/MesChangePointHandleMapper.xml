@@ -5,6 +5,9 @@
     <select id="queryPage" resultType="com.kitex.mom.mes.entity.MesChangePointHandleEntity">
         select * from mes_change_point_handle
         WHERE 1 = 1
+        <if test="query.eventCode != null and query.eventCode != ''">
+            AND event_code = #{query.eventCode} AND del_flag = '0'
+        </if>
         <if test="query.configCode != null and query.configCode != '' ">
             AND config_code = #{query.configCode}
         </if>

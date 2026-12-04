@@ -141,6 +141,29 @@ public class MesTaskDTO {
     @Schema(description = "返工来源实际工序任务")
     private String sourceProduceTaskCode;
 
+	/** 正式返工建单的永久请求号，非返工单为空。批返工可沿此号核对 QMS 原批准。 */
+	@Schema(description = "原返工请求号")
+	private String reworkRequestId;
+
+	/** 原质量检验类型，工序检验或成品检验。非返工单为空。 */
+	@Schema(description = "返工来源检验类型")
+	private String sourceInspectionType;
+
+	/** 同租户同实际工厂的原检验任务主键，跨端按精确长整数文本传输。 */
+	@JsonFormat(shape = JsonFormat.Shape.STRING)
+	@Schema(description = "原检验任务主键")
+	private Long sourceInspectionTaskId;
+
+	/** 逐件或传统返工的原处置记录主键；由批返工批准凭证建单时为空。 */
+	@JsonFormat(shape = JsonFormat.Shape.STRING)
+	@Schema(description = "原质量处置主键")
+	private Long sourceHandleRecordId;
+
+	/** 已获实际回执的当前返工复检任务主键，未生成或已撤回时为空。 */
+	@JsonFormat(shape = JsonFormat.Shape.STRING)
+	@Schema(description = "当前返工复检任务主键")
+	private Long reinspectionTaskId;
+
     @Schema(description = "返工执行主工序")
     private String reworkProcessCode;
 

@@ -61,6 +61,14 @@ public interface InspectionProcedureTaskService extends IService<QmsInspectionPr
     void canceled(Long taskId, String reason);
 
     /**
+     * 在本事务的正式返工撤回准备完成后，作废对应的未开检复检并记录原履历。
+     *
+     * @param taskId 已获本次作废资格的实际复检任务主键
+     * @param reason 原审批冻结的作废原因
+     */
+    void canceledPieceRework(Long taskId, String reason);
+
+    /**
      * MES来源计划撤回时，按精确来源和冻结证据幂等作废未开始的工序质检任务。
      */
     QmsProcedureSourceWithdrawalDTO.Receipt withdrawByMesSource(

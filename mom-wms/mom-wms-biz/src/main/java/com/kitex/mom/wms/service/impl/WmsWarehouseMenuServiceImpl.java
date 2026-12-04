@@ -28,6 +28,7 @@ import com.kitex.mom.wms.mapper.WmsWarehouseMenuMapper;
 import com.kitex.mom.wms.service.WmsWarehouseBizService;
 import com.kitex.mom.wms.service.WmsWarehouseMenuService;
 import com.kitex.mom.wms.service.WmsOtherOutboundScope;
+import com.kitex.mom.wms.service.WmsStockRelabelService;
 import com.kitex.mom.wms.vo.WmsWarehouseBizCheckAppItemVO;
 import com.kitex.mom.wms.vo.WmsWarehouseBizCheckAppVO;
 import com.kitex.mom.wms.vo.WmsWarehouseBizCheckVO;
@@ -562,6 +563,12 @@ public class WmsWarehouseMenuServiceImpl extends ServiceImpl<WmsWarehouseMenuMap
 											value.getCode() + "_" + liveStockMenuEnum.getCode() + "_" +
 													warehouseCode,
 											value.getSort(), pageMenu.getId(), insertMenus, snowflake);
+								}
+								if (LiveStockMenuTypeEnum.STOCK_DETAIL.equals(liveStockMenuEnum)) {
+									createButton("更换条码", "wms_stockRelabel_execute_" + warehouseCode, 3,
+											pageMenu.getId(), insertMenus, snowflake);
+									createButton("撤销换码", WmsStockRelabelService.REVERSE_PERMISSION + "_" + warehouseCode,
+											4, pageMenu.getId(), insertMenus, snowflake);
 								}
 							}
 						}

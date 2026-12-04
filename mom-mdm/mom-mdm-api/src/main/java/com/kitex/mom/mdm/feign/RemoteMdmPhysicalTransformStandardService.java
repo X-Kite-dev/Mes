@@ -20,4 +20,12 @@ public interface RemoteMdmPhysicalTransformStandardService {
     @PostMapping("/mdmPhysicalTransformStandard/internal/resolve")
     R<MdmPhysicalTransformStandardDTO.Frozen> resolveReleased(
             @RequestBody MdmPhysicalTransformStandardDTO.ResolveQuery query);
+
+    /**
+     * 按 MES 已核实名工厂查询候选及原版本摘要，保留原人员令牌。
+     */
+    @InternalCall(userTokenRequired = true)
+    @PostMapping("/mdmPhysicalTransformStandard/internal/template-options")
+    R<MdmPhysicalTransformStandardDTO.TemplateOptions> templateOptions(
+            @RequestBody MdmPhysicalTransformStandardDTO.TemplateOptionsQuery query);
 }

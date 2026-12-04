@@ -33,6 +33,8 @@ import java.util.*;
 @RequiredArgsConstructor
 public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseService {
 
+    static final String OUTSOURCE_PARTIAL_BLOCKER = "原报工已使用委外签收原件，请按完整冲销申请归还原份额";
+
     private final MesTaskReportService reportService;
     private final MesInspectedCorrectionMapper inspectedLedger;
     private final MesTaskReportRecordService recordService;
@@ -53,6 +55,11 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
     private final MesIdentifierBindingService identifierBindings;
     private final MesIdentifierBindingInverseCoordinator bindingInverse;
     private final MesTerminalExecutionGuard terminalExecutionGuard;
+    private final MesPanelChildContinuation panelChildren;
+    private final MesOutsourceReportInput outsource;
+    private final MesOutsourceLocalSerialInput localSerial;
+	private final MesWipSignedReturnService signedReturns;
+	private final MesPieceReworkReturnService pieceReturns;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -81,9 +88,13 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
         }
         MesIdentifierBindingInverseCoordinator.Prepared bindingCompensation = bindingInverse.prepare(report, command);
         if (bindingCompensation == null) identifierBindings.assertLegacyCorrectionAllowed(report);
-        if (!QualityQuantityStatusEnum.NOT_REQUIRED.name().equals(report.getQualityQuantityStatus())) {
-            throw new CheckedException("该报工已进入质量数量判定，必须先完成QMS判定逆向，禁止直接冲销");
-        }
+		var piece = QualityQuantityStatusEnum.NOT_REQUIRED.name().equals(report.getQualityQuantityStatus())
+				? null : pieceReturns.context(report);
+		if (piece != null) {
+			pieceReturns.requireAuthorized(report, command, reverseRequestId, piece);
+		} else if (!QualityQuantityStatusEnum.NOT_REQUIRED.name().equals(report.getQualityQuantityStatus())) {
+			throw new CheckedException("该报工已进入质量数量判定，必须先完成QMS判定逆向，禁止直接冲销");
+		}
         MesTaskReportEntity requestOwner = reportService.getOne(new LambdaQueryWrapper<MesTaskReportEntity>()
                 .eq(MesTaskReportEntity::getReverseRequestId, reverseRequestId));
         if (requestOwner != null && !Objects.equals(requestOwner.getId(), report.getId())) {
@@ -121,9 +132,16 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
                 command.getReverseRequestBusinessId(), command.getEvidenceFingerprint());
         reverseUnsealedPackaging(report, contents, reverseRequestId, reverseQuantity,
                 command.getReverseRequestBusinessId(), command.getEvidenceFingerprint());
+		if (piece != null) {
+			pieceReturns.post(report, command, reverseRequestId);
+		}
         decreaseBusinessQuantities(report, arrange, produceTask, task, reverseQuantity);
         bindingInverse.complete(bindingCompensation);
         markReversed(report, command.getReason().trim(), reverseRequestId, reverseQuantity);
+        panelChildren.restore(report, reverseRequestId);
+        // 原审批确认本报告已全额冲销后，才沿本次实际耗用恢复各原库存行。
+        outsource.restoreGood(report, reverseRequestId);
+        localSerial.restoreGood(report, reverseRequestId);
         restoreTravelerAfterReverse(report, arrange);
     }
 
@@ -146,6 +164,9 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
             throw new CheckedException("只有当前有效的新版报工可执行部分数量纠正");
         }
         taskLock.assertTaskCode(ownership.getTaskCode(), report.getTaskCode());
+        if (outsource.hasGoodUse(report) || localSerial.hasGoodUse(report)) {
+            throw new CheckedException(OUTSOURCE_PARTIAL_BLOCKER);
+        }
         if (report.getEffectiveReportNum() == null || report.getCorrectedReportNum() == null) {
             throw new CheckedException("历史报工没有冻结有效数量谱系，禁止按输入数量猜测冲减");
         }
@@ -567,14 +588,31 @@ public class MesTaskReportReverseServiceImpl implements MesTaskReportReverseServ
                 : WarehouseInBizTypeEnum.REPORT_CORRECTION_PRODUCT_OUT.getCode());
         reverseOut.setAllowQualityBlocked(Boolean.TRUE);
         if (MesInspectedCorrection.pending(report)) {
+			// 待复检的整件冲销与含检核减均只能扣减待判库存。
+			reverseOut.setBizType(WarehouseInBizTypeEnum.REPORT_CORRECTION_PRODUCT_OUT.getCode());
             if (!Objects.equals(output.getMatCode(), report.getMatCode())
                     || !Objects.equals(output.getMatUnit(), report.getReportUnit())) {
                 throw new CheckedException("原产出流水的物料或单位与含检报工不一致");
             }
             liveStockService.outPendingCorrection(reverseOut);
-        } else {
-            liveStockService.outStock(reverseOut);
-        }
+		} else {
+			Long returnedStock = signedReturns.returnedStock(report);
+			if (returnedStock == null) {
+				liveStockService.outStock(reverseOut);
+			}
+			else {
+				// 冲销行仍引用原出生流水，仅把本次实际扣库锁定为独立签回的那一件。
+				if (correctionQuantity.compareTo(BigDecimal.ONE) != 0) {
+					throw new CheckedException("已退回的实物须沿原报工一次冲销完整一件");
+				}
+				var lineage = new com.kitex.mom.mes.dto.MesWarehouseStockOutReceiptDTO.Lineage(
+						output.getReservationNo(), output.getRequirementMatCode(), returnedStock);
+				var used = liveStockService.outStockWithReceipt(reverseOut, lineage).lines();
+				if (used.size() != 1 || !returnedStock.equals(used.get(0).stockId())) {
+					throw new CheckedException("原路退回实物未从实际签收行扣减，冲销已回滚");
+				}
+			}
+		}
         saveCorrectionLine(reverseRequestId, operationRequestId, report, "OUTPUT_FLOW", output.getId(),
                 Objects.toString(output.getSourceStockId(), ""), output.getOperateNum(), correctedBefore,
                 correctionQuantity, evidenceFingerprint, null);

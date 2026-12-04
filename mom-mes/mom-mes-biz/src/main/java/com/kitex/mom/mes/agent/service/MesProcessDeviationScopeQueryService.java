@@ -40,7 +40,11 @@ public class MesProcessDeviationScopeQueryService {
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public MesProcessDeviationScopeDTO.Evidence query(MesProcessDeviationScopeDTO.Query query) {
-        String factory = factoryAccess.require("read");
+        return inFactory(query, factoryAccess.require("read"));
+    }
+
+    /** 调用方已在同一事务取得工厂读取权；批量核对候选时复用实际生产段校验。 */
+    MesProcessDeviationScopeDTO.Evidence inFactory(MesProcessDeviationScopeDTO.Query query, String factory) {
         if (query == null || !factory.equals(query.getFactoryCode())
                 || !StringUtils.hasText(query.getParameterIdentifier())) {
             throw new CheckedException("参数异常调查必须携带当前工厂和精确参数标识符");

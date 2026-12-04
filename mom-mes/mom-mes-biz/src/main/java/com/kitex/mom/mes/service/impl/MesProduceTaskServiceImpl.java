@@ -12,9 +12,10 @@ import com.kitex.mom.mes.service.MesProduceTaskService;
 import com.kitex.mom.mes.util.MesFrozenExecutionGraph;
 import lombok.AllArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 
-import java.math.BigDecimal;
-import java.math.RoundingMode;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -30,6 +31,8 @@ import java.util.stream.Collectors;
 @AllArgsConstructor
 public class MesProduceTaskServiceImpl extends ServiceImpl<MesProduceTaskMapper, MesProduceTaskEntity> implements MesProduceTaskService {
 
+    private final MesProduceTaskLookup lookup;
+
     /**
      * 查询列表
      *
@@ -41,63 +44,30 @@ public class MesProduceTaskServiceImpl extends ServiceImpl<MesProduceTaskMapper,
         return this.list(new LambdaQueryWrapper<MesProduceTaskEntity>().eq(MesProduceTaskEntity::getTaskCode, query.getTaskCode()));
     }
 
-    /**
-     * 查询工序任务列表
-     *
-     * @param taskCode
-     * @return
-     */
+    /** {@inheritDoc} */
     @Override
-    public List<RouteProcessDTO> queryProcessList(String taskCode) {
-        List<MesProduceTaskEntity> processTasks = this.list(new LambdaQueryWrapper<MesProduceTaskEntity>()
-                .eq(MesProduceTaskEntity::getTaskCode, taskCode)
-                .orderByAsc(MesProduceTaskEntity::getRouteOrder));
-
-        List<RouteProcessDTO> processes = new ArrayList<>();
-        if (CollUtil.isNotEmpty(processTasks)) {
-            MesFrozenExecutionGraph graph = MesFrozenExecutionGraph.of(processTasks);
-            processTasks.forEach(task -> {
-                RouteProcessDTO process = new RouteProcessDTO();
-                process.setProduceTaskCode(task.getCode());
-                process.setTaskCode(task.getTaskCode());
-                process.setMatCode(task.getMatCode());
-                process.setMatName(task.getMatName());
-                process.setMatSpec(task.getMatSpec());
-                process.setWorksiteCodes(task.getWorksiteCodes());
-                process.setWorksiteNames(task.getWorksiteNames());
-                process.setProcessCode(task.getRouteCode());
-                process.setProcessName(task.getRouteName());
-                process.setSourceRouteNodeCode(task.getSourceRouteNodeCode());
-                process.setRouteExecutionSchemaVersion(task.getRouteExecutionSchemaVersion());
-                process.setPredecessorNodeCodes(task.getPredecessorNodeCodes());
-                process.setSuccessorNodeCodes(task.getSuccessorNodeCodes());
-                process.setStatus(task.getStatus());
-                process.setPredecessorCodes(task.getPredecessorCodes());
-                process.setSuccessorCodes(task.getSuccessorCodes());
-                process.setOverlapEnabled(task.getOverlapEnabled());
-                process.setTransferBatchQuantity(task.getTransferBatchQuantity());
-                List<MesProduceTaskEntity> blocking = graph.predecessors(task).stream().filter(predecessor ->
-                        predecessor.getTransferReleasedTime() == null
-                                || predecessor.getTransferReleasedTime().isAfter(java.time.LocalDateTime.now())).toList();
-                process.setReadyToStart(blocking.isEmpty());
-                process.setBlockingPredecessorCodes(blocking.stream().map(MesProduceTaskEntity::getRouteCode)
-                        .collect(Collectors.joining(",")));
-                if (task.getRouteExecutionSchemaVersion() != null) {
-                    process.setBlockingPredecessorNodeCodes(blocking.stream().map(graph::key).collect(Collectors.joining(",")));
-                }
-                process.setFinishNum(task.getCompleteNum() != null ? task.getCompleteNum() : BigDecimal.ZERO);
-                if (task.getNoticeNum() != null && task.getNoticeNum().compareTo(BigDecimal.ZERO) > 0) {
-                    BigDecimal percent = task.getCompleteNum() != null ?
-                            task.getCompleteNum().multiply(new BigDecimal("100")).divide(task.getNoticeNum(), 2, RoundingMode.HALF_UP) :
-                            BigDecimal.ZERO;
-                    process.setPercent(percent);
-                } else {
-                    process.setPercent(BigDecimal.ZERO);
-                }
-                processes.add(process);
-            });
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public List<RouteProcessDTO> queryProcessList(String taskCode, String taskId, String sourceTenant, String sourceFactory) {
+        List<MesProduceTaskEntity> processTasks = lookup.workOrderOperations(taskCode, taskId, sourceTenant, sourceFactory);
+        if (processTasks.isEmpty()) {
+            return List.of();
         }
-        return processes;
+        MesFrozenExecutionGraph graph = MesFrozenExecutionGraph.of(processTasks);
+        LocalDateTime now = LocalDateTime.now();
+        return processTasks.stream().map(task -> {
+            RouteProcessDTO process = MesOperationProgress.from(task);
+            List<MesProduceTaskEntity> blocking = graph.predecessors(task).stream()
+                    .filter(predecessor -> predecessor.getTransferReleasedTime() == null
+                            || predecessor.getTransferReleasedTime().isAfter(now))
+                    .toList();
+            process.setReadyToStart(blocking.isEmpty());
+            process.setBlockingPredecessorCodes(blocking.stream().map(MesProduceTaskEntity::getRouteCode)
+                    .collect(Collectors.joining(",")));
+            if (task.getRouteExecutionSchemaVersion() != null) {
+                process.setBlockingPredecessorNodeCodes(blocking.stream().map(graph::key).collect(Collectors.joining(",")));
+            }
+            return process;
+        }).toList();
     }
 
     private List<String> splitCodes(String value) {

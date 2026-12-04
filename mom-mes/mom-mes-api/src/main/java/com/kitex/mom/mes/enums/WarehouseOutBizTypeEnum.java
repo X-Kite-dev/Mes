@@ -15,6 +15,8 @@ public enum WarehouseOutBizTypeEnum {
 
     FEEDING("feeding", "投料"),
     PROCESS_PRODUCT_OUT("process_product_out", "工序生产消耗"),
+    PIECE_REWORK_ISSUE("piece_rework_issue", "返工原件移交"),
+    BATCH_REWORK_ISSUE("batch_rework_issue", "批返工判退原件领用"),
     PRODUCE_RETURN("produce_return", "生产退料"),
     INVENTORY_OUT("inventory_out", "盘点出库");
 

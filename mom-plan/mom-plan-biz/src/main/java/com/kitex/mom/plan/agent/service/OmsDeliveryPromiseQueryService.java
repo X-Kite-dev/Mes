@@ -14,6 +14,7 @@ import com.kitex.mom.oms.entity.OmsDeliveryPromiseLineEntity;
 import com.kitex.mom.oms.entity.OmsOrderBaseTrackEntity;
 import com.kitex.mom.oms.entity.OmsOrderDetailsEntity;
 import com.kitex.mom.oms.vo.*;
+import com.kitex.mom.plan.agent.mapper.OmsProductionScopeOwnershipMapper;
 import com.kitex.mom.plan.service.OmsDeliveryPromiseService;
 import com.kitex.mom.plan.service.OmsOrderBaseTrackService;
 import com.kitex.mom.plan.service.OmsOrderDetailsService;
@@ -44,11 +45,17 @@ public class OmsDeliveryPromiseQueryService {
     private final OmsOrderBaseTrackService trackService;
     private final OmsDeliveryPromiseService promiseService;
     private final ObjectMapper objectMapper;
+    private final OmsDeliveryReworkAssessment reworkAssessment;
+    private final PlanAgentActualScopeAccess actualScope;
+    private final OmsProductionScopeOwnershipMapper ownership;
 
     public OmsDeliveryPromiseDTO.Evidence query(OmsDeliveryPromiseDTO.Query query) {
         validate(query);
         String factory = requireFactory(query.getFactoryCode());
         String orderCode = query.getOrderCode().trim();
+        actualScope.require(factory, "read");
+        require(ownership.countSafeOwner(TenantContextHolder.getTenantId(), factory, orderCode) == 1,
+                "订单归属待核，无法读取该工厂的交付行");
         String productCode = StrUtil.trim(query.getProductCode());
         int limit = query.getLineLimit() == null ? 20 : Math.max(1, Math.min(query.getLineLimit(), 50));
         OmsOrderBaseTrackEntity order = order(factory, orderCode, query.getOrderTrackId());
@@ -96,7 +103,7 @@ public class OmsDeliveryPromiseQueryService {
                 StrUtil.isBlank(productCode) && total == details.size());
         if (formalReply != null) globalRefs.add("OMS:oms_delivery_promise:" + formalReply.getPromiseId());
         OmsDeliveryPromiseDTO.Evidence evidence = new OmsDeliveryPromiseDTO.Evidence().setToolCode(TOOL_CODE)
-                .setMetricDefinition("按当前factory-code精确读取OMS订单交付行，并复用订单生命周期中的PLAN来源唯一性、MRP、MES计划/完工、PMS供应、WMS质量净可交和正式发运计划。内部就绪日不等于客户到达日；无正式发运计划且未明确发运提前期时不生成客户候选日期。")
+                .setMetricDefinition("按当前factory-code精确读取OMS订单交付行，并复用订单生命周期中的PLAN来源唯一性、MRP、MES计划/完工、PMS供应、WMS质量净可交和正式发运计划。返工按原成品计划归属。排程结束日与承诺日之差仅为原计划偏差；复检放行量须以WMS净可交核实。内部就绪日不等于客户到达日；无正式发运计划且未明确发运提前期时不生成客户候选日期。")
                 .setFactoryCode(factory).setOrderScoped(StrUtil.isNotBlank(query.getOrderTrackId()))
                 .setOrderTrackId(String.valueOf(order.getId())).setOrderCode(orderCode).setProductCode(productCode)
                 .setCustomerCode(order.getCustomerCode()).setCustomerName(order.getCustomerName())
@@ -206,6 +213,7 @@ public class OmsDeliveryPromiseQueryService {
 				&& remaining != null && remaining.signum() == 0;
 		boolean outstandingKnown = remaining != null && remaining.signum() > 0;
 		BigDecimal deliverable = value(summary.getNetDeliverableQuantity()).max(BigDecimal.ZERO);
+		var rework = reworkAssessment.assess(detail, life);
 		LocalDate internalReady = null;
 		String readyBasis = null;
 		if (fulfilled) {
@@ -214,9 +222,13 @@ public class OmsDeliveryPromiseQueryService {
 		} else if (!outstandingKnown) {
 			blockers.add("订单剩余量或足量发货依据待核，暂不能形成交付承诺");
 		} else if ("AVAILABLE".equals(summary.getQualityDeliverabilityStatus())
-				&& deliverable.compareTo(remaining) >= 0) {
+				&& "AVAILABLE".equals(summary.getWmsDataStatus()) && deliverable.compareTo(remaining) >= 0) {
 			internalReady = LocalDate.now();
 			readyBasis = "WMS质量净可交量已覆盖全部剩余量";
+		} else if (rework != null && rework.needsReview()) {
+			// 只有原行足量发货或仓库净可交已覆盖余量时，返工缺口才不限制本行答复。
+			readyBasis = "成品返工或复检余量待核";
+			blockers.add("请核对返工完工、复检放行及补产安排，再确认剩余量交期");
 		} else {
 			Projection projection = productionProjection(detail, life, blockers);
 			internalReady = projection.date();
@@ -260,9 +272,11 @@ public class OmsDeliveryPromiseQueryService {
                 .anyMatch("UNAVAILABLE"::equals);
         boolean inconsistent = "INCONSISTENT".equals(summary.getPlanDataStatus())
                 || "INCONSISTENT".equals(summary.getQualityDeliverabilityStatus());
+		boolean reworkPending = rework != null && "VERIFIED".equals(rework.scopeState())
+                && rework.needsReview() && internalReady == null && !unavailable;
 		String status = fulfilled ? "COMPLETED"
 				: !outstandingKnown || detail.getDeliverTime() == null ? "INSUFFICIENT_EVIDENCE"
-				: inconsistent || "BLOCKED".equals(summary.getOverallStatus()) ? "BLOCKED"
+				: inconsistent || reworkPending || "BLOCKED".equals(summary.getOverallStatus()) ? "BLOCKED"
 				: unavailable || internalReady == null ? "INSUFFICIENT_EVIDENCE"
 				: candidate == null ? "INTERNAL_DATE_ONLY"
 				: detail.getDeliverTime() != null && candidate.isAfter(detail.getDeliverTime())
@@ -281,12 +295,14 @@ public class OmsDeliveryPromiseQueryService {
                 .setCurrentDispatchPlanDate(dispatchPlan).setCandidatePromiseDate(candidate)
                 .setPromiseStatus(status).setConfidence(confidence)
                 .setOverallFulfillmentStatus(summary.getOverallStatus()).setRiskLevel(summary.getRiskLevel())
-                .setScenarios(scenarios).setBlockers(blockers.stream().distinct().toList())
+                .setReworkReview(rework).setScenarios(scenarios).setBlockers(blockers.stream().distinct().toList())
                 .setEvidenceRefs(refs.stream().distinct().toList());
     }
 
     private Projection productionProjection(OmsOrderDetailsEntity detail, OmsLifeVO life, List<String> blockers) {
         List<OmsLifeMesTaskVO> rootTasks = Optional.ofNullable(life.getMesList()).orElse(List.of()).stream()
+                // 返工单创建时会填入默认结束日，不能作为成品排程或尾量恢复日期。
+                .filter(row -> !"REWORK".equals(row.getResourceType()))
                 .filter(row -> Objects.equals(detail.getProductCode(), row.getMatCode()))
                 .filter(row -> value(row.getCompleteNum()).compareTo(value(row.getNoticeNum())) < 0)
                 .toList();
@@ -358,6 +374,10 @@ public class OmsDeliveryPromiseQueryService {
 
     private List<String> recommendedActions(List<OmsDeliveryPromiseDTO.LineAssessment> lines, boolean complete) {
         LinkedHashSet<String> actions = new LinkedHashSet<>();
+        if (lines.stream().anyMatch(line -> line.getReworkReview() != null && line.getReworkReview().needsReview()
+                && line.getProjectedInternalReadyDate() == null)) {
+            actions.add("由车间核对返工完工、质量核对复检处置，计划员结合可交库存复核尾量交期");
+        }
         if (lines.stream().anyMatch(line -> "LATE_RISK".equals(line.getPromiseStatus()))) {
             actions.add("由PMC基于瓶颈行发起有限产能重排或供应催交情景，并重新计算候选日期");
         }

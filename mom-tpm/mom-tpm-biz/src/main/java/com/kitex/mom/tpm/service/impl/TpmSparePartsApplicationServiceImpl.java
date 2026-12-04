@@ -35,6 +35,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -205,6 +206,10 @@ public class TpmSparePartsApplicationServiceImpl extends ServiceImpl<TpmSparePar
         List<TpmSparePartsInOrOutBillEntity> allocations = command.getOutBillList();
         validateAllocations(details, allocations);
         RepairReceiptContext receiptContext = repairReceiptContext(application, movementType);
+        if (receiptContext != null) {
+            // 原审批、PG回执与冻结正文共用同一个秒级业务时间，避免数据库舍入后三方不一致。
+            application.setApprovalTime(application.getApprovalTime().withNano(0));
+        }
         List<TpmSparePartsStockEntity> stocks = tpmSparePartsStockService.list(
                 new LambdaQueryWrapper<TpmSparePartsStockEntity>()
                         .eq(TpmSparePartsStockEntity::getFactoryCode, factoryCode)
@@ -359,7 +364,7 @@ public class TpmSparePartsApplicationServiceImpl extends ServiceImpl<TpmSparePar
             payload.put("repairTaskCode", context.task().getTaskCode());
             payload.put("movementType", application.getType().toUpperCase());
             payload.put("approvedBy", application.getApprovalPerson());
-            payload.put("approvedTime", application.getApprovalTime());
+            payload.put("approvedTime", application.getApprovalTime().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME));
             payload.put("items", items);
             String json = objectMapper.writeValueAsString(payload);
             if (json.length() > 1_000_000) throw new CheckedException("维修备件库存回执超过容量上限");

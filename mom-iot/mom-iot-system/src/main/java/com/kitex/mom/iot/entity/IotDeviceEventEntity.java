@@ -88,7 +88,7 @@ public class IotDeviceEventEntity extends BaseCore<IotDeviceEventEntity> {
     @Schema(description = "所属工厂编码")
     private String factoryCode;
 
-    @Schema(description = "投递/报工状态：PENDING、RETRY、DEAD为投递状态；SUCCESS、IGNORED、FAILED为MES业务回执")
+    @Schema(description = "投递及业务状态。CAPTURED为设备计量已登记，CAPTURE_REJECTED为计量未受理")
     private String mesForwardStatus;
 
     @Schema(description = "MES自动报工受理消息")

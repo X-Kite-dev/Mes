@@ -27,4 +27,22 @@
     <select id="workbenchDetail" resultType="com.kitex.mom.mes.entity.MesInspectionGenRecordEntity">
         SELECT <include refid="workbenchColumns"/> FROM mom_mes.mes_inspection_gen_record r WHERE <include refid="workbenchScope"/> AND r.id=#{id}
     </select>
+    <select id="dispatchFirstInspections" resultType="com.kitex.mom.mes.entity.MesInspectionGenRecordEntity">
+        SELECT r.*
+        FROM mom_mes.mes_inspection_gen_record r
+        WHERE <include refid="workbenchScope"/>
+          AND r.task_code = #{task} AND r.produce_task_code = #{operation}
+          AND upper(trim(r.inspection_type)) IN ('FIRST', '首检')
+          AND (NOT starts_with(coalesce(r.source_request_id, ''), 'CHANGE_POINT:')
+               OR EXISTS (
+                   SELECT 1 FROM mom_mes.mes_change_point_handle c
+                   WHERE c.tenant_id = r.tenant_id AND c.factory_code = r.factory_code AND c.del_flag = '0'
+                     AND c.task_code = r.task_code AND c.produce_task_code = r.produce_task_code
+                     AND (c.arrange_code = #{arrange} OR nullif(trim(c.arrange_code), '') IS NULL)
+                     AND r.source_request_id = concat('CHANGE_POINT:', c.event_code)
+                     AND c.inspection_record_id = r.id
+               ))
+        <if test="before != null">AND r.id &lt; #{before}</if>
+        ORDER BY r.id DESC LIMIT #{limit}
+    </select>
 </mapper>

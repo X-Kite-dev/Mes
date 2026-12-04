@@ -11,6 +11,49 @@ public interface QmsProcedureDispositionMapper
     @Select("SELECT mom_qms.mom_procedure_disposition_ready_v1()")
     Integer ready();
 
+    /** 兼容仅安装批级放行的环境，首次逐件办理还须核实际保护。 */
+    @Select("SELECT to_regprocedure('mom_qms.rework_piece_disposition_ready_456()') IS NOT NULL")
+    boolean pieceDispositionInstalled();
+
+    /** 正式逐件版本须在质量和车间两域同时可用。 */
+    @Select("SELECT mom_qms.rework_piece_disposition_ready_456()")
+    boolean pieceDispositionReady();
+
+    /** 仍在交接且未形成正式处置的实物会占用本批余量。 */
+    @Select("SELECT mom_qms.pending_rework_piece_456(#{tenant},#{factory},#{task})")
+    boolean unsettledPieces(@Param("tenant") long tenant, @Param("factory") String factory, @Param("task") long task);
+
+    /** 在本厂原样本上回读待确认件、处置明细及实际返工协调进度。 */
+    @Select("""
+            SELECT p.application_id::text, r.request_id,r.tenant_id::text,r.factory_code,r.task_id::text,
+                   p.piece_id::text,p.canonical,p.report_id::text,p.issue_no,p.proof_id::text,p.reason,d.handle_record_id::text AS handle_id,
+                   t.handle_num AS handled,t.usable_num AS usable,t.num-t.handle_num AS remaining,
+                   o.status AS order_status,o.mes_task_code AS rework_code,o.reinspection_task_id::text AS reinspection_id
+            FROM mom_qms.posted_rework_piece_456(#{tenant},#{factory},#{task},#{request}) p
+            JOIN mom_qms.qms_rework_piece_request r ON r.id=p.application_id
+            JOIN mom_qms.qms_inspection_procedure_task t ON (t.tenant_id,t.factory_code,t.id)=(r.tenant_id,r.factory_code,r.task_id)
+            LEFT JOIN mom_qms.qms_procedure_disposition_receipt d ON d.request_id='PIECE-RW-'||r.request_id
+              AND (d.tenant_id,d.factory_code,d.task_id)=(r.tenant_id,r.factory_code,r.task_id)
+              AND d.payload::jsonb->>'kind'='REWORK'
+            LEFT JOIN mom_qms.qms_rework_order o ON o.inspection_type='PROCEDURE' AND o.del_flag='0'
+              AND (o.tenant_id,o.factory_code,o.inspection_task_id,o.handle_record_id)
+                  =(d.tenant_id,d.factory_code,d.task_id,d.handle_record_id)
+            WHERE p.piece_id=#{piece} AND t.del_flag='0'
+            """)
+    com.kitex.mom.qms.dto.QmsReworkPieceDisposition.Detail postedPiece(@Param("tenant") long tenant,
+            @Param("factory") String factory, @Param("task") long task, @Param("piece") long piece, @Param("request") String request);
+
+    /** 老版本工厂可继续办理原放行处置。 */
+    @Select("SELECT to_regclass('mom_qms.qms_rework_piece_request') IS NOT NULL")
+    boolean pieceRequestsInstalled();
+
+    /** 批量接受无法区分已申请返工的那一件，持原任务锁复核。 */
+    @Select("""
+            SELECT EXISTS (SELECT 1 FROM mom_qms.qms_rework_piece_request
+            WHERE tenant_id=#{tenant} AND factory_code=#{factory} AND task_id=#{task} AND status='REQUESTED')
+            """)
+    boolean pendingPieceRequest(@Param("tenant") long tenant, @Param("factory") String factory, @Param("task") long task);
+
     @Select(
             "SELECT * FROM mom_qms.qms_procedure_disposition_receipt WHERE tenant_id=#{tenant} AND"
                     + " factory_code=#{factory} AND request_id=#{request}")

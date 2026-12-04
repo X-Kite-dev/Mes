@@ -67,6 +67,15 @@ public class MesStationPassController {
         return R.ok(queryService.stationTravelerQuantity(arrangeCode, transferCode, includePostedReport));
     }
 
+    /** 工站按本人已分配的单件派工核实规范码和执行轮次。 */
+    @Operation(summary = "核对当前工站派工的单件扫码")
+    @GetMapping("/station-serial-preview")
+    @PreAuthorize("@pms.hasPermission('mesTaskReport:report')")
+    public R<Map<String, String>> stationSerialPreview(@RequestParam String arrangeCode,
+            @RequestParam String transferCode, @RequestParam String reportMode) {
+        return R.ok(queryService.stationSerialPreview(arrangeCode, transferCode, reportMode));
+    }
+
     /** 工站按当前人员派工读取已下达的规则，来源报工发生前也可核对。 */
     @GetMapping("/traveler-timing/station/configuration")
     @PreAuthorize("@pms.hasPermission('mesTaskReport:report')")

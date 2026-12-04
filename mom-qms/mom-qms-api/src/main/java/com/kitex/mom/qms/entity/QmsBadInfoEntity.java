@@ -1,6 +1,7 @@
 package com.kitex.mom.qms.entity;
 
 import com.baomidou.mybatisplus.annotation.FieldFill;
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableName;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
@@ -108,6 +109,17 @@ public class QmsBadInfoEntity extends BaseEntity<QmsBadInfoEntity> {
 
     @Schema(description = "WMS隔离同步状态")
     private String holdSyncStatus;
+
+    /** 工序全检生产原件由 MES 保全，NCR 分类和处置以原逐件申请为依据。 */
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    @Schema(description = "MES 逐件返工来源")
+    private Boolean pieceReworkSource;
+
+    /** 原生批量返工来源只在正式检验建案时登记。查询按已安装的原生策略显式取证。 */
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    @Schema(description = "MES 原生批量返工来源")
+    @TableField(select = false, insertStrategy = FieldStrategy.NOT_NULL, updateStrategy = FieldStrategy.NEVER)
+    private Boolean batchReworkSource;
 
     @Schema(description = "WMS隔离同步说明")
     private String holdSyncMessage;

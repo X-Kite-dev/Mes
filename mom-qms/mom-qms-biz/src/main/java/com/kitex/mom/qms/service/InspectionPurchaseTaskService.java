@@ -12,6 +12,7 @@ import com.kitex.mom.qms.dto.req.InspectionPurchaseTaskReq;
 import com.kitex.mom.qms.dto.resp.*;
 import com.kitex.mom.qms.entity.QmsInspectionPurchaseTaskDetailEntity;
 import com.kitex.mom.qms.entity.QmsInspectionPurchaseTaskEntity;
+import com.kitex.mom.wms.dto.WmsMesOutsourceDTO.InspectionSource;
 import org.springframework.http.ResponseEntity;
 
 import java.util.List;
@@ -55,6 +56,17 @@ public interface InspectionPurchaseTaskService extends IService<QmsInspectionPur
      * 创建质检任务
      */
     Long create(InspectionPurchaseCreateParam createParam);
+
+	/**
+	 * 在已持同一真实流水登记锁的事务中生成原生来料任务及冻结样本计划。
+	 *
+	 * @param source 已由 WMS 按当前人员核验的实收来源
+	 * @param requestedStandardId 用户明确选择的标准主键，允许后台自动选用
+	 * @param population 抽样总体，独立于原实收数量和单位
+	 * @param requestedSampleCount 标准要求自定时的取样数
+	 * @return 已建立的原来料任务主键，调用方须在同事务绑定原实收
+	 */
+	Long createOutsource(InspectionSource source, Long requestedStandardId, int population, Integer requestedSampleCount);
 
     /**
      * 批量创建

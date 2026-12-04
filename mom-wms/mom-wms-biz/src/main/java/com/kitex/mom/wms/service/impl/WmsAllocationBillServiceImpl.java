@@ -147,6 +147,7 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 		wmsAllocationBill.setIssueByName(operatorName(user));
 		require(this.save(wmsAllocationBill), "调拨单保存失败");
 
+		boolean captureIssue = beginAllocationIssueCapture(wmsAllocationBill);
 		Set<Long> sourceIds = new HashSet<>();
 		for (WmsDetailDTO detail : wmsAllocationBillAdd.getDetails()) {
 			Long sourceStockId = detail.getSourceStockId() == null ? detail.getBillId() : detail.getSourceStockId();
@@ -158,6 +159,7 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 			WmsInoutFlowEntity flow = issueFlow(wmsAllocationBill, stock, sourceStockId);
 			require(wmsInoutFlowMapper.insert(flow) == 1, "调拨出库流水保存失败");
 		}
+		finishAllocationIssueCapture(wmsAllocationBill, captureIssue);
 		return Boolean.TRUE;
 	}
 
@@ -202,6 +204,7 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 		MdmWarehouseEntity target = requireWarehouse(wmsAllocationBill.getNewWarehouseCode(),
 				wmsAllocationBill.getFactoryCode());
 		MomUser user = SecurityUtils.getUser();
+		wmsInoutFlowMapper.markAllocationBirthWarehouse(target.getWarehouseCode());
 		for (WmsInoutFlowEntity issueFlow : issueFlows) {
 			WmsDetailDTO detail = receivedByFlow.get(issueFlow.getId());
 			require(detail != null, "调拨明细不属于当前单据");
@@ -210,14 +213,18 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 					"当前版本必须按发起数量完整接收；差异请取消原单后重新发起");
 			MdmWarehouseLocationEntity site = requireLocation(detail.getNewSiteCode(), target.getWarehouseCode(),
 					wmsAllocationBill.getFactoryCode());
-			requireContainer(detail.getContainerCode(), target);
-			wmsLiveStockService.transferIn(issueFlow, target.getWarehouseCode(), target.getWarehouseName(),
-					site.getLocationCode(), site.getLocationName(), detail.getContainerCode());
-			require(wmsInoutFlowMapper.insert(inFlow(wmsAllocationBill, issueFlow, target.getWarehouseCode(),
-					target.getWarehouseName(), site.getLocationCode(), site.getLocationName(), detail.getContainerCode(),
+			// 空容器只在落账时归为 NULL，接收快照仍保留原请求口径。
+			String targetContainerCode = StrUtil.trimToNull(detail.getContainerCode());
+			requireContainer(targetContainerCode, target);
+			Long targetStockId = wmsLiveStockService.transferInWithEvidence(issueFlow, target.getWarehouseCode(),
+					target.getWarehouseName(),
+					site.getLocationCode(), site.getLocationName(), targetContainerCode);
+			require(wmsInoutFlowMapper.insert(inFlow(wmsAllocationBill, issueFlow, targetStockId, target.getWarehouseCode(),
+					target.getWarehouseName(), site.getLocationCode(), site.getLocationName(), targetContainerCode,
 					"RECEIVE")) == 1, "调拨接收流水保存失败");
 			wmsLiveStockService.releaseTransferSourceContainer(issueFlow);
 		}
+		wmsInoutFlowMapper.markAllocationBirthWarehouse("");
 		wmsAllocationBill.setAllocationState(RECEIVED);
 		wmsAllocationBill.setReceiveRequestId(wmsAllocationBillAdd.getRequestId());
 		wmsAllocationBill.setReceiveRequestSnapshot(receiveSnapshot);
@@ -369,21 +376,23 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 				.setRemainingQuantity(remainingTotal).setOperatorCode(user.getUsername())
 				.setOperatorName(operatorName(user)).setConfirmedTime(now).setFactoryCode(bill.getFactoryCode());
 		require(wmsAllocationReturnReceiptMapper.insert(receipt) == 1, "调拨退回确认记录保存失败");
+		wmsInoutFlowMapper.markAllocationBirthWarehouse(source.getWarehouseCode());
 		for (WmsInoutFlowEntity issue : issues) {
 			WmsAllocationReturnDTO.Line line = lines.get(issue.getId());
 			if (line == null || line.getReturnedQuantity().signum() == 0) continue;
 			BigDecimal quantity = line.getReturnedQuantity();
 			MdmWarehouseLocationEntity site = sites.get(issue.getId());
 			WmsInoutFlowEntity returnSource = quantityCopy(issue, quantity);
-			wmsLiveStockService.transferIn(returnSource, source.getWarehouseCode(), source.getWarehouseName(),
+			Long targetStockId = wmsLiveStockService.transferInWithEvidence(returnSource, source.getWarehouseCode(),
+					source.getWarehouseName(),
 					site.getLocationCode(), site.getLocationName(), issue.getContainerCode());
-			WmsInoutFlowEntity returnFlow = inFlow(bill, returnSource, source.getWarehouseCode(),
+			WmsInoutFlowEntity returnFlow = inFlow(bill, returnSource, targetStockId, source.getWarehouseCode(),
 					source.getWarehouseName(), site.getLocationCode(), site.getLocationName(),
 					issue.getContainerCode(), "CANCEL_RETURN");
-			returnFlow.setSourceFlowId(issue.getId());
 			returnFlow.setOperationRequestId(requestId);
 			require(wmsInoutFlowMapper.insert(returnFlow) == 1, "调拨退回流水保存失败");
 		}
+		wmsInoutFlowMapper.markAllocationBirthWarehouse("");
 		bill.setReturnRequestId(requestId);
 		bill.setReturnRequestSnapshot(snapshot);
 		bill.setReturnEvidence(command.getEvidence().trim());
@@ -864,26 +873,30 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 						.orderByAsc(WmsInoutFlowEntity::getId).last("FOR UPDATE"));
 		Map<Long, WmsDetailDTO> requested = validateLegacyReceipt(bill, command, issued);
 		MdmWarehouseEntity target = requireWarehouse(bill.getNewWarehouseCode(), bill.getFactoryCode());
+		wmsInoutFlowMapper.markAllocationBirthWarehouse(target.getWarehouseCode());
 		for (WmsInoutFlowEntity original : issued) {
 			WmsDetailDTO detail = requested.get(original.getId());
 			MdmWarehouseLocationEntity site = requireLocation(detail.getNewSiteCode(), target.getWarehouseCode(),
 					bill.getFactoryCode());
-			requireContainer(detail.getContainerCode(), target);
+			String targetContainerCode = StrUtil.trimToNull(detail.getContainerCode());
+			requireContainer(targetContainerCode, target);
 			Long sourceStockId = original.getSourceStockId();
 			WmsLiveStockEntity stock = wmsLiveStockService.transferOut(sourceStockId,
 					original.getMatNum(), bill.getOldWarehouseCode());
 			requireLegacySourceMatches(bill, original, stock);
 			WmsInoutFlowEntity source = issueFlow(bill, stock, sourceStockId);
 			source.setId(original.getId());
-			wmsLiveStockService.transferIn(source, target.getWarehouseCode(), target.getWarehouseName(),
-					site.getLocationCode(), site.getLocationName(), detail.getContainerCode());
-			WmsInoutFlowEntity receipt = inFlow(bill, source, target.getWarehouseCode(),
+			Long targetStockId = wmsLiveStockService.transferInWithEvidence(source, target.getWarehouseCode(),
+					target.getWarehouseName(),
+					site.getLocationCode(), site.getLocationName(), targetContainerCode);
+			WmsInoutFlowEntity receipt = inFlow(bill, source, targetStockId, target.getWarehouseCode(),
 					target.getWarehouseName(), site.getLocationCode(), site.getLocationName(),
-					detail.getContainerCode(), "RECEIVE");
+					targetContainerCode, "RECEIVE");
 			receipt.setOperationRequestId(command.getRequestId());
 			require(wmsInoutFlowMapper.insert(receipt) == 1, "历史调拨接收流水保存失败");
 			wmsLiveStockService.releaseTransferSourceContainer(source);
 		}
+		wmsInoutFlowMapper.markAllocationBirthWarehouse("");
 		MomUser user = SecurityUtils.getUser();
 		bill.setAllocationState(RECEIVED);
 		bill.setReceiveRequestId(command.getRequestId());
@@ -945,7 +958,11 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 						&& Objects.equals(StrUtil.blankToDefault(stock.getStockOwnerType(), "OWNED"),
 						StrUtil.blankToDefault(original.getStockOwnerType(), "OWNED"))
 						&& Objects.equals(stock.getStockOwnerCode(), original.getStockOwnerCode())
-						&& Objects.equals(stock.getMatBarcode(), original.getMatBarcode()),
+						&& Objects.equals(stock.getMatBarcode(), original.getMatBarcode())
+						&& (original.getSourceInBillId() == null
+								|| Objects.equals(stock.getSourceInBillId(), original.getSourceInBillId()))
+						&& (original.getSourceInBillDetailId() == null
+								|| Objects.equals(stock.getSourceInBillDetailId(), original.getSourceInBillDetailId())),
 				"历史调拨源库存身份已变化，请先核对原发出流水");
 	}
 
@@ -985,10 +1002,15 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 		return flow;
 	}
 
-	private WmsInoutFlowEntity inFlow(WmsAllocationBillEntity bill, WmsInoutFlowEntity source,
+	/** 源库存和发出流水沿用原身份，目标库存来自本事务已落定的独立库存行。 */
+	private WmsInoutFlowEntity inFlow(WmsAllocationBillEntity bill, WmsInoutFlowEntity source, Long targetStockId,
 	                                  String warehouseCode, String warehouseName,
 	                                  String siteCode, String siteName, String containerCode,
 	                                  String action) {
+		require(source.getId() != null && source.getId() > 0 && source.getSourceStockId() != null
+						&& source.getSourceStockId() > 0 && targetStockId != null && targetStockId > 0
+						&& !Objects.equals(targetStockId, source.getSourceStockId()),
+				"调拨入库缺少原发出或本次新库存的实际身份");
 		WmsInoutFlowEntity flow = new WmsInoutFlowEntity();
 		BeanUtils.copyProperties(source, flow);
 		clearInsertIdentity(flow);
@@ -996,6 +1018,7 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 		flow.setBillNo(bill.getBillNo());
 		flow.setSourceFlowId(source.getId());
 		flow.setSourceStockId(source.getSourceStockId());
+		flow.setTargetStockId(targetStockId);
 		flow.setWarehouseCode(warehouseCode);
 		flow.setWarehouseName(warehouseName);
 		flow.setSiteCode(siteCode);
@@ -1183,9 +1206,12 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 	}
 
 	private WmsInoutFlowEntity quantityCopy(WmsInoutFlowEntity source, BigDecimal quantity) {
+		double stockQuantity = quantity.doubleValue();
+		require(Double.isFinite(stockQuantity) && BigDecimal.valueOf(stockQuantity).compareTo(quantity) == 0,
+				"退回数量超出现有库存可精确记账的范围");
 		WmsInoutFlowEntity copy = new WmsInoutFlowEntity();
 		BeanUtils.copyProperties(source, copy);
-		copy.setMatNum(quantity.doubleValue());
+		copy.setMatNum(stockQuantity);
 		return copy;
 	}
 
@@ -1350,6 +1376,24 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 		return StrUtil.blankToDefault(user.getName(), user.getUsername());
 	}
 
+	/** 从已保存的真单启动原扣存登记，旧版数据库沿用原调拨动作。 */
+	private boolean beginAllocationIssueCapture(WmsAllocationBillEntity bill) {
+		if (!wmsInoutFlowMapper.allocationIssueCaptureInstalled()) {
+			return false;
+		}
+		require(wmsInoutFlowMapper.beginAllocationIssueCapture(bill.getId(), TenantContextHolder.getTenantId(),
+				bill.getFactoryCode()), "本次调拨原扣库存无法登记，请核对数据库升级状态与原单组织");
+		return true;
+	}
+
+	/** 原发出及实际库存流水必须随本次调拨一起提交。 */
+	private void finishAllocationIssueCapture(WmsAllocationBillEntity bill, boolean enabled) {
+		if (enabled) {
+			require(wmsInoutFlowMapper.finishAllocationIssueCapture(bill.getId(), TenantContextHolder.getTenantId(),
+					bill.getFactoryCode()), "本次调拨原库存扣减未绑定实际发出流水");
+		}
+	}
+
 	private void require(boolean condition, String message) {
 		if (!condition) {
 			throw new CheckedException(message);
@@ -1411,7 +1455,8 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 		MdmWarehouseLocationEntity siteEntity = requireLocation(wmsAllocationBillAdd.getNewSiteCode(),
 				target.getWarehouseCode(), factoryCode);
 		requireContainer(wmsAllocationBillAdd.getOldContainerCode(), source);
-		requireContainer(wmsAllocationBillAdd.getNewContainerCode(), target);
+		String targetContainerCode = StrUtil.trimToNull(wmsAllocationBillAdd.getNewContainerCode());
+		requireContainer(targetContainerCode, target);
 		require(StrUtil.isNotBlank(wmsAllocationBillAdd.getMatUnit()), "即时调拨必须指定物料标准单位");
 		wmsAllocationBillAdd.setOldWarehouseName(source.getWarehouseName());
 		wmsAllocationBillAdd.setOldSiteName(sourceSite.getLocationName());
@@ -1434,13 +1479,20 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 		wmsAllocationBill.setFinishByName(operatorName(user));
 		require(this.save(wmsAllocationBill), "即时调拨单保存失败");
 
+		boolean captureIssue = beginAllocationIssueCapture(wmsAllocationBill);
 		wmsAllocationBillAdd.setAllocationBillId(wmsAllocationBill.getId());
 		wmsAllocationBillAdd.setBillNo(wmsAllocationBill.getBillNo());
 		wmsAllocationBillAdd.setFactoryCode(wmsAllocationBill.getFactoryCode());
 		WmsLiveStockMoveDTO wmsLiveStockMoveDTO = new WmsLiveStockMoveDTO();
 		BeanUtils.copyProperties(wmsAllocationBillAdd, wmsLiveStockMoveDTO);
+		// 只规范本次目标库存，保留 PDA 原请求及幂等快照用于重放。
+		wmsLiveStockMoveDTO.setNewContainerCode(targetContainerCode);
+		// 即时调拨在移动服务中先建接收仓库存，流水随后引用同事务的出生凭证。
+		wmsInoutFlowMapper.markAllocationBirthWarehouse(target.getWarehouseCode());
 		List<WmsStockMoveSlice> slices = wmsLiveStockService.billStockMoveWithEvidence(wmsLiveStockMoveDTO);
 		recordImmediateTransferFlows(wmsAllocationBill, slices, wmsAllocationBillAdd);
+		wmsInoutFlowMapper.markAllocationBirthWarehouse("");
+		finishAllocationIssueCapture(wmsAllocationBill, captureIssue);
 		return Boolean.TRUE;
 	}
 
@@ -1478,6 +1530,7 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 		require(command.getOperateNum() != null && Double.isFinite(command.getOperateNum())
 						&& recorded.compareTo(BigDecimal.valueOf(command.getOperateNum())) == 0,
 				"即时调拨流水数量与实际移动数量不一致");
+		String targetContainerCode = StrUtil.trimToNull(command.getNewContainerCode());
 		for (WmsStockMoveSlice slice : slices) {
 			WmsLiveStockEntity proof = new WmsLiveStockEntity();
 			BeanUtils.copyProperties(slice.sourceStock(), proof);
@@ -1485,9 +1538,9 @@ public class WmsAllocationBillServiceImpl extends ServiceImpl<WmsAllocationBillM
 			WmsInoutFlowEntity issue = issueFlow(bill, proof, slice.sourceStock().getId());
 			require(wmsInoutFlowMapper.insert(issue) == 1 && issue.getId() != null,
 					"即时调拨出库流水保存失败");
-			WmsInoutFlowEntity receipt = inFlow(bill, issue, command.getNewWarehouseCode(),
+			WmsInoutFlowEntity receipt = inFlow(bill, issue, slice.targetStockId(), command.getNewWarehouseCode(),
 					command.getNewWarehouseName(), command.getNewSiteCode(), command.getNewSiteName(),
-					command.getNewContainerCode(), "RECEIVE");
+					targetContainerCode, "RECEIVE");
 			require(wmsInoutFlowMapper.insert(receipt) == 1, "即时调拨入库流水保存失败");
 		}
 	}

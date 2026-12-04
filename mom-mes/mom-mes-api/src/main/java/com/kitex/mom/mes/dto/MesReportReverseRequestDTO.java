@@ -47,6 +47,9 @@ public final class MesReportReverseRequestDTO {
         private Boolean approved;
         @Schema(maxLength = 500)
         private String reason;
+        /** 复核人实际退回的原件规范码，逐件返工批准时须复扫或录入。 */
+        @Schema(description = "逐件返工原件规范码", maxLength = 200)
+        private String observedIdentifier;
     }
 
     @Data
@@ -95,6 +98,46 @@ public final class MesReportReverseRequestDTO {
         private BigDecimal maxPartialCorrectionQuantity;
         private Boolean partialCorrectionSupported;
         private String partialCorrectionMessage;
+        /** 逐件返工的返工产出、原退回库存及来源计划，普通报工为空。 */
+        @Schema(description = "逐件返工退回依据")
+        private PieceRework pieceRework;
+        /** 已完工逐件返工的三域原单，仅供核账。完工前为空，审批仍使用原冻结依据。 */
+        @Schema(description = "逐件返工完工、复检和计划原回执")
+        private ReworkCompletionEvidence pieceReworkCompletion;
+    }
+
+    /**
+     * @param execution MES 完工与本笔报工的绑定及发送状态
+     * @param quality QMS 的原协调单和复检证据
+     * @param plan PLAN 的原完工来源分录
+     */
+    public record ReworkCompletionEvidence(CompletionReceipt execution, CompletionReceipt quality,
+                                           CompletionReceipt plan) {
+    }
+
+    /**
+     * @param phase 对应域核实的原件阶段，用于定位缺证与在途
+     * @param message 阶段业务说明
+     * @param receiptId 本域原回执主键，尚无回执为空
+     * @param requestId 本域原命令编号，未冻结时为空
+     * @param inspectionId QMS 复检任务主键，其余域为空
+     * @param issueNo 本件原来源计划号，其余域为空
+     * @param orderId QMS 原返工协调单主键，其余域为空
+     * @param ncrId 原不合格品单主键，其余域为空
+     * @param ncrDetailId 原件的 NCR 分类明细主键，其余域为空
+     */
+    public record CompletionReceipt(String phase, String message, String receiptId, String requestId,
+                                    String inspectionId, String issueNo, String orderId,
+                                    String ncrId, String ncrDetailId) {
+    }
+
+    /**
+     * @param canonical 退件复核时使用的原件规范码
+     * @param originalStockId 退件回到的原锁定库存主键，十进制文本
+     * @param resultStockId 被冲销的返工产出库存主键，十进制文本
+     * @param issueNo 此件原来源计划号
+     */
+    public record PieceRework(String canonical, String originalStockId, String resultStockId, String issueNo) {
     }
 
     /**
@@ -132,8 +175,34 @@ public final class MesReportReverseRequestDTO {
         @Schema(description = "已入账的原退件分摊，数量按报工原单位计")
         private List<ReturnAllocation> returnAllocations;
         private Evidence currentEvidence;
+        /** 本人已冻结、待按原号恢复的完工撤回。其他岗位只查看原审批及回执。 */
+        @Schema(description = "待按原号恢复的本人完工撤回复核")
+        private PendingRecallReview pendingRecallReview;
         private List<MesReportReverseOperationEntity> operations;
         private List<com.kitex.mom.mes.entity.MesReportReverseScopeEntity> scopes;
+    }
+
+    /**
+     * @param operationRequestId 原异岗批准号，提交超时或关闭页面后仍沿用
+     * @param reason 原批准原因，恢复时保持原文
+     */
+    public record PendingRecallReview(String operationRequestId, String reason) {
+    }
+
+    /**
+     * @param requestId 本次实际三域撤回原号
+     * @param approvalId MES 原批准申请主键文本
+     * @param reportId MES 实际报工主键文本
+     * @param caseRequestId QMS 原返工协调编号
+     * @param inspectionId 原等待复检任务主键文本
+     * @param completionReceiptId QMS 完工收件主键文本
+     * @param planReceiptId PLAN 原完工收件主键文本
+     * @param planRequestId PLAN 原完工请求号
+     * @param issueNo 本件来源计划号
+     */
+    public record RecallExecution(String requestId, String approvalId, String reportId, String caseRequestId,
+                                  String inspectionId, String completionReceiptId, String planReceiptId,
+                                  String planRequestId, String issueNo) {
     }
 
     /**

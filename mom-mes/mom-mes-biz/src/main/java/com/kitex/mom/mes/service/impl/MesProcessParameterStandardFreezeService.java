@@ -249,7 +249,8 @@ public class MesProcessParameterStandardFreezeService {
         return new ProcessSnapshot(json, sha256(json));
     }
 
-    private String sha256(String value) {
+    /** 原冻结工艺标准 UTF-8 全文摘要，供读取者验证原件。 */
+    static String sha256(String value) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                     .digest(value.getBytes(StandardCharsets.UTF_8)));

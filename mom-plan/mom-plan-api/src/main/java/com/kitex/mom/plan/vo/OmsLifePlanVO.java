@@ -109,4 +109,19 @@ public class OmsLifePlanVO implements Serializable {
      */
     @Schema(description = "类型")
     private String type;
+
+    /** 生产计划主键，供原单精确回读。 */
+    private Long id;
+    /** 正式来源需求号，历史同号推断不能作为返工归属。 */
+    private String sourceDemandNo;
+    /** 已排计划的结束日，可空。 */
+    private LocalDate scheduledEndDate;
+    /** 原计划物料单位下累计发起返工量。 */
+    private BigDecimal reworkNum;
+    /** MES 已回写的累计返工完工量。 */
+    private BigDecimal reworkCompletedNum;
+    /** 复检后已回写到计划的累计放行量，含获准让步的数量。 */
+    private BigDecimal reworkQualifiedNum;
+    /** 复检后已回写到计划的累计拒绝量。 */
+    private BigDecimal reworkRejectedNum;
 }

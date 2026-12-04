@@ -1247,7 +1247,7 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
             operation.setToolingCodes(best.toolingChoice.codes());
             operation.setToolingNames(best.toolingChoice.names());
             operation.setToolingAllocationSnapshot(toolingSnapshot(inputs.tooling, route.getRouteCode(),
-                    nodeCode, best.toolingChoice, best.allocation.start, best.allocation.end));
+                    nodeCode, best.toolingChoice, toolingLifeReservations, best.allocation.start, best.allocation.end));
             operation.setToolingLifeUsageSnapshot(toJson(best.toolingChoice.lifeUsage()));
             operation.setSetupMinutes(best.duration.setupMinutes);
             operation.setChangeoverMinutes(best.transition.minutes);
@@ -3625,7 +3625,8 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
     }
 
     private String toolingSnapshot(ToolingAvailabilityCatalog catalog, String routeCode, String routeNodeCode,
-                                   ToolingChoice choice, LocalDateTime start, LocalDateTime end) {
+                                   ToolingChoice choice, Map<String, BigDecimal> reservations,
+                                   LocalDateTime start, LocalDateTime end) {
         Map<String, Object> snapshot = new LinkedHashMap<>();
         snapshot.put("verified", catalog.verified);
         snapshot.put("queryStart", String.valueOf(catalog.rangeStart));
@@ -3635,6 +3636,13 @@ public class PlnOperationSchedulingServiceImpl implements PlnOperationScheduling
         snapshot.put("requirements", catalog.requirements(routeCode, routeNodeCode));
         snapshot.put("selected", choice.selected);
         snapshot.put("lifeUsage", choice.lifeUsage);
+        // 保存求解器选择当前工序前的已占用量。历史工序缺此项，不能用今天的台账倒推。
+        if (!choice.selected.isEmpty()) {
+            Map<String, String> reservedBefore = new LinkedHashMap<>();
+            choice.lifeUsage.keySet().forEach(code -> reservedBefore.put(code,
+                    reservations.getOrDefault(code, BigDecimal.ZERO).toPlainString()));
+            snapshot.put("reservedBefore", reservedBefore);
+        }
         return toJson(snapshot);
     }
 

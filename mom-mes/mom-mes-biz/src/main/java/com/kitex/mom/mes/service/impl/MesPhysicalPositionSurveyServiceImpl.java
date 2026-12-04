@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.kitex.common.core.entity.BaseEntity;
+import com.kitex.common.data.orgFilter.FactoryContextHolder;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.mes.dto.MesPhysicalPositionSurveyDTO;
@@ -63,7 +64,7 @@ public class MesPhysicalPositionSurveyServiceImpl
         var body = surveyCodec.body(rawJson);
         Identity owner = identity();
         assertExpected(body.getExpectedTenantId(), body.getExpectedFactoryCode(), body.getExpectedActorUserId(), owner);
-        String fingerprint = codec.fingerprint(MesPhysicalPositionSurveyCodec.VERSION, rawJson);
+        String fingerprint = codec.fingerprint(body.getVersion(), rawJson);
         return independent(() -> {
             requireAvailable();
             requestLock(owner, requestId);
@@ -85,8 +86,8 @@ public class MesPhysicalPositionSurveyServiceImpl
             Long surveyId = IdWorker.getId();
             Long operationId = IdWorker.getId();
             var row = new MesPhysicalPositionSurveyEntity().setFactoryCode(owner.factoryCode()).setRequestId(requestId)
-                    .setSurveyVersion(MesPhysicalPositionSurveyCodec.VERSION).setSurveySnapshot(rawJson).setSurveyFingerprint(fingerprint)
-                    .setEvidenceVersion(MesPhysicalPositionSurveyCodec.EVIDENCE_VERSION).setEvidenceSnapshot(preview.getEvidenceSnapshot())
+                    .setSurveyVersion(body.getVersion()).setSurveySnapshot(rawJson).setSurveyFingerprint(fingerprint)
+                    .setEvidenceVersion(surveyCodec.evidenceVersion(body.getVersion())).setEvidenceSnapshot(preview.getEvidenceSnapshot())
                     .setEvidenceFingerprint(preview.getEvidenceFingerprint()).setCanonicalIdentifier(preview.getCanonicalIdentifier())
                     .setPhysicalObjectCount(1L).setMaterialCode(bundle.getSources().get(0).getSource().getMaterialCode())
                     .setLayoutCode(preview.getLayoutCode()).setStandardId(codec.id(preview.getStandardId()))
@@ -149,7 +150,7 @@ public class MesPhysicalPositionSurveyServiceImpl
                 require(allocationRows.insertFrozenRows(codec.snapshot(allocationRecords), tenantId, owner.factoryCode(), surveyKey)
                         == allocationRecords.size(), "全部位置来源边批量必要写数不同，整次采集回滚");
             }
-            var event = event(owner, surveyId, requestId, "OBSERVE", 1L, rawJson, MesPhysicalPositionSurveyCodec.VERSION, time);
+            var event = event(owner, surveyId, requestId, "OBSERVE", 1L, rawJson, body.getVersion(), time);
             event.setId(operationId);
             require(operations.insert(event) == 1, "原采集事件未恰好一行，整次采集回滚");
             return receiptOf(baseMapper.permanent(owner.tenantId(), requestId), owner);
@@ -195,11 +196,18 @@ public class MesPhysicalPositionSurveyServiceImpl
             requireReady();
             var locked = baseMapper.locked(owner.tenantId(), requestId);
             require(locked != null && row.getId().equals(locked.getId()) && "OBSERVED".equals(locked.getStatus()), "原观察取锁后已改变");
+            precheck.requireJointReady(locked.getSurveyVersion());
             var event = event(owner, row.getId(), operationRequestId, input.getAction(), 2L, rawJson,
                     MesPhysicalPositionSurveyCodec.DECISION_VERSION, LocalDateTime.now());
             if ("CONFIRM".equals(input.getAction())) {
                 var observed = surveyCodec.body(row.getSurveySnapshot());
-                require(observed.getPositions().stream().noneMatch(slot -> "UNKNOWN".equals(slot.getPresence())), "实际位置仍有UNKNOWN，不能异人确认");
+                require(observed.getPositions().stream().noneMatch(slot -> "UNKNOWN".equals(slot.getPresence())),
+                        "实际位置仍有UNKNOWN，不能异人确认");
+                if (MesPhysicalPositionSurveyCodec.JOINT_VERSION.equals(observed.getVersion())) {
+                    // 复核终态会占住母板原号；先解决未库存化实物，才能锁定后续可按原件拆板的范围。
+                    require(observed.getPositions().stream().noneMatch(slot -> "UNSTOCKED".equals(slot.getPresence())),
+                            "联产板位仍有实物未库存化，可驳回或取消原观察，按实际板位重新登记");
+                }
                 var current = sources.lockAndRead(observed.getSources().stream().map(MesPhysicalPositionSurveyDTO.Source::getStockId).toList());
                 verifyUnchangedSources(row, current);
                 event.setVerificationSnapshot(current.getBundleSnapshot()).setVerificationFingerprint(current.getBundleFingerprint());
@@ -233,6 +241,23 @@ public class MesPhysicalPositionSurveyServiceImpl
             return row == null ? absent(requestId, owner, "ABSENT") : receiptOf(row, owner);
         });
     }
+
+	/** {@inheritDoc} */
+	@Override
+	@PreAuthorize("@pms.hasPermission('mes_mesWarehouseLiveStock_view')")
+	public PanelEvidence panelEvidence(long tenant, String factory, long surveyId) {
+		var identity = actualIdentity(factory);
+		require(Objects.equals(tenant, identity.tenantId()) && factory.equals(FactoryContextHolder.getFactoryCode()),
+				"原母板核对须在当前实际租户和工厂内");
+		var row = baseMapper.traceById(tenant, factory, surveyId);
+		var receipt = receiptOf(row, identity);
+		var original = surveyCodec.body(row.getSurveySnapshot());
+		var originalSources = originalBundle(row).path("sources");
+		require(originalSources.isArray() && !originalSources.isEmpty(), "原母板缺少冻结拆板工程");
+		var policy = precheck.surveyPolicy(originalSources.get(0).path("policyConfiguration").textValue(),
+				MesPhysicalPositionSurveyCodec.JOINT_VERSION.equals(row.getSurveyVersion()));
+		return new PanelEvidence(row, receipt, original.getPositions(), policy.getPositionCodes(), policy.getOutputUnit());
+	}
 
     /**
      * 异人比较所有原领域事实，仅顶层当次观察人不同；不重算/改写旧SOURCE的raw或SHA。
@@ -273,16 +298,17 @@ public class MesPhysicalPositionSurveyServiceImpl
     private MesPhysicalPositionSurveyDTO.Receipt receiptOf(MesPhysicalPositionSurveyEntity row, Identity owner) {
         assertScope(row, owner);
         var observed = surveyCodec.body(row.getSurveySnapshot());
-        require(MesPhysicalPositionSurveyCodec.VERSION.equals(row.getSurveyVersion())
+        require(observed.getVersion().equals(row.getSurveyVersion())
                         && row.getSurveyFingerprint().equals(codec.fingerprint(row.getSurveyVersion(), row.getSurveySnapshot()))
-                        && MesPhysicalPositionSurveyCodec.EVIDENCE_VERSION.equals(row.getEvidenceVersion())
+                        && surveyCodec.evidenceVersion(observed.getVersion()).equals(row.getEvidenceVersion())
                         && row.getEvidenceFingerprint().equals(codec.fingerprint(row.getEvidenceVersion(), row.getEvidenceSnapshot()))
                         && row.getActorId().toString().equals(observed.getExpectedActorUserId())
                         && row.getTenantId().toString().equals(observed.getExpectedTenantId()) && row.getFactoryCode().equals(observed.getExpectedFactoryCode())
                         && Long.valueOf(1).equals(row.getPhysicalObjectCount()) && row.getObservedTime() != null && row.getRegistrationXid() != null,
                 "永久位置观察版本、原文SHA或原实名/组织损坏");
         var evidence = codec.objectDocument(row.getEvidenceSnapshot(), MesPhysicalPositionSurveyCodec.MAX_EVIDENCE);
-        require(row.getSurveySnapshot().equals(evidence.path("surveySnapshot").textValue())
+        require(row.getEvidenceVersion().equals(evidence.path("version").textValue())
+                && row.getSurveySnapshot().equals(evidence.path("surveySnapshot").textValue())
                 && row.getSurveyFingerprint().equals(evidence.path("surveyFingerprint").textValue())
                 && row.getCanonicalIdentifier().equals(evidence.path("canonicalIdentifier").textValue())
                 && row.getLayoutCode().equals(evidence.path("layoutCode").textValue())
@@ -349,8 +375,31 @@ public class MesPhysicalPositionSurveyServiceImpl
         receipt.setDecidedTime(row.getDecidedTime() == null ? null : row.getDecidedTime().toString());
         receipt.setEvents(List.copyOf(events));
         receipt.setPersisted(true);
+        if (MesPhysicalPositionSurveyCodec.JOINT_VERSION.equals(row.getSurveyVersion())) {
+            fillJointReceipt(row, evidence, receipt);
+        }
         receipt.setMessage("永久完整位置观察及原决策可查证；即便CONFIRMED也只确认现场观察，不代表GOOD、库存化、位置可消费余额、全资格或转换许可");
         return receipt;
+    }
+
+    /**
+     * 联产回执只用永久来源包中的原冻结政策复核库存位规格，不读取当前主数据或仓库余量。
+     */
+    private void fillJointReceipt(MesPhysicalPositionSurveyEntity row, JsonNode evidence,
+                                  MesPhysicalPositionSurveyDTO.Receipt receipt) {
+        var sourceEntries = originalBundle(row).path("sources");
+        require(sourceEntries.isArray() && !sourceEntries.isEmpty(), "联产位置永久原件缺少原冻结来源");
+        var policy = precheck.surveyPolicy(sourceEntries.get(0).path("policyConfiguration").textValue(), true);
+        require("DEPANEL".equals(policy.getOperationType()), "联产位置永久原件不是拆板工程");
+        var specifications = precheck.positionSpecifications(policy);
+        var expected = codec.objectDocument(codec.snapshot(Map.of("positionSpecifications", specifications)),
+                MesPhysicalPositionSurveyCodec.MAX_DOCUMENT);
+        require(policy.getOutputUnit().equals(evidence.path("equivalentUnit").textValue())
+                        && expected.path("positionSpecifications").equals(evidence.path("positionSpecifications")),
+                "联产位置原回执与原冻结布局、物料或当量不同");
+        receipt.setSurveyProtocol(row.getSurveyVersion());
+        receipt.setEquivalentUnit(policy.getOutputUnit());
+        receipt.setPositionSpecifications(specifications);
     }
 
     /**
@@ -477,12 +526,17 @@ public class MesPhysicalPositionSurveyServiceImpl
 
     private Identity identity() {
         String factory = codec.code(factoryAccess.require("write"), "实际工厂", 100);
+		return actualIdentity(factory);
+	}
+
+	/** 实名账号以已经核权限的实际工厂构造，读与写权限由各入口核验。 */
+	private Identity actualIdentity(String factory) {
         var user = SecurityUtils.getUser();
         require(user != null && user.getId() != null && TenantContextHolder.getTenantId() != null, "位置采集需要实际租户/工厂/实名");
         codec.id(TenantContextHolder.getTenantId().toString());
         codec.id(user.getId().toString());
         return new Identity(TenantContextHolder.getTenantId(), factory, user.getId(), codec.code(user.getUsername(), "实际实名账号", 100));
-    }
+	}
 
     private void requestLock(Identity owner, String requestId) {
         require(Boolean.TRUE.equals(baseMapper.tryRequest(codec.snapshot(List.of(REQUEST_LOCK_VERSION, owner.tenantId().toString(), requestId)))),

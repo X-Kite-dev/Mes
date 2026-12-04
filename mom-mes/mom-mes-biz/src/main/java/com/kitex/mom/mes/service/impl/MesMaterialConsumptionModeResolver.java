@@ -259,7 +259,7 @@ public class MesMaterialConsumptionModeResolver {
 							&& Objects.equals(task.getReworkRouteNodeCode(), arrange.getSourceRouteNodeCode())
 							&& Objects.equals(task.getReworkProcessCode(), arrange.getRouteCode()),
 					"返工耗料方式缺少本节点的已批准执行方案，不能借原工程设置放行");
-			rework.assertReady(task);
+			rework.assertMaterialPreparationReady(task);
 			return;
 		}
 		JsonNode approved = executionNode(original.routeSnapshot(), arrange);

@@ -13,8 +13,10 @@ import static com.kitex.mom.wms.service.special.WmsSpecialRules.*;
  */
 public final class WmsSpecialExecutionContext {
 	public static final String DOCUMENT = "wms_special_order";
+	static final String OUTSOURCE_OUTPUT = "WMS_OUTSOURCE_OUTPUT";
 
-	private record Bound(Long order, String type, Map<Object, WmsInoutFlowEntity> sources, boolean quarantine) {
+	private record Bound(Long order, String type, Map<Object, WmsInoutFlowEntity> sources, boolean quarantine,
+			boolean outsourceInspection) {
 	}
 
 	private static final ThreadLocal<Bound> CURRENT = new ThreadLocal<>();
@@ -28,12 +30,21 @@ public final class WmsSpecialExecutionContext {
 
 	static <T> T execute(Long order, String type, Map<Object, WmsInoutFlowEntity> sources, boolean quarantine,
 	                     Supplier<T> work) {
+		return execute(order, type, sources, quarantine, false, work);
+	}
+
+	/**
+	 * 冻结原件收回规则和正式委外回货的必检标志，仅允许在本次原仓入账事务使用。
+	 * 两种来源各自使用独立的身份和质量凭据。
+	 */
+	static <T> T execute(Long order, String type, Map<Object, WmsInoutFlowEntity> sources, boolean quarantine,
+	                     boolean outsourceInspection, Supplier<T> work) {
 		require(CURRENT.get() == null && order != null &&
 						TransactionSynchronizationManager.isActualTransactionActive(),
 				"特殊收发须在已锁定原申请的统一事务内记账");
 		var frozen = new IdentityHashMap<Object, WmsInoutFlowEntity>();
 		frozen.putAll(sources);
-		CURRENT.set(new Bound(order, type, frozen, quarantine));
+		CURRENT.set(new Bound(order, type, frozen, quarantine, outsourceInspection));
 		try {
 			return work.get();
 		} finally {
@@ -74,8 +85,23 @@ public final class WmsSpecialExecutionContext {
 		return source.getId();
 	}
 
+	/** 原仓库存出生时保存质量标识，正式委外加工品始终按实际入库明细隔离。 */
 	public static void restoreInbound(WmsInBillDetailEntity detail, WmsLiveStockEntity stock) {
 		var source = source(detail);
+		var context = CURRENT.get();
+		if (context != null && context.outsourceInspection()) {
+			require(source == null && detail.getId() != null && detail.getId() > 0
+							&& Objects.equals(detail.getId(), stock.getSourceInBillDetailId()),
+					"委外加工品须按本次实际入库明细登记隔离");
+			stock.setStatus(1);
+			stock.setQualityStatus("ISOLATED");
+			stock.setQualityResult(null);
+			stock.setIsQualityTest("1");
+			stock.setQualityHoldNo("OUTSOURCE:" + detail.getId());
+			stock.setQualitySourceType(OUTSOURCE_OUTPUT);
+			stock.setQualitySourceId(detail.getId().toString());
+			return;
+		}
 		if (source == null) {
 			return;
 		}
@@ -84,7 +110,7 @@ public final class WmsSpecialExecutionContext {
 				"当前标识规则与原实物单件属性不一致，请核对原件");
 		WmsSpecialStockProof.copySource(source, stock);
 		stock.setInTime(source.getStockInTime());
-		if (CURRENT.get().quarantine()) {
+		if (context.quarantine()) {
 			stock.setStatus(1);
 			stock.setQualityStatus("ISOLATED");
 			stock.setQualityResult(null);
@@ -95,9 +121,18 @@ public final class WmsSpecialExecutionContext {
 		}
 	}
 
+	/** 同事务冻结初次入库流水的质量来源，供后续质检资格和原件守恒核验。 */
 	public static void restoreInboundFlow(WmsInBillDetailEntity detail, WmsInoutFlowEntity flow,
 	                                      WmsLiveStockEntity stock) {
 		flow.setStockInTime(stock.getInTime());
+		var context = CURRENT.get();
+		if (context != null && context.outsourceInspection()) {
+			require(OUTSOURCE_OUTPUT.equals(stock.getQualitySourceType()), "委外回货缺少原隔离库存");
+			WmsSpecialStockProof.copyFirstSource(stock, flow);
+			// 加工品仍产生原生首次入库凭据，按专用隔离来源识别其质量范围。
+			flow.setStockProofType("INBOUND");
+			return;
+		}
 		var source = source(detail);
 		if (source == null) {
 			return;

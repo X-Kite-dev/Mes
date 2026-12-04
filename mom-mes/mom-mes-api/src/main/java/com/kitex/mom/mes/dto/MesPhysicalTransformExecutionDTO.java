@@ -1,5 +1,6 @@
 package com.kitex.mom.mes.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.Data;
 
 import java.util.List;
@@ -11,6 +12,17 @@ import java.util.List;
 public final class MesPhysicalTransformExecutionDTO {
 
     private MesPhysicalTransformExecutionDTO() {
+    }
+
+    /**
+     * 当前数据库正式 NG 和联产过账能力。终端启用后，执行仍在实际工厂锁内重核。
+	 * @param ngOutputAvailable 旧转换 NG 隔离及建案能力
+	 * @param jointOutput 按正式工程规格联产拆分的库存、流水和质量守卫是否就绪
+	 * @param jointDepanel 联产拆板的板位采集、异岗确认、位置消费及逐物料过账守卫是否就绪
+	 * @param releasedSourceTransform 是否可用正式放行子库存办理再次转换
+     */
+    public record Capabilities(boolean ngOutputAvailable, boolean jointOutput, boolean jointDepanel,
+            boolean releasedSourceTransform) {
     }
 
     /**
@@ -64,6 +76,15 @@ public final class MesPhysicalTransformExecutionDTO {
         private String inputId;
         private String stockId;
         private String sourceReportId;
+        /** 放行投入直接所属的原质量案。普通报工投入省略。 */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private String qualityOriginCaseId;
+        /** 放行投入的独立处置回执。普通报工投入省略。 */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private String qualityReleaseReceiptId;
+        /** 本放行子库存的实际出生流水。普通报工投入省略。 */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private String sourceBirthFlowId;
         private String materialCode;
         private String unit;
         private String quantity;
@@ -87,6 +108,27 @@ public final class MesPhysicalTransformExecutionDTO {
         private String quantity;
         private String resultStockId;
         private String inFlowId;
+        /**
+         * NG 输出真实初始隔离案主键，其他输出不适用。处置后仍按原执行回执返回同一编号。
+         */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private String qualityCaseId;
+
+		/** 原联产工程输出规格键，旧单省略。 */
+		@JsonInclude(JsonInclude.Include.NON_NULL)
+		private String outputSpecKey;
+
+		/** 原联产规格物料编码，旧单省略。 */
+		@JsonInclude(JsonInclude.Include.NON_NULL)
+		private String materialCode;
+
+		/** 本行实物数量的原生单位，旧单沿用统一输出单位。 */
+		@JsonInclude(JsonInclude.Include.NON_NULL)
+		private String unit;
+
+		/** 按回执共同单位记录的本行守恒当量，旧单省略。 */
+		@JsonInclude(JsonInclude.Include.NON_NULL)
+		private String equivalentQuantity;
     }
 
     /**
@@ -124,10 +166,22 @@ public final class MesPhysicalTransformExecutionDTO {
         private String materialCode;
         private String inputUnit;
         private String outputUnit;
+
+		/** 联产的共同守恒单位，用于各状态合计及源分配；不是逐行实物单位。旧单省略。 */
+		@JsonInclude(JsonInclude.Include.NON_NULL)
+		private String equivalentUnit;
         private String inputQuantity;
         private String goodQuantity;
+        /**
+         * 本执行初始建立的 NG 隔离量，使用本单输出单位。原执行无 NG 时省略。
+         */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private String ngQuantity;
         private String scrapQuantity;
         private String positionSurveyId;
+        /** 再次转换所用的目标派工主键。由原命令固定，普通转换省略。 */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private String targetArrangeId;
         private String applySnapshot;
         private String applyFingerprint;
         private String calculationSnapshot;

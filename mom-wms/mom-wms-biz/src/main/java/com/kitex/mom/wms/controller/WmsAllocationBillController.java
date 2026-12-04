@@ -14,12 +14,14 @@ import com.kitex.mom.wms.dto.WmsAllocationBillAddDTO;
 import com.kitex.mom.wms.dto.WmsAllocationBillQueryDTO;
 import com.kitex.mom.wms.dto.WmsAllocationCancelDTO;
 import com.kitex.mom.wms.dto.WmsAllocationReturnDTO;
+import com.kitex.mom.wms.dto.WmsAllocationStockEvidenceDTO;
 import com.kitex.mom.wms.dto.WmsCrossWarehouseTransferDTO;
 import com.kitex.mom.wms.dto.app.WmsAllocationBillAppDTO;
 import com.kitex.mom.wms.dto.app.WmsAllocationMobileReceiptDTO;
 import com.kitex.mom.wms.entity.WmsAllocationBillEntity;
 import com.kitex.mom.wms.service.WmsAllocationBillService;
 import com.kitex.mom.wms.service.WmsAllocationMobileReceiptService;
+import com.kitex.mom.wms.service.WmsAllocationStockEvidenceService;
 import com.kitex.mom.wms.vo.WmsAllocationBillExcelVO;
 import com.kitex.mom.wms.vo.WmsAllocationBillVO;
 import io.swagger.v3.oas.annotations.Operation;
@@ -54,6 +56,8 @@ public class WmsAllocationBillController {
     private final WmsAllocationMobileReceiptService mobileReceiptService;
 
     private final PermissionService permissionService;
+
+    private final WmsAllocationStockEvidenceService stockEvidence;
 
     /**
      * 分页查询
@@ -108,6 +112,14 @@ public class WmsAllocationBillController {
 //    @PreAuthorize("@pms.hasPermission('wms_wmsAllocationBill_view')")
     public R<WmsAllocationBillVO> getById(@PathVariable("id") Long id) {
         return R.ok(wmsAllocationBillService.getDetails(id));
+    }
+
+    /** 按当前授权仓查询原调拨实收入账，分页游标为上一页最后一笔流水。 */
+    @Operation(summary = "查询本仓调拨入账库存")
+    @GetMapping("/{id}/stock-evidence")
+    public R<WmsAllocationStockEvidenceDTO.Page> stockEvidence(@PathVariable Long id,
+            @RequestParam String warehouseCode, @RequestParam(required = false) Long afterFlowId) {
+        return R.ok(stockEvidence.read(id, warehouseCode, afterFlowId));
     }
 
     /**

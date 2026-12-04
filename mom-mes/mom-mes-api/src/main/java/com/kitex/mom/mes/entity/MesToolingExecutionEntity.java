@@ -1,6 +1,7 @@
 package com.kitex.mom.mes.entity;
 
 import com.baomidou.mybatisplus.annotation.FieldFill;
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableName;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
@@ -101,6 +102,23 @@ public class MesToolingExecutionEntity extends BaseEntity<MesToolingExecutionEnt
 
     /** 工序固定扣减的实际承担派工编码。变动用量或旧版未核回时为空。 */
     private String fixedChargeArrangeCode;
+
+	/** 本派工的实际完工轮次。升级前协议为空，数据库首轮归为 0。 */
+	@TableField(select = false, updateStrategy = FieldStrategy.NEVER)
+	private Integer completionVersion;
+
+	/** 本轮固定工装复用的原实际扣减流水主键，变量计量或原协议为空。 */
+	@TableField(select = false, updateStrategy = FieldStrategy.NEVER)
+	@JsonSerialize(using = ToStringSerializer.class)
+	private Long reusedFixedLedgerId;
+
+	/** 实际固定次数正扣减的 MDM 原号，保留原工序级或原派工级凭证。 */
+	@TableField(select = false, updateStrategy = FieldStrategy.NEVER)
+	private String reusedFixedRequestId;
+
+	/** 原固定扣减的实际承担派工，可能与本轮派工不同。 */
+	@TableField(select = false, updateStrategy = FieldStrategy.NEVER)
+	private String reusedFixedArrangeCode;
 
     /** 当前实名作业员可在这张已完工派工发起历史固定用量核账，仅供页面显示。 */
     @TableField(exist = false)

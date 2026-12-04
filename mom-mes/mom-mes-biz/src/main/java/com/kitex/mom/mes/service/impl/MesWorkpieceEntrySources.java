@@ -110,6 +110,8 @@ final class MesWorkpieceEntrySources {
                         && raw.path("capturedAt").equals(receipt.path("capturedAt"))
                         && original.capturedAt() != null
                         && original.versionNo() == 1
+                        && Objects.requireNonNullElse(original.completionVersion(), 0)
+                                .equals(Objects.requireNonNullElse(session.getCompletionVersion(), 0))
                         && "RUNNING".equals(original.status()),
                 "单件入站来源与原START回执或会话身份不一致");
         return new Verified(

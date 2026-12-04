@@ -1,5 +1,6 @@
 package com.kitex.mom.wms.agent.dto;
 
+import com.fasterxml.jackson.annotation.JsonSetter;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Min;
@@ -36,6 +37,13 @@ public final class WmsStockDispositionReceiptDTO {
         private Integer slowMovingDays = 90;
         /** 原调查观察时间；提供后才追溯该时刻之后的库存拆分子行。 */
         private LocalDateTime lineageFrom;
+
+        /** 兼容页面通用时间和 AI 精确时间，保留拆分追溯起点的小数秒。 */
+        @JsonSetter("lineageFrom")
+        public void readLineageFrom(String value) {
+            lineageFrom = value == null ? null : LocalDateTime.parse(value.replace(' ', 'T'));
+        }
+
     }
 
     @Data

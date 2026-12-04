@@ -65,6 +65,11 @@ public final class WmsOrganizationTransferDTO {
 	                      List<Action> permissions, boolean canConfigure, Long operatorId) {
 	}
 
+	/**
+	 * 双方核对的调拨行及数量；各数量均使用该行基本单位。
+	 *
+	 * @param sourceStockId 发出仓的原库存主键，仅发出仓可见，接收侧为空
+	 */
 	public record LineView(Long id, Long sourceStockId, String materialCode, String materialName, String batch,
 	                       String unit, String barcode, boolean serialManaged, String qualityStatus,
 	                       String qualityResult,
@@ -74,6 +79,31 @@ public final class WmsOrganizationTransferDTO {
 
 	public record Effect(Long lineId, String factoryCode, String warehouseCode, String action, Long stockId,
 	                     Long flowId, BigDecimal quantity, LocalDateTime time) {
+	}
+
+	/**
+	 * @param billId 正式组织调拨单主键
+	 * @param billNo 正式组织调拨单号
+	 * @param lineId 实际物料调拨明细主键
+	 * @param kind 本侧的 SHIP 发出、RETURN 退回接收或 RECEIVE 调拨接收
+	 * @param effectId 原调拨本侧的实物记账凭证主键
+	 * @param flowId 本侧实际库存流水主键
+	 * @param stockId 本侧实际扣减的库存或本次接收新建的库存行主键
+	 * @param quantity 本侧实际变动量，按库存基本单位的十进制文本传输
+	 * @param unit 本次实际记账的基本单位
+	 * @param siteCode 本侧实物流水的已核库位编码
+	 * @param occurredAt 本侧库存实际变动时间
+	 */
+	public record StockEffect(String billId, String billNo, String lineId, String kind, String effectId,
+			String flowId, String stockId, String quantity, String unit, String siteCode, String occurredAt) {
+	}
+
+	/**
+	 * @param truncated 本侧实物证据达到单次读取上限
+	 * @param evidenceGap 部分本侧实物账缺少可匹配的正式凭证
+	 * @param transfers 仅包含当前授权仓已证明的调拨实物记录
+	 */
+	public record OrganizationTransferView(Boolean truncated, Boolean evidenceGap, List<StockEffect> transfers) {
 	}
 
 	public record History(String requestId, Action action, String factoryCode, String operatorCode,

@@ -45,7 +45,8 @@ public class DevicePropertyServiceHandler {
                     .eq(IotGatewayEntity::getId,gatewayId));
             require(source!=null && source.getTenantId()!=null && StrUtil.isNotBlank(source.getFactoryCode()),"网关租户/工厂来源不存在，禁止跨域采集");
             TenantContextHolder.setTenantId(source.getTenantId()); FactoryContextHolder.setFactoryCode(source.getFactoryCode());
-            devicePropertyService.updateDeviceProperties(message.getDeviceId(),message.getProperties(),message.getPropertyStates());
+            devicePropertyService.updateGatewayDeviceProperties(
+                    gatewayId, message.getDeviceId(), message.getProperties(), message.getPropertyStates());
         } finally {
             TenantContextHolder.clear(); FactoryContextHolder.clear();
             if(previousTenant!=null)TenantContextHolder.setTenantId(previousTenant);

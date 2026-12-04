@@ -170,7 +170,7 @@ public class MesDispatchHistoryService {
 				arrange.getProduceTaskCode(), arrange.getId().toString(), arrange.getCode(), current, size, total, summaries, rows);
 	}
 
-	/** 报工原件的任务号来自当时留存的证据。打开事件明细另须能核到同一工单、工序及请求的原报检。 */
+	/** 查看原报工曾保存的任务，或从冻结的唯一末检范围核后生成任务。 */
 	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 	public MesDispatchReportOutputDTO.InspectionSource reportInspections(String arrangeId, String reportId) {
 		var scope = context("read");
@@ -181,16 +181,43 @@ public class MesDispatchHistoryService {
 	private MesDispatchReportOutputDTO.InspectionSource inspectionSource(MesTaskArrangeEntity arrange, String reportId,
 			MesTaskReportEntity report) {
 		require(report != null, "当前派工未查到这笔报工");
-		var inspections = MesReportQualityLinks.read(mapper, arrange.getTenantId(), arrange.getFactoryCode(), report);
+		var known = MesReportQualityLinks.read(mapper, arrange.getTenantId(), arrange.getFactoryCode(), report);
+		var inspections = withLateLastInspection(arrange, report, known);
 		return new MesDispatchReportOutputDTO.InspectionSource(arrange.getTenantId().toString(), arrange.getFactoryCode(),
 				arrange.getTaskCode(), arrange.getProduceTaskCode(), arrange.getId().toString(), reportId, inspections);
+	}
+
+	/**
+	 * 追加已核的后生成末检视图。先前首检、巡检的原引用保留，各任务继续沿自己的原号点交。
+	 * 此处只读出生和创建原件，写入报工时的任务清单不因后来建单而改写。
+	 */
+	private List<MesDispatchReportOutputDTO.Inspection> withLateLastInspection(MesTaskArrangeEntity arrange,
+			MesTaskReportEntity report, List<MesDispatchReportOutputDTO.Inspection> known) {
+		if (!"EFFECTIVE".equals(report.getStatus()) || !"PENDING".equals(report.getQualityQuantityStatus())
+				|| !("QUANTITY".equals(report.getReportMode()) || "TRANSFER_CARD".equals(report.getReportMode())
+						|| "PACKAGE_QUANTITY".equals(report.getReportMode()))
+				|| known.stream().anyMatch(item -> "LAST".equals(item.stage()))) {
+			return known;
+		}
+		int version = mapper.lateLastProofVersion();
+		if (version == 0 || (version == 551 && !known.isEmpty())) {
+			return known;
+		}
+		var record = mapper.lateLastInspection(arrange, report.getId(), version);
+		if (record == null) {
+			return known;
+		}
+		var inspections = new ArrayList<>(known);
+		inspections.add(new MesDispatchReportOutputDTO.Inspection(record.getInspectionId().toString(),
+				"LAST", "PENDING", record.getId().toString(), record.getSourceRequestId(), true));
+		return List.copyOf(inspections);
 	}
 
 	/**
 	 * 逐笔比对同工序报工引用的原报检。任务送检总量由 QMS 保存，这里只返回每笔 MES 原报工实际可核的余额。
 	 * @param arrangeId 进入核对的派工主键
 	 * @param reportId 选中的原报工主键
-	 * @param recordId 原报工快照及生成记录共同证明的报检主键
+	 * @param recordId 原报工与正式报检记录共同证明的 MES 生成记录主键
 	 * @param after 上一页末笔候选报工号，首页为 0
 	 */
 	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -204,17 +231,22 @@ public class MesDispatchHistoryService {
 		require(matches.size() == 1, "原报工未唯一引用该报检，请核对原派工");
 		var inspection = matches.get(0);
 		long task = id(inspection.inspectionId());
-		var candidates = mapper.inspectionReports(arrange, "(^|[^0-9])" + task + "([^0-9]|$)",
-				"0".equals(after) ? 0L : id(after), MesReportQualityLinks.PAGE_SIZE + 1);
 		var source = new MesReportQualityLinks.Origin(task, record, inspection.sourceRequestId(), inspection.stage(),
 				origin.taskCode(), origin.operationCode());
+		var candidates = mapper.inspectionReports(arrange, "(^|[^0-9])" + task + "([^0-9]|$)",
+				"0".equals(after) ? 0L : id(after), MesReportQualityLinks.PAGE_SIZE + 1, source.lateLast(mapper));
 		var page = MesReportQualityLinks.page(candidates, source);
 		var entry = MesReportQualityLinks.row(selected, arrange.getShiftCode(), arrange.getShiftName());
 		return new MesDispatchReportOutputDTO.InspectionReports(origin, inspection, entry, page.rows(),
 				page.unverified(), page.nextAfter());
 	}
 
-	/** 为质检岗核实本次交接的 MES 来源。仅待判或部分判定的实际产出允许首次交接。 */
+	/**
+	 * 为质检岗核实交接的原报工及其生产归属。只有待判或部分判定的实际产出可交接。
+	 * @param arrangeId 实际工厂内已授权的原派工主键
+	 * @param reportId 属于该派工的原报工主键
+	 * @return 同一只读事务内取得的质量余额和可核实的原生产归属
+	 */
 	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 	public MesDispatchReportOutputDTO.HandoverSource handoverSource(String arrangeId, String reportId) {
 		var arrange = reportSource(context("read"), arrangeId);
@@ -224,7 +256,30 @@ public class MesDispatchHistoryService {
 		boolean awaiting = "EFFECTIVE".equals(report.getStatus())
 				&& ("PENDING".equals(report.getQualityQuantityStatus()) || "PARTIAL".equals(report.getQualityQuantityStatus()))
 				&& row.balance().pending() != null && new BigDecimal(row.balance().pending()).signum() > 0;
-		return new MesDispatchReportOutputDTO.HandoverSource(origin, row, awaiting, report.getQualityEvidenceFingerprint());
+		var production = mapper.handoverProductionBasis(arrange);
+		// NORMAL 也会用于返工工单，必须同时核实工单来源和原报工未使用重报许可。
+		boolean ordinaryProduction = production != null && production.ordinaryOrder()
+				&& "NORMAL".equals(report.getExecutionKind()) && report.getRouteReturnId() == null
+				&& report.getCorrectionPermitId() == null && arrange.getCorrectionRequestId() == null;
+		return new MesDispatchReportOutputDTO.HandoverSource(origin, row, awaiting, report.getQualityEvidenceFingerprint(),
+				report.getReportMode(), report.getExecutionKind(), production == null ? null : production.routeNodeCode(),
+				ordinaryProduction);
+	}
+
+	/** 只证明所选原报工唯一关联本次检验；原厂读授权及原报工冻结来源沿交接读取合同。 */
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesDispatchReportOutputDTO.HandoverSource quantityInspectionOriginal(String arrangeId, String reportId,
+			String inspectionId, String sourceRequestId) {
+		require(id(inspectionId) > 0 && !blank(sourceRequestId) && sourceRequestId.length() <= 200,
+				"缺少原检验任务和报检号");
+		var source = handoverSource(arrangeId, reportId);
+		var inspections = source.origin().inspections();
+		require(source.ordinaryProduction() && source.awaiting() && "QUANTITY".equals(source.reportMode()) && inspections.size() == 1,
+				"报工不属于单次原数量送检");
+		var sole = inspections.get(0);
+		require(inspectionId.equals(sole.inspectionId()) && sourceRequestId.equals(sole.sourceRequestId()) && sole.recordId() != null,
+				"原报工与当前检验任务不一致");
+		return source;
 	}
 
 	/** 旧报工只保存业务编码。发生重号时先核原件，禁止将同码派工的报工混在一起。 */

@@ -1,5 +1,7 @@
 package com.kitex.mom.qms.agent.dto;
 
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -38,6 +40,30 @@ public final class QmsAgentNcrReferralDTO {
             String operatorCode,
             LocalDateTime acceptedAt,
             String domainReceiptStatus) {
+    }
+
+    /** 查询已正式转交的案件，处置明细每页十条。 */
+    public record ProgressQuery(@NotNull @Valid Accept referral, @Min(1) int current) {
+    }
+
+    /** 处置数量和验证结果取自原明细，数量以十进制文本传递。 */
+    public record DispositionLine(
+            String id, String detailNo, String status, String quantity, String unit,
+            String decision, String handler, String verificationResult, String verifier, LocalDateTime verifiedAt) {
+    }
+
+    /** 仅向有 CAPA 查看权的岗位返回同源整改案件。 */
+    public record CapaProgress(
+            String id, String number, String status, String coordinator, LocalDateTime dueAt,
+            String effectivenessResult, LocalDateTime closedAt) {
+    }
+
+    /** 案件数量取自整单，明细分页不会改变汇总口径。 */
+    public record Progress(
+            Receipt referral, String materialCode, String batchNo, String quantityUnit,
+            String totalQuantity, String disposedQuantity, String closedQuantity,
+            String capaLinkStatus, CapaProgress capa, long detailTotal, int current,
+            List<DispositionLine> details) {
     }
 
     /**

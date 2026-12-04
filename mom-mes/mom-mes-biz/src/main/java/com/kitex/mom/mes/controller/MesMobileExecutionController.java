@@ -31,6 +31,12 @@ public class MesMobileExecutionController {
         return R.ok(service.command(command));
     }
 
+    /** 仅使用原完整正文显式续办已冻结的返工工装完工，沿原号返回正式结果。 */
+    @PostMapping("/recover-finish")
+    public R<MesMobileExecutionDTO.Receipt> recoverFinish(@RequestBody MesMobileExecutionDTO.Command command) {
+        return R.ok(service.recoverFinish(command));
+    }
+
     /**
      * 查询原号；ABSENT/HTTP失败不能解释为未执行。
      */

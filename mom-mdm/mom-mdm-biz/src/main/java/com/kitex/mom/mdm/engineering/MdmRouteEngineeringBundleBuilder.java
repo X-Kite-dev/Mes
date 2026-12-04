@@ -14,6 +14,8 @@ import com.kitex.mom.mdm.agent.service.MdmAgentActualScopeAccess;
 import com.kitex.mom.mdm.dto.MdmBomChildDTO;
 import com.kitex.mom.mdm.dto.MdmFormalSopDTO;
 import com.kitex.mom.mdm.dto.MdmProcessParameterStandardDTO;
+import com.kitex.mom.mdm.dto.MdmProcedureLaborQuotaDTO;
+import com.kitex.mom.mdm.dto.MdmProcedureLaborStandardDTO;
 import com.kitex.mom.mdm.dto.MdmRouteEngineeringDTO;
 import com.kitex.mom.mdm.entity.*;
 import com.kitex.mom.mdm.mapper.*;
@@ -21,6 +23,7 @@ import com.kitex.mom.mdm.service.*;
 import com.kitex.mom.mdm.service.impl.MdmBomGovernance;
 import com.kitex.mom.mdm.sop.MdmFormalSopSourceService;
 import com.kitex.mom.mdm.sop.MdmSopSupport;
+import com.kitex.mom.mdm.support.MdmProcedureLaborQuota;
 import com.kitex.mom.mdm.support.MdmRouteNodeGraphSupport;
 import com.kitex.mom.mdm.support.MdmProcedureLaborStandardCodec;
 import com.kitex.mom.mdm.vo.MdmFactoryModelAncestorVO;
@@ -99,10 +102,11 @@ public class MdmRouteEngineeringBundleBuilder {
      */
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public MdmRouteEngineeringDTO.Preview build(MdmRouteEngineeringDTO.PreviewQuery query) {
-        return build(query, true);
+        return build(query, true, true);
     }
 
-    private MdmRouteEngineeringDTO.Preview build(MdmRouteEngineeringDTO.PreviewQuery query, boolean captureLabor) {
+    private MdmRouteEngineeringDTO.Preview build(MdmRouteEngineeringDTO.PreviewQuery query, boolean captureLabor,
+                                                  boolean captureQuota) {
         require(query != null, "请提供路线、精确BOM与节点适用声明");
         MdmProcessRouteEntity route = lockedRoute(query.getRouteId());
         require(query.getExpectedGraphRevision() != null
@@ -177,11 +181,27 @@ public class MdmRouteEngineeringBundleBuilder {
         validateRows(json, toolRows, route, nodes, "工装需求");
         validateRows(json, legacyRows, route, nodes, "旧SOP附件");
         ArrayNode molds = molds(json, route, nodes);
-        // 同主工序重复节点使用同次原标准；全批按主工序编码排序锁定，避免跨路线反向锁序。
-        var laborByProcess = new TreeMap<String, com.kitex.mom.mdm.dto.MdmProcedureLaborStandardDTO>();
+        // 重复节点共用同次采集；按主工序编码排序，避免跨路线反向锁定工序。
+        var laborByProcess = new TreeMap<String, MdmProcedureLaborStandardDTO>();
+        var quotaByProcess = new TreeMap<String, MdmProcedureLaborQuotaDTO>();
         if (captureLabor) {
-            nodes.values().stream().map(MdmProcessRouteWorkingVO::getProcessCode).distinct().sorted()
-                    .forEach(process -> laborByProcess.put(process, laborStandards.capture(process)));
+            boolean quotaInstalled = captureQuota && sources.laborQuotaInstalled();
+            var processCodes = nodes.values().stream().map(MdmProcessRouteWorkingVO::getProcessCode)
+                    .distinct().sorted().toList();
+            for (String process : processCodes) {
+                var labor = laborStandards.capture(process);
+                laborByProcess.put(process, labor);
+                if (quotaInstalled) {
+                    // 原工序行已锁到事务结束；定额维护先取同一父行锁，含原来没有配置的情况。
+                    var raw = MdmProcedureLaborStandardCodec.read(labor, tenant().toString(), factory(), process);
+                    Long procedureId = Long.valueOf(raw.path("sourceId").asText());
+                    var quota = sources.laborQuota(tenant(), factory(), procedureId);
+                    if (quota != null) {
+                        MdmProcedureLaborQuota.validate(quota, raw);
+                        quotaByProcess.put(process, quota);
+                    }
+                }
+            }
         }
         List<Map<String, Object>> frozenNodes = new ArrayList<>();
         Map<String, List<Map<String, Object>>> worksByProcess = new HashMap<>();
@@ -243,6 +263,10 @@ public class MdmRouteEngineeringBundleBuilder {
             if (captureLabor) {
                 frozen.put("laborStandard", laborByProcess.get(node.getProcessCode()));
             }
+            var quota = quotaByProcess.get(node.getProcessCode());
+            if (quota != null) {
+                frozen.put("laborQuota", quota);
+            }
             frozen.put("setting", nodeSettings.isEmpty() ? null : nodeSettings.get(0));
             frozen.put("materials", nodeMaterials);
             frozen.put("tooling", nodeTools);
@@ -297,10 +321,25 @@ public class MdmRouteEngineeringBundleBuilder {
                 .setExecutionReady(gaps.isEmpty());
     }
 
-    /** 只按已持久化原包选择采集代际；新预检始终走含标准来源的build，客户端没有降级参数。 */
+    /** 只按已持久化原包选择采集代际。含定额的候选重采全部节点，供审批识别新增、移除和变更。 */
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public MdmRouteEngineeringDTO.Preview rebuildForExisting(MdmRouteEngineeringDTO.PreviewQuery query, String originalBundle) {
-        return build(query, MdmProcedureLaborStandardCodec.captureGeneration(originalBundle));
+        boolean captureLabor = MdmProcedureLaborStandardCodec.captureGeneration(originalBundle);
+        return build(query, captureLabor, captureLabor && hasFrozenLaborQuota(originalBundle));
+    }
+
+    /** 无定额的原版本维持原合同，即使现在已经配置。 */
+    private boolean hasFrozenLaborQuota(String originalBundle) {
+        try {
+            for (JsonNode node : objectMapper.readTree(originalBundle).path("nodes")) {
+                if (node.has("laborQuota")) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (JsonProcessingException failure) {
+            throw new CheckedException("原工程包定额来源无法读取", failure);
+        }
     }
 
     /**
@@ -644,7 +683,10 @@ public class MdmRouteEngineeringBundleBuilder {
     private ArrayNode molds(ObjectMapper json, MdmProcessRouteEntity route, Map<String, MdmProcessRouteWorkingVO> nodes) {
         JsonNode value;
         try {
-            value = json.readTree(sources.molds(tenant(), factory(), route.getRouteCode()));
+            String raw = sources.cavityLayoutsInstalled()
+                    ? sources.moldsWithCavities(tenant(), factory(), route.getRouteCode())
+                    : sources.molds(tenant(), factory(), route.getRouteCode());
+            value = json.readTree(raw);
         } catch (JsonProcessingException | IllegalArgumentException ex) {
             throw new CheckedException("限定模具来源返回的完整JSON损坏，禁止冻结");
         }

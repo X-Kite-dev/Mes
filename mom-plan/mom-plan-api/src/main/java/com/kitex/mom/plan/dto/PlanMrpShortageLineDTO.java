@@ -40,6 +40,25 @@ public class PlanMrpShortageLineDTO {
     private String readinessStatus;
     private String substituteStatus;
     private String substituteSuggestion;
+    /** 精确需求取证时原行是否保有非负剩余需求，防止旧派生零被当作齐套。 */
+    private Boolean remainingDemandKnown;
+    /** 本次核对剩余量、批准分配及原预留时发现的待办原因；为空仅表示这些检查未发现异常。 */
+    private String materialEvidenceGap;
+    /** 已批准行的分配数量、比例及原预留是否可核；未批准或旧版回执为空。 */
+    private Boolean approvedAllocationVerified;
+    /** 该次有效决策保存的替代分配，仅返回生产追溯需要的字段。 */
+    private List<ApprovedAllocation> approvedAllocations;
+
+    /**
+     * @param materialCode 获准使用的替代物料编码
+     * @param unit 替代实物计量单位
+     * @param ratio 每单位需求对应替代料数量
+     * @param requirementQty 此分配覆盖的需求当量，单位同原料
+     * @param actualQty 批准使用的实物数量，单位同替代料
+     */
+    public record ApprovedAllocation(String materialCode, String unit, String ratio, String requirementQty, String actualQty) {
+    }
+
     private String reservationNo;
     private String reservationStatus;
     private Boolean reservationHealthy;

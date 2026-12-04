@@ -41,6 +41,7 @@ public class WmsSpecialDirectoryService {
 	private final WmsLiveStockMapper stocks;
 	private final WmsMaterialReservationService production;
 	private final WmsSalesStockReservationService sales;
+	private final WmsOutsourceMoveService custody;
 	private final RemoteMaterialService materials;
 	private final RemoteWarehouseLocationService locations;
 
@@ -113,12 +114,13 @@ public class WmsSpecialDirectoryService {
 	 * @param sourceFlowId 原收货退回时必填的实际流水身份，普通出库为空
 	 * @param barcode      条码、批次或容器精确查询条件，可为空
 	 * @param cursor       上次实际扫描位置，首次查询为空
+	 * @param mobile       受保护实收按实际 PDA 路由核验原仓手机作业权限
 	 * @return 最多100条可用候选及可继续扫描的位置；空页仍可能带后续位置
 	 */
 	@Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
 	public StockPage stocks(String warehouse, String orderId, String lineId, String sourceFlowId,
 	                        String barcode,
-	                        String cursor) {
+	                        String cursor, boolean mobile) {
 		var scope = access.scope(warehouse, false);
 		access.requireAction(scope, sourceFlowId == null ? "execute" : "return");
 		repository.lockWarehouse(scope);
@@ -141,6 +143,9 @@ public class WmsSpecialDirectoryService {
 							() -> new com.kitex.common.core.exception.CheckedException(
 									"退回对方须选择原实际入库流水"));
 			var source = proof.origin(scope, selected);
+			if (WmsSpecialExecutionContext.OUTSOURCE_OUTPUT.equals(source.getQualitySourceType())) {
+				return custody.returnStock(scope, order, selected, text(barcode), cursor, mobile);
+			}
 			original = selected.identity();
 			require(source.getSourceInBillId() != null && source.getSourceInBillDetailId() != null,
 					"原入库形成依据缺失，不能选择其它库存替代");

@@ -31,7 +31,7 @@ public class MesPhysicalTransformSourceHoldCodec {
     /**
      * DEPANEL占用阶段唯一允许保留的待决项；正式执行仍必须绑定异人确认的位置原账。
      */
-    private static final String POSITION_PENDING = "当前尚无永久母件实际位置及合格/报废/缺位余额账，批准布局不能代替实物位置";
+    static final String POSITION_PENDING = "当前尚无永久母件实际位置及合格/报废/缺位余额账，批准布局不能代替实物位置";
     private final MesPhysicalTransformCodec codec;
     private final MesPhysicalTransformPlanner planner;
 
@@ -67,11 +67,14 @@ public class MesPhysicalTransformSourceHoldCodec {
             var entries = bundle.getSources().stream().filter(row -> input.getStockId().equals(row.getStockId())).toList();
             require(entries.size() == 1, "原投入必须恰好对应一条服务器精确来源");
             var source = entries.get(0);
-            require(MesPhysicalTransformSourceFreezeService.SOURCE_VERSION.equals(source.getSourceVersion())
-                    && input.getExpectedFingerprint().equals(source.getSourceFingerprint()), "原V2来源指纹已改变，请保留原号核对，不重写旧观察");
+            require(body.getExpectedSourceVersion().equals(source.getSourceVersion())
+                    && input.getExpectedFingerprint().equals(source.getSourceFingerprint()), "原来源指纹已改变，请保留原号核对");
+            if (body instanceof MesPhysicalTransformCommandDTO.BodyV4 released) {
+                validateReleasedSource(released, input, source);
+            }
             require(source.getPolicyConfiguration() != null && !MesPhysicalTransformPolicyValidator.NONE.equals(source.getPolicyConfiguration()),
                     "原派工缺真实转换政策，禁止补当前模板");
-            var policy = codec.policy(source.getPolicyConfiguration());
+            var policy = codec.commandPolicy(body, source.getPolicyConfiguration());
             boolean positionPendingOnly = "DEPANEL".equals(policy.getOperationType())
                     && source.getBlockingReasons().size() == 1 && POSITION_PENDING.equals(source.getBlockingReasons().get(0));
             require(Boolean.TRUE.equals(source.getSourceChecksPassed()) && source.getBlockingReasons().isEmpty() || positionPendingOnly,
@@ -92,7 +95,7 @@ public class MesPhysicalTransformSourceHoldCodec {
         plan.setAllocations(body.getAllocations());
         plan.setReason(body.getReason());
         // 这里只把真实冻结政策适配给原纯数学计算，不把它称为policyDraft发布权限。
-        var calculation = planner.calculate(plan, codec.policy(configuration), bundle.getSources().stream().map(row -> row.getSource()).toList());
+        var calculation = planner.calculateFrozen(plan, codec.commandPolicy(body, configuration), bundle);
         String calculationSnapshot = codec.snapshot(calculation);
         codec.objectDocument(calculationSnapshot, 16 * 1024 * 1024);
         var identities = identities(bundle);
@@ -112,6 +115,21 @@ public class MesPhysicalTransformSourceHoldCodec {
         String snapshot = codec.snapshot(evidence);
         codec.objectDocument(snapshot, MAX_SNAPSHOT);
         return new Frozen(snapshot, codec.fingerprint(VERSION, snapshot), identities);
+    }
+
+    /** 本次消费完整放行子行，原质量凭证和目标派工必须与冻结原号一致。 */
+    private void validateReleasedSource(MesPhysicalTransformCommandDTO.BodyV4 body, MesPhysicalTransformDTO.Input input,
+            MesPhysicalTransformSourceBundleDTO.Entry entry) {
+        var source = codec.objectDocument(entry.getSourceSnapshot(), 16 * 1024 * 1024);
+        var origin = source.path("releaseOrigin");
+        String amount = text(origin, "availableQuantity");
+        require(body.getTargetArrangeId().equals(source.path("target").path("arrangeId").textValue())
+                        && body.getQualityReleaseReceiptId().equals(text(origin, "qualityReleaseReceiptId"))
+                        && input.getStockId().equals(text(origin, "stockId"))
+                        && entry.getSource().getSourceReportId() == null
+                        && codec.quantity(input.getQuantity(), false, "实物投入量").compareTo(
+                                codec.quantity(amount, false, "放行库存可用量")) == 0,
+                "目标派工、原放行或当前实物量已变化，须核对同一笔完整放行库存");
     }
 
     /**
@@ -153,6 +171,17 @@ public class MesPhysicalTransformSourceHoldCodec {
         var values = new TreeMap<String, List<String>>();
         for (var entry : bundle.getSources()) {
             var source = codec.objectDocument(entry.getSourceSnapshot(), 16 * 1024 * 1024);
+            if (MesPhysicalTransformCodec.RELEASE_SOURCE_VERSION.equals(entry.getSourceVersion())) {
+                // 保护实际库存和目标执行域；报工不是这条放行库存的直接来源。
+                var target = source.path("target");
+                add(values, keys, "STOCK_ID", entry.getStockId());
+                add(values, keys, "IDENTIFIER", text(source.path("releaseOrigin"), "identifier"));
+                add(values, keys, "ARRANGE_ID", text(target, "arrangeId"));
+                add(values, keys, "ARRANGE_CODE", text(target, "arrangeCode"));
+                add(values, keys, "TASK_CODE", text(target, "taskCode"));
+                add(values, keys, "PRODUCE_TASK_CODE", text(target, "produceTaskCode"));
+                continue;
+            }
             var origin = codec.objectDocument(text(source, "originSnapshot"), 16 * 1024 * 1024);
             add(values, keys, "STOCK_ID", entry.getStockId());
             for (String list : List.of("peerStocks", "originStocks")) {

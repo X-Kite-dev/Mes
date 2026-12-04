@@ -28,6 +28,20 @@ public interface MesWarehouseLiveStockMapper extends MomBaseMapper<MesWarehouseL
                                                @Param("tenantId") Long tenantId,
                                                @Param("factoryCode") String factoryCode);
 
+	/** 判断本事务精确原库存、原报工和目标派工是否已经登记整件装配交接。 */
+	@Select("SELECT mom_mes.assembly_subassembly_stock_authorized_497(#{tenant}, #{factory}, "
+			+ "#{stockId}, #{sourceReportId}, #{targetArrangeId})")
+	Boolean assemblySubassemblyAuthorized(@Param("tenant") Long tenant, @Param("factory") String factory,
+			@Param("stockId") Long stockId, @Param("sourceReportId") long sourceReportId,
+			@Param("targetArrangeId") long targetArrangeId);
+
+	/** 核旧件实物出库必须使用同事务已登记的原库存、独立放行回执和目标派工。 */
+	@Select("SELECT mom_mes.assembly_recovered_component_stock_authorized_503(#{tenant}, #{factory}, "
+			+ "#{stockId}, #{releaseReceiptId}, #{targetArrangeId})")
+	Boolean assemblyRecoveredComponentAuthorized(@Param("tenant") Long tenant, @Param("factory") String factory,
+			@Param("stockId") long stockId, @Param("releaseReceiptId") long releaseReceiptId,
+			@Param("targetArrangeId") long targetArrangeId);
+
     /** 读取已锁库存关联的原始签收快照。同批不同件按各自签收 ID 解析，避免逐库存远程查询。 */
     @Select("""
             <script>

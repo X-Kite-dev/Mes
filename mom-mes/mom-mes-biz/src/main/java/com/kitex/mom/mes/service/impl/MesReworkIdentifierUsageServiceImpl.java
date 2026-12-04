@@ -16,6 +16,7 @@ import com.kitex.mom.mes.mapper.MesIdentifierBindingGroupMapper;
 import com.kitex.mom.mes.mapper.MesIdentifierBindingMapper;
 import com.kitex.mom.mes.mapper.MesReworkIdentifierUsageMapper;
 import com.kitex.mom.mes.mapper.MesTaskMapper;
+import com.kitex.mom.mes.mapper.MesTaskReportMapper;
 import com.kitex.mom.mes.service.MesReworkIdentifierUsageService;
 import com.kitex.mom.mes.support.MesReworkIdentifierScope;
 import lombok.RequiredArgsConstructor;
@@ -47,6 +48,9 @@ public class MesReworkIdentifierUsageServiceImpl
     private final MesTaskMapper taskMapper;
     private final MesIdentifierBindingMapper bindingMapper;
     private final MesIdentifierBindingGroupMapper groupMapper;
+	private final MesPieceReworkExecution pieceRework;
+	private final MesTaskReportMapper taskReports;
+	private final MesBatchReworkPlanAuthority batchPlans;
 
     @Override
     @Transactional(readOnly = true)
@@ -54,8 +58,10 @@ public class MesReworkIdentifierUsageServiceImpl
         String factory = factoryAccess.require("read");
         assertRework(reworkTask, factory);
         var source = sourceTask(reworkTask, factory);
-        List<MesReworkIdentifierCandidateDTO> candidates = candidates(reworkTask, source);
-        return new ScopeContext(requiresSourceBinding(reworkTask, source), candidates,
+		boolean required = requiresSourceBinding(reworkTask, source);
+		List<MesReworkIdentifierCandidateDTO> candidates = !required && MesBatchReworkPlanAuthority.owns(reworkTask)
+				? List.of() : candidates(reworkTask, source);
+        return new ScopeContext(required, candidates,
                 reworkTask.getReworkIdentifierScopeSnapshot(), reworkTask.getReworkIdentifierScopeFingerprint());
     }
 
@@ -69,7 +75,6 @@ public class MesReworkIdentifierUsageServiceImpl
                 "首轮返工执行方案须明确原动态实例范围：NONE或SOURCE_BINDINGS");
         var source = sourceTask(reworkTask, factory);
         boolean required = requiresSourceBinding(reworkTask, source);
-        List<MesReworkIdentifierCandidateDTO> candidates = candidates(reworkTask, source);
         MesReworkIdentifierScope scope = identity(reworkTask, source).setMode(requested.getMode());
         if (MesReworkIdentifierScope.NONE.equals(requested.getMode())) {
             require(!required, "原实际工序属于动态换码区段，返工不能选择NONE绕过原实例");
@@ -87,6 +92,10 @@ public class MesReworkIdentifierUsageServiceImpl
             }
             require(expected > 0 && expected <= 500 && requested.getSourceBindingIds().size() == expected,
                     "原动态实例数量必须与返工工单数量逐件一致，当前应选择" + expected + "个");
+			List<MesReworkIdentifierCandidateDTO> candidates = candidates(reworkTask, source);
+			if (MesBatchReworkPlanAuthority.owns(reworkTask)) {
+				require(expected == candidates.size(), "批返工原凭证无法逐件对应全部批准的原动态实例");
+			}
             Map<Long, MesReworkIdentifierCandidateDTO> byId = new HashMap<>();
             for (var candidate : candidates) {
                 require(byId.put(candidate.getBindingId(), candidate) == null, "原动态实例候选重复，请先治理原节点账");
@@ -148,6 +157,10 @@ public class MesReworkIdentifierUsageServiceImpl
         Map<Long, MesReworkIdentifierCandidateDTO> current = new HashMap<>();
         for (var candidate : candidates(reworkTask, source)) current.put(candidate.getBindingId(), candidate);
         require(current.size() >= scope.getItems().size(), "原动态实例有效来源已减少，批准范围失效");
+		if (MesBatchReworkPlanAuthority.owns(reworkTask)) {
+			require(!current.isEmpty() && current.size() == scope.getItems().size(),
+					"批返工冻结范围必须覆盖实物接收所引用的全部原动态实例");
+		}
         for (var frozen : scope.getItems()) {
             var actual = current.get(positiveId(frozen.getSourceBindingId(), "冻结原实例ID"));
             require(matches(frozen, actual), "原动态实例状态、版本或来源报告已变化，须重新提交返工执行方案");
@@ -197,9 +210,7 @@ public class MesReworkIdentifierUsageServiceImpl
         MesReworkIdentifierCandidateDTO current = candidates(task, source).stream()
                 .filter(candidate -> Objects.equals(candidate.getBindingId(), bindingId)).findFirst().orElse(null);
         require(matches(frozen, current), "原动态实例的来源报告或节点操作已被冲销，禁止按旧批准范围报工");
-        require(baseMapper.selectCount(usageScope(factory).eq(MesReworkIdentifierUsageEntity::getReworkTaskId, task.getId())
-                        .eq(MesReworkIdentifierUsageEntity::getSourceBindingId, bindingId)) == 0,
-                "该原动态实例已在本返工工单完成GOOD或NG报工，不能重复使用");
+		requireAvailableUsage(factory, task.getId(), bindingId);
 
         Map<String, Object> resolution = new LinkedHashMap<>();
         resolution.put("version", RESOLUTION_VERSION);
@@ -317,13 +328,71 @@ public class MesReworkIdentifierUsageServiceImpl
         return MesReworkIdentifierScope.parse(rows.get(0).getReworkIdentifierScopeSnapshot());
     }
 
+    /** 原件返工只查询原报工所证明的绑定，同工序其他件保留各自的处置归属。 */
     private List<MesReworkIdentifierCandidateDTO> candidates(MesTaskEntity rework, MesTaskEntity source) {
+		if (MesBatchReworkPlanAuthority.owns(rework)) {
+			return batchCandidates(rework, source);
+		}
+		var original = pieceRework.origin(rework);
         List<MesReworkIdentifierCandidateDTO> raw = baseMapper.selectCandidates(tenant(), rework.getFactoryCode(),
-                source.getId(), source.getCode(), rework.getSourceProduceTaskCode());
+                source.getId(), source.getCode(), rework.getSourceProduceTaskCode(),
+                original == null ? null : original.sourceReportId());
         require(raw.size() <= 1000, "原实际工序动态实例超过1000行，禁止截断后规划返工");
         return raw.stream().filter(item -> Integer.valueOf(1).equals(item.getSourceOperationCount()))
+				.filter(item -> original == null || original.canonical().equals(item.getCanonicalIdentifier()))
                 .sorted(Comparator.comparing(MesReworkIdentifierCandidateDTO::getBindingId)).toList();
     }
+
+	/**
+	 * 从每笔获批原报工精确找出与其整笔有效数量相同的独立动态实例。
+	 * 份额小于原报告或无法逐件核实时不给候选，避免以部分实物推定同报工内另一件。
+	 */
+	private List<MesReworkIdentifierCandidateDTO> batchCandidates(MesTaskEntity rework, MesTaskEntity source) {
+		Map<Long, Integer> approved = batchPlans.approvedReportQuantities(rework);
+		if (approved.isEmpty()) {
+			return List.of();
+		}
+		List<MesTaskReportEntity> reports = taskReports.selectList(new LambdaQueryWrapper<MesTaskReportEntity>()
+				.eq(MesTaskReportEntity::getTenantId, tenant())
+				.eq(MesTaskReportEntity::getFactoryCode, rework.getFactoryCode())
+				.eq(MesTaskReportEntity::getTaskCode, source.getCode())
+				.eq(MesTaskReportEntity::getProduceTaskCode, rework.getSourceProduceTaskCode())
+				.eq(MesTaskReportEntity::getStatus, "EFFECTIVE")
+				.in(MesTaskReportEntity::getId, approved.keySet()));
+		if (reports.size() != approved.size()) {
+			return List.of();
+		}
+		List<MesReworkIdentifierCandidateDTO> exact = new ArrayList<>();
+		Set<Long> bindings = new HashSet<>();
+		Set<String> identifiers = new HashSet<>();
+		for (MesTaskReportEntity report : reports) {
+			Integer quantity = approved.get(report.getId());
+			BigDecimal effective = report.getEffectiveReportNum();
+			if (effective == null && (report.getCorrectedReportNum() == null || report.getCorrectedReportNum().signum() == 0)) {
+				effective = report.getReportNum();
+			}
+			if (quantity == null || quantity <= 0 || effective == null
+					|| effective.compareTo(BigDecimal.valueOf(quantity)) != 0) {
+				return List.of();
+			}
+			List<MesReworkIdentifierCandidateDTO> originals = baseMapper.selectCandidates(tenant(), rework.getFactoryCode(),
+					source.getId(), source.getCode(), rework.getSourceProduceTaskCode(), report.getId());
+			if (originals.size() != quantity) {
+				return List.of();
+			}
+			for (var item : originals) {
+				if (!Integer.valueOf(1).equals(item.getSourceOperationCount())
+						|| !Objects.equals(report.getId(), item.getSourceReportId())
+						|| !Objects.equals(rework.getReworkRouteNodeCode(), item.getRouteNodeCode())
+						|| item.getBindingId() == null || StrUtil.isBlank(item.getCanonicalIdentifier())
+						|| !bindings.add(item.getBindingId()) || !identifiers.add(item.getCanonicalIdentifier())) {
+					return List.of();
+				}
+				exact.add(item);
+			}
+		}
+		return exact.stream().sorted(Comparator.comparing(MesReworkIdentifierCandidateDTO::getBindingId)).toList();
+	}
 
     private boolean requiresSourceBinding(MesTaskEntity rework, MesTaskEntity source) {
         List<MesIdentifierBindingGroupEntity> groups = groupMapper.selectList(
@@ -425,11 +494,22 @@ public class MesReworkIdentifierUsageServiceImpl
                 .eq(MesIdentifierBindingEntity::getFactoryCode, factory);
     }
 
-    private LambdaQueryWrapper<MesReworkIdentifierUsageEntity> usageScope(String factory) {
-        return new LambdaQueryWrapper<MesReworkIdentifierUsageEntity>()
-                .eq(MesReworkIdentifierUsageEntity::getTenantId, tenant())
-                .eq(MesReworkIdentifierUsageEntity::getFactoryCode, factory);
-    }
+	/**
+	 * 此时已锁原实例和现场码。本次重新使用仍核原审批冻结事实，DB 在追加时独立核证同一退回原件。
+	 */
+	private void requireAvailableUsage(String factory, Long reworkTaskId, Long bindingId) {
+		boolean available;
+		if (baseMapper.pieceReturnInstalled()) {
+			available = baseMapper.reusableAfterReturn(tenant(), factory, reworkTaskId, bindingId);
+		} else {
+			available = baseMapper.selectCount(new LambdaQueryWrapper<MesReworkIdentifierUsageEntity>()
+					.eq(MesReworkIdentifierUsageEntity::getTenantId, tenant())
+					.eq(MesReworkIdentifierUsageEntity::getFactoryCode, factory)
+					.eq(MesReworkIdentifierUsageEntity::getReworkTaskId, reworkTaskId)
+					.eq(MesReworkIdentifierUsageEntity::getSourceBindingId, bindingId)) == 0;
+		}
+		require(available, "该原动态实例已有有效返工报工，须完成本件退回冲销后才能再次使用");
+	}
 
     private void assertRework(MesTaskEntity task, String factory) {
         require(task != null && task.getId() != null && "REWORK".equals(task.getResourceType())

@@ -23,7 +23,8 @@ public class MesProductionNgCaptureController {
 
     @GetMapping("/context")
     @Operation(summary = "读取生产NG采集实际实名身份")
-    @PreAuthorize("@pms.hasPermission('mesTaskReport:ngCapture','mesTaskReport:unqualified','mesTaskReport:show')")
+    @PreAuthorize("@pms.hasPermission('mesTaskReport:ngCapture','mesTaskReport:unqualified','mesTaskReport:show',"
+            + "'mesTaskReportReverse:view','mesTaskReportReverse:apply','mesTaskReportReverse:review')")
     public R<java.util.Map<String, String>> context() {
         String factory = access.require("read");
         var user = SecurityUtils.getUser();
@@ -57,6 +58,24 @@ public class MesProductionNgCaptureController {
     @PreAuthorize("@pms.hasPermission('mesTaskReport:ngCapture')")
     public R<MesProductionNgCaptureDTO.Preparation> prepareMobile(@RequestParam String arrangeCode) {
         return R.ok(captures.prepare(arrangeCode, true));
+    }
+
+    /** 工站本人扫描后核对原件实际签收。 */
+    @GetMapping("/local-receipt")
+    @Operation(summary = "查询工站不良原件的接续签收")
+    @PreAuthorize("@pms.hasPermission('mesTaskReport:ngCapture')")
+    public R<MesProductionNgCaptureDTO.LocalReceiptPreparation> localReceipt(
+            @RequestParam String arrangeCode, @RequestParam String identifier) {
+        return R.ok(captures.localReceipt(arrangeCode, identifier, false));
+    }
+
+    /** 移动端依实际通道授权读取原签收。 */
+    @GetMapping("/local-receipt-mobile")
+    @Operation(summary = "查询移动不良原件的接续签收")
+    @PreAuthorize("@pms.hasPermission('mesTaskReport:ngCapture')")
+    public R<MesProductionNgCaptureDTO.LocalReceiptPreparation> localReceiptMobile(
+            @RequestParam String arrangeCode, @RequestParam String identifier) {
+        return R.ok(captures.localReceipt(arrangeCode, identifier, true));
     }
 
     @GetMapping("/receipt")

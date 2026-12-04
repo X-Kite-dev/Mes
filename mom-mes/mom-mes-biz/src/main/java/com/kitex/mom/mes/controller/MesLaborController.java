@@ -1,5 +1,6 @@
 package com.kitex.mom.mes.controller;
 
+import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.util.R;
 import com.kitex.mom.mes.dto.MesLaborCommand;
 import com.kitex.mom.mes.service.impl.MesLaborService;
@@ -7,6 +8,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
+/** 原本人工时申报、独立审批及原记录查询。 */
 @RestController
 @RequiredArgsConstructor
 @RequestMapping("/labor-entry")
@@ -40,6 +42,11 @@ public class MesLaborController {
     @PostMapping("/{action}")
     @PreAuthorize("@pms.hasPermission(#action == 'SUBMIT' || #action == 'WITHDRAW' || #action == 'REQUEST_VOID' || #action == 'WITHDRAW_VOID' ? 'mesLabor:submit' : 'mesLabor:review')")
     public R<?> execute(@PathVariable String action, @RequestBody MesLaborCommand c) {
-        return R.ok(service.execute(action, c));
+        try {
+            return R.ok(service.execute(action, c));
+        }
+        catch (CheckedException exception) {
+            return R.failed(exception.getMessage());
+        }
     }
 }

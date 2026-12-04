@@ -49,8 +49,10 @@ public class MesStationPassQueryService {
     private final MesIdentifierBindingService identifierBindings;
     private final MesExecutionNodeReader executionNodes;
     private final MesTravelerQuantityService travelerQuantities;
-    private final MesPredecessorReportQuantity predecessorQuantity;
+	private final MesOutsourceReportInput outsourceReportInput;
+	private final MesOutsourceLocalSerialInput localSerial;
     private final MesProcessTimingGuard timingGuard;
+    private final MesPanelChildContinuation panelChildren;
 
     public Map<String, Object> preview(String transferCode) {
         return preview(transferCode, true, true);
@@ -82,6 +84,9 @@ public class MesStationPassQueryService {
         String factory = factoryAccess.require("read");
         identifierBindings.assertOrdinaryScanAllowed(identifier);
         List<String> canonicalCandidates = identifierMappingService.findCanonicalCandidates(identifier);
+        var panelCodes = new LinkedHashSet<>(canonicalCandidates);
+        panelCodes.add(identifier);
+        var panels = panelChildren.lookup(TenantContextHolder.getTenantId(), factory, panelCodes);
         List<MesTravelerEntity> travelers = travelerMapper.selectList(new LambdaQueryWrapper<MesTravelerEntity>()
                 .eq(MesTravelerEntity::getTenantId, TenantContextHolder.getTenantId())
                 .eq(MesTravelerEntity::getFactoryCode, factory)
@@ -99,8 +104,19 @@ public class MesStationPassQueryService {
                 .filter(StrUtil::isNotBlank).collect(Collectors.toCollection(LinkedHashSet::new));
         travelers.stream().map(MesTravelerEntity::getTaskCode)
                 .filter(StrUtil::isNotBlank).forEach(taskCodes::add);
+        var panelSources = panels.values().stream().map(MesPanelChildContinuation.Child::source)
+                .filter(Objects::nonNull).toList();
+        panelSources.stream().filter(source -> !source.crossMaterial() || source.activeReportId() != null)
+                .map(source -> source.activeReportId() == null ? source.taskCode() : source.activeTaskCode())
+                .filter(StrUtil::isNotBlank).forEach(taskCodes::add);
+        Set<String> receivingMaterials = panelSources.stream().filter(source -> source.crossMaterial()
+                        && source.blockReason() == null && source.activeReportId() == null)
+                .map(source -> source.materialCode()).collect(Collectors.toSet());
+		Set<Long> receivedArranges = issueOfflinePermit ? panelCodes.stream()
+				.flatMap(code -> outsourceReportInput.scannedArrangements(TenantContextHolder.getTenantId(), factory, code).stream())
+				.collect(Collectors.toUnmodifiableSet()) : Set.of();
 
-        boolean firstScan = taskCodes.isEmpty();
+        boolean firstScan = taskCodes.isEmpty() && panels.isEmpty();
         List<MesTaskArrangeEntity> arrangements;
         if (firstScan) {
             arrangements = arrangeService.list(new LambdaQueryWrapper<MesTaskArrangeEntity>()
@@ -109,14 +125,41 @@ public class MesStationPassQueryService {
                             .eq(MesTaskArrangeEntity::getStatus, MesProduceTaskStatusEnum.PRODUCT.name())
                             .orderByAsc(MesTaskArrangeEntity::getRouteOrder))
                     .stream().filter(item -> !requireAssigned || split(item.getWorkerCode()).contains(user.getUsername()))
-                    .filter(this::isScannableMode).toList();
+                    .filter(item -> isScannableMode(item) || receivedArranges.contains(item.getId())).toList();
         } else {
-            arrangements = arrangeService.list(new LambdaQueryWrapper<MesTaskArrangeEntity>()
+            List<MesTaskArrangeEntity> known = taskCodes.isEmpty() ? List.of() : arrangeService.list(
+                    new LambdaQueryWrapper<MesTaskArrangeEntity>()
                     .eq(MesTaskArrangeEntity::getTenantId, TenantContextHolder.getTenantId())
                     .eq(MesTaskArrangeEntity::getFactoryCode, factory)
                     .in(MesTaskArrangeEntity::getTaskCode, taskCodes)
                     .orderByAsc(MesTaskArrangeEntity::getRouteOrder)
                     .orderByAsc(MesTaskArrangeEntity::getDispatcherTime));
+            Map<Long, MesTaskArrangeEntity> matches = new LinkedHashMap<>();
+            known.forEach(row -> matches.put(row.getId(), row));
+			if (!receivedArranges.isEmpty()) {
+				arrangeService.list(new LambdaQueryWrapper<MesTaskArrangeEntity>()
+						.eq(MesTaskArrangeEntity::getTenantId, TenantContextHolder.getTenantId())
+						.eq(MesTaskArrangeEntity::getFactoryCode, factory)
+						.eq(MesTaskArrangeEntity::getStatus, MesProduceTaskStatusEnum.PRODUCT.name())
+						.in(MesTaskArrangeEntity::getId, receivedArranges))
+						.stream().filter(row -> !requireAssigned || split(row.getWorkerCode()).contains(user.getUsername()))
+						.forEach(row -> matches.putIfAbsent(row.getId(), row));
+			}
+            if (!receivingMaterials.isEmpty()) {
+                // 跨物料按已证明的冻结子板物料找本人正在生产的首节点，再核完整工单图与实际派工。
+                arrangeService.list(new LambdaQueryWrapper<MesTaskArrangeEntity>()
+                                .eq(MesTaskArrangeEntity::getTenantId, TenantContextHolder.getTenantId())
+                                .eq(MesTaskArrangeEntity::getFactoryCode, factory)
+                                .in(MesTaskArrangeEntity::getMatCode, receivingMaterials)
+                                .eq(MesTaskArrangeEntity::getStatus, MesProduceTaskStatusEnum.PRODUCT.name())
+                                .eq(MesTaskArrangeEntity::getRouteExecutionSchemaVersion, MesFrozenExecutionGraph.NODE_EXECUTION_V1)
+                                .eq(MesTaskArrangeEntity::getPredecessorNodeCodes, "")
+                                .eq(MesTaskArrangeEntity::getReportMode, ReportModeEnum.ONE_CODE.getCode())
+                                .orderByAsc(MesTaskArrangeEntity::getDispatcherTime))
+                        .stream().filter(row -> !requireAssigned || split(row.getWorkerCode()).contains(user.getUsername()))
+                        .forEach(row -> matches.putIfAbsent(row.getId(), row));
+            }
+            arrangements = List.copyOf(matches.values());
         }
 
         List<String> candidateTaskCodes = arrangements.stream().map(MesTaskArrangeEntity::getTaskCode)
@@ -166,10 +209,15 @@ public class MesStationPassQueryService {
                     nodeBlockReason = "冻结执行节点校验失败：" + exception.getMessage();
                 }
             }
-            // 有效图的首次候选只保留真实首节点；坏图保留明确阻断，不能默默当首站。
-            if (firstScan && nodeBlockReason == null && !predecessors.isEmpty()) {
-                continue;
-            }
+			boolean outsourced = false;
+			if (nodeBlockReason == null) {
+				try {
+					outsourced = outsourceReportInput.requiresSources(predecessors);
+				}
+				catch (CheckedException exception) {
+					nodeBlockReason = exception.getMessage();
+				}
+			}
             boolean assigned = split(arrange.getWorkerCode()).contains(user.getUsername());
             var contract = executionTemplateService.contract(arrange);
             boolean manualAllowed = contract.getAllowedTriggers().contains("MANUAL")
@@ -192,6 +240,13 @@ public class MesStationPassQueryService {
             } catch (IllegalArgumentException | CheckedException exception) {
                 identifierBlockReason = exception.getMessage();
             }
+			// 实际签收可定位后继派工；数量包装仍沿真实容器查询。逐标识报工在下方与解析后的规范码复核。
+			boolean outsourcedQuantity = outsourced && MesOutsourceReportInput.quantityMode(reportMode);
+			if (firstScan && nodeBlockReason == null && !predecessors.isEmpty()
+					&& !(issueOfflinePermit && outsourced
+							&& (receivedArranges.contains(arrange.getId()) || reportMode == ReportModeEnum.PACKAGE_QUANTITY))) {
+				continue;
+			}
             boolean identifierAllowed = identifierBlockReason == null;
             String canonicalIdentifier = identifierAllowed ? identifierPreview.getTransferCode() : null;
             if (identifierAllowed) {
@@ -203,6 +258,31 @@ public class MesStationPassQueryService {
             }
             boolean routeReturn = MesIdentifierRouteReturnCoordinator.ROUTE_RETURN.equals(
                     identifierPreview.getExecutionKind());
+            String panelBlockReason = null;
+            String panelSourceTask = null;
+            var expectedPredecessors = predecessors;
+            if (identifierAllowed && nodeBlockReason == null && routeReturnBlockReason == null) {
+                try {
+                    var child = panelChildren.select(panels, identifier, canonicalIdentifier);
+                    var source = panelChildren.firstPass(child, arrange, current, predecessors,
+                            reportMode, routeReturn, true);
+                    expectedPredecessors = panelChildren.remainingPredecessors(predecessors, source);
+                    if (source != null && source.crossMaterial()) {
+                        panelSourceTask = source.taskCode();
+                    }
+                } catch (CheckedException exception) {
+                    panelBlockReason = exception.getMessage();
+                }
+            }
+            BigDecimal outsourcedRemaining = null;
+            if (outsourced && identifierAllowed && nodeBlockReason == null && !routeReturn) {
+                try {
+                    outsourcedRemaining = outsourceReportInput.available(arrange, reportMode, predecessors, canonicalIdentifier);
+                    expectedPredecessors = outsourceReportInput.ordinaryPredecessors(expectedPredecessors);
+                } catch (CheckedException exception) {
+                    nodeBlockReason = exception.getMessage();
+                }
+            }
             contract.setWholeFinalOutput(!routeReturn && task != null && current != null
                     && MesFinalOutputQuantity.wholeRequired(task, current.getLastRoute(), arrange.getLastRoute()));
             MesProduceTaskEntity actualCurrent = current;
@@ -217,19 +297,29 @@ public class MesStationPassQueryService {
                             && Objects.equals(report.getRouteReturnId(), identifierPreview.getRouteReturnId())
                             : MesPredecessorPassEvidence.matches(report, actualCurrent, canonicalIdentifier))
                     .toList() : List.of();
-            MesTaskReportEntity passed = nodeReports.isEmpty() ? null : nodeReports.get(nodeReports.size() - 1);
+			// 同一份量料可分次用，同一实箱也按真实剩余容量补报。禁止以本标记的首笔数量历史挡住剩余量。
+			MesTaskReportEntity passed = (outsourcedQuantity && !routeReturn) || nodeReports.isEmpty()
+					? null : nodeReports.get(nodeReports.size() - 1);
             boolean identifierPredecessorGate = reportMode == ReportModeEnum.ONE_CODE
                     || reportMode == ReportModeEnum.PACKAGE_ONE_CODE || reportMode == ReportModeEnum.TRANSFER_CARD;
             // 数量模式仍由原数量/质量等门办理，不用单件关联替它构造前序证据。
             List<MesProduceTaskEntity> missingPredecessors = !routeReturn && identifierAllowed
                     && nodeBlockReason == null && identifierPredecessorGate
-                    ? MesPredecessorPassEvidence.missing(predecessors, reports, canonicalIdentifier) : List.of();
+                    ? MesPredecessorPassEvidence.missing(expectedPredecessors, reports, canonicalIdentifier) : List.of();
             List<String> blockingPredecessorNodes = missingPredecessors.stream()
                     .map(this::nodeLabel).toList();
-            boolean predecessorsPassed = nodeBlockReason == null && (routeReturn
+            boolean predecessorsPassed = nodeBlockReason == null && panelBlockReason == null && (routeReturn
                     ? routeReturnBlockReason == null : identifierAllowed && missingPredecessors.isEmpty());
             String stateReason = nodeBlockReason == null && identifierAllowed && passed == null
                     ? reportStateBlockReason(arrange, task, current, routeReturn) : null;
+            boolean localContinuation = false;
+            if (!routeReturn && passed == null && stateReason == null && predecessorsPassed) {
+                var input = localSerial.read(arrange, reportMode, canonicalIdentifier);
+                localContinuation = input.required();
+                if (localContinuation && input.stockId() == null) {
+                    stateReason = MesOutsourceLocalSerialInput.AWAIT_RECEIPT;
+                }
+            }
             BigDecimal cardAvailable = null;
             BigDecimal postedBalance = null;
             ReportLimit cardLimit = null;
@@ -240,8 +330,8 @@ public class MesStationPassQueryService {
                     if (cardDefects == null && !predecessors.isEmpty()) {
                         cardDefects = travelerQuantities.defects(TenantContextHolder.getTenantId(), factory, canonicalCandidates);
                     }
-                    var balance = travelerQuantities.balance(arrange, predecessors, canonicalIdentifier,
-                            travelers, reports, cardDefects == null ? List.of() : cardDefects);
+                    var balance = travelerQuantities.balance(arrange, expectedPredecessors, canonicalIdentifier,
+                            travelers, reports, cardDefects == null ? List.of() : cardDefects, outsourcedRemaining);
                     cardAvailable = balance.available();
                     if (passed != null && !predecessors.isEmpty()) {
                         postedBalance = balance.difference();
@@ -256,7 +346,7 @@ public class MesStationPassQueryService {
             String quantityBlockReason = null;
             if (!routeReturn && predecessorsPassed && stateReason == null && passed == null) {
                 try {
-                    BigDecimal available = predecessorQuantity.available(reportMode, current, predecessors);
+                    BigDecimal available = outsourceReportInput.combinedAvailable(reportMode, current, predecessors, outsourcedRemaining);
                     if (available != null || Boolean.TRUE.equals(contract.getWholeFinalOutput())) {
                         nodeLimit = reportLimit(contract, available, "前序已无可用量");
                         quantityBlockReason = nodeLimit.blockReason();
@@ -279,6 +369,9 @@ public class MesStationPassQueryService {
             row.put("shiftName", arrange.getShiftName());
             row.put("produceTaskCode", arrange.getProduceTaskCode());
             row.put("taskCode", arrange.getTaskCode());
+            if (panelSourceTask != null) {
+                row.put("panelSourceTaskCode", panelSourceTask);
+            }
             row.put("routeCode", arrange.getRouteCode());
             row.put("routeName", arrange.getRouteName());
             row.put("sourceRouteNodeCode", arrange.getSourceRouteNodeCode());
@@ -343,11 +436,12 @@ public class MesStationPassQueryService {
             row.put("blockReason", nodeBlockReason != null ? nodeBlockReason
                     : identifierBlockReason != null ? identifierBlockReason
                     : passed != null ? "已过站" : routeReturnBlockReason != null ? routeReturnBlockReason
+                    : panelBlockReason != null ? panelBlockReason
                     : !predecessorsPassed ? "等待实际前序节点：" + String.join("、", blockingPredecessorNodes)
                     : requireAssigned && !assigned ? "非本人派工" : stateReason != null ? stateReason
                     : !manualAllowed ? "执行模板未开放移动端人工报工"
                     : quantityBlockReason != null ? quantityBlockReason : cardBlockReason);
-            if (canReport && issueOfflinePermit) {
+            if (canReport && issueOfflinePermit && !outsourced && !localContinuation) {
                 // 在线预览时同时下发短时最小范围授权；断网后只能暂存这次已确认的候选工序。
                 row.put("offlinePermit", offlineReportPermitService.issue(arrange, identifier, contract));
             }
@@ -368,7 +462,12 @@ public class MesStationPassQueryService {
         result.put("orderList", orders);
         result.put("allProcessList", processList);
         result.put("hekeArrangeList", List.of());
-        result.put("message", processList.isEmpty() ? "未找到当前人员可执行的首工序或该标识的历史工序" : null);
+        String emptyReason = panels.values().stream().map(MesPanelChildContinuation.Child::problem)
+                .filter(Objects::nonNull).findFirst()
+                .orElseGet(() -> panelSources.stream().map(source -> source.blockReason()).filter(Objects::nonNull)
+                        .findFirst().orElse(receivingMaterials.isEmpty() ? "未找到当前人员可执行的首工序或该标识的历史工序"
+                                : "未找到当前人员已开工的接收工单首序派工"));
+        result.put("message", processList.isEmpty() ? emptyReason : null);
         return result;
     }
 
@@ -394,6 +493,7 @@ public class MesStationPassQueryService {
         Map<String, String> result = new LinkedHashMap<>();
         result.put("arrangeCode", arrange.getCode());
         result.put("submittedIdentifier", scanned);
+        result.put("canonicalIdentifier", input.getTransferCode());
         result.put("executionKind", input.getExecutionKind());
         boolean approvedReturn = MesIdentifierRouteReturnCoordinator.ROUTE_RETURN.equals(input.getExecutionKind());
         var context = executionNodes.read(arrange);
@@ -415,7 +515,7 @@ public class MesStationPassQueryService {
                     if (!context.predecessors().isEmpty()) {
                         // 当前卡账可随上游放行变化；缺账时仍可查已经发生的报工。
                         try {
-                            var balance = travelerQuantities.balance(arrange, context.predecessors(), input.getTransferCode());
+                            var balance = stationTravelerBalance(arrange, context.predecessors(), input.getTransferCode());
                             result.put("travelerPostedBalance", balance.difference().stripTrailingZeros().toPlainString());
                         } catch (CheckedException problem) {
                             result.put("postedBalanceNote", problem.getMessage());
@@ -426,7 +526,7 @@ public class MesStationPassQueryService {
                 String origin = posted.size() == 1 && StrUtil.isNotBlank(posted.get(0).getArrangeCode())
                         ? "，报工派工单 " + posted.get(0).getArrangeCode() : "";
                 String remaining = context.predecessors().isEmpty() ? ""
-                        : "，账面差额 " + travelerQuantities.balance(arrange, context.predecessors(), input.getTransferCode())
+                        : "，账面差额 " + stationTravelerBalance(arrange, context.predecessors(), input.getTransferCode())
                                 .difference().stripTrailingZeros().toPlainString();
                 throw new CheckedException("该卡已通过当前工序" + origin + remaining + "，请核对原报工记录");
             }
@@ -438,7 +538,7 @@ public class MesStationPassQueryService {
             return result;
         }
         if (!approvedReturn) {
-            BigDecimal available = travelerQuantities.available(arrange, context.predecessors(), input.getTransferCode());
+            BigDecimal available = stationTravelerBalance(arrange, context.predecessors(), input.getTransferCode()).available();
             if (available != null) {
                 result.put("travelerAvailableQuantity", available.stripTrailingZeros().toPlainString());
             }
@@ -449,6 +549,36 @@ public class MesStationPassQueryService {
             }
         }
         return result;
+    }
+
+    /** 本人工站派工解析实际扫描值，委外选择据规范码过滤，原批准退回按自身轮次执行。 */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Map<String, String> stationSerialPreview(String arrangeCode, String submitted, String reportMode) {
+        if (!ReportModeEnum.ONE_CODE.getCode().equals(reportMode)
+                && !ReportModeEnum.PACKAGE_ONE_CODE.getCode().equals(reportMode)) {
+            throw new CheckedException("请选择单件码或包装逐件派工");
+        }
+        if (StrUtil.isBlank(submitted) || submitted.length() > 200) {
+            throw new CheckedException("请扫描有效的单件码");
+        }
+        var mode = ReportModeEnum.fromCode(reportMode);
+        var dispatch = reportDispatch(arrangeCode, null, mode, MesReportChannelEnum.STATION, false);
+        String scanned = submitted.trim();
+        identifierBindings.assertOrdinaryScanAllowed(scanned);
+        var input = new MesTaskReportVO();
+        input.setTransferCode(scanned);
+        identifierMappingService.resolve(dispatch.arrange(), dispatch.order(), mode, input);
+        routeReturnCoordinator.previewExecution(input, dispatch.arrange(), dispatch.order(), mode);
+        return Map.of("arrangeCode", dispatch.arrange().getCode(), "submittedIdentifier", scanned,
+                "canonicalIdentifier", input.getTransferCode(), "executionKind", input.getExecutionKind());
+    }
+
+    /** 工站扫码按规范卡核委外余量，同时保留普通前序和首绑数量。 */
+    private MesTravelerQuantityService.NodeBalance stationTravelerBalance(MesTaskArrangeEntity arrange,
+            List<MesProduceTaskEntity> predecessors, String canonical) {
+        BigDecimal physical = outsourceReportInput.available(arrange, ReportModeEnum.TRANSFER_CARD, predecessors, canonical);
+        var nativePredecessors = physical == null ? predecessors : outsourceReportInput.ordinaryPredecessors(predecessors);
+        return travelerQuantities.balance(arrange, nativePredecessors, canonical, physical);
     }
 
     /**
@@ -499,7 +629,7 @@ public class MesStationPassQueryService {
     /** 先按实际工厂、当前人员以及冻结终端权限取得同一派工与原工单。 */
     private ReportDispatch reportDispatch(String arrangeCode, Long arrangeId, ReportModeEnum mode,
             MesReportChannelEnum channel, boolean lockForTiming) {
-        String modeLabel = mode == ReportModeEnum.TRANSFER_CARD ? "流转卡" : "数量";
+        String modeLabel = mode.getName();
         String factory = factoryAccess.require("read");
         Long tenant = TenantContextHolder.getTenantId();
         MomUser actor = SecurityUtils.getUser();
@@ -528,8 +658,8 @@ public class MesStationPassQueryService {
         if (!channelAllowed) {
             throw new CheckedException(mobile ? "该派工未开放移动端" : "该派工未开放工站");
         }
-        // 流转卡扫码沿用人工报工入口；数量核时只读取原派工，设备产量仍经设备事件入账。
-        if (mode == ReportModeEnum.TRANSFER_CARD && !contract.getAllowedTriggers().contains("MANUAL")) {
+        // 逐标识核对沿用人工报工入口；普通数量核时只读取原派工。
+        if (!MesOutsourceReportInput.quantityMode(mode) && !contract.getAllowedTriggers().contains("MANUAL")) {
             throw new CheckedException(mobile ? "该派工未开放移动端人工报工" : "该派工未开放工站人工报工");
         }
         if (!"NONE".equals(contract.getIdentifierNodePolicy().getAction())) {

@@ -72,7 +72,10 @@ public class QmsPlanEventOutboxWorker {
 
         if ("REWORK".equals(source.dispositionKind())) {
             QmsReworkOrderEntity order = reworkOrderService.create(source.inspectionType(), source.handleRecordId());
-            if (order == null || !"MES_CREATED".equals(order.getStatus()) || StrUtil.isBlank(order.getMesTaskCode())) {
+            // 单据可能在应答丢失后已进入复检，重投仍应按实际原返工单取得计划分录。
+            if (order == null || !List.of("MES_CREATED", "REINSPECTION_PENDING", "RESULT_SYNC_PENDING",
+                    "RESULT_SYNC_FAILED", "CLOSED").contains(Objects.toString(order.getStatus(), ""))
+                    || StrUtil.isBlank(order.getMesTaskCode())) {
                 throw new IllegalStateException(order == null ? "QMS返工协调单未生成"
                         : StrUtil.blankToDefault(order.getLastError(), "MES返工工单尚未成功创建"));
             }

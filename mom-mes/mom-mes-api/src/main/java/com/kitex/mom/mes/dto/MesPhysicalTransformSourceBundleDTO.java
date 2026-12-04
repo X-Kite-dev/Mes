@@ -1,5 +1,6 @@
 package com.kitex.mom.mes.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.Data;
 
 import java.util.List;
@@ -97,6 +98,11 @@ public class MesPhysicalTransformSourceBundleDTO {
          * 原派工的严格政策原字符串，NONE不能解释为转换许可。
          */
         private String policyConfiguration;
+        /**
+         * 联产母板已登记用途的板位。首次为 []，其余来源省略；按实际租户、工厂、原报工及规范母码取得。
+         */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private List<String> consumedPositions;
         /**
          * 当前已知原工单/来源/工程检查；不包含尚未建立的claim和全部下游资格。
          */

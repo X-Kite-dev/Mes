@@ -38,6 +38,33 @@ public interface MesWorkpieceTimeMapper {
     @Select("SELECT mom_mes.mom_workpiece_time_ready()")
     Boolean ready();
 
+    /**
+     * 识别完整可调用的轮次目录。0 为原库、1 为新库、-1 为缺列、列类型异常或函数授权不可见。
+     */
+    @Select("""
+            SELECT CASE WHEN c.columns_found=0 THEN 0
+                WHEN c.columns_found=2 AND c.valid_columns=2 AND EXISTS (
+                      SELECT 1 FROM information_schema.routines
+                      WHERE lower(routine_schema)='mom_mes' AND lower(routine_name)='piece_rework_worktime_scope_465'
+                ) THEN 1 ELSE -1 END
+            FROM (
+              SELECT count(*) AS columns_found, sum(CASE
+                        WHEN lower(column_name)='completion_version' AND lower(data_type)='integer' THEN 1
+                        WHEN lower(column_name)='attempt_entry_segment_id' AND lower(data_type)='bigint' THEN 1
+                        ELSE 0 END) AS valid_columns
+              FROM information_schema.columns
+              WHERE lower(table_schema)='mom_mes' AND lower(table_name)='mes_workpiece_time_session'
+                AND lower(column_name) IN ('completion_version','attempt_entry_segment_id')
+            ) c
+            """)
+    int reworkAttemptSchema();
+
+    /** 读取实际工厂派工的可办轮次、原件和本人复工区间。 */
+    @Select("SELECT mom_mes.piece_rework_worktime_scope_465(#{tenant},#{factory},#{arrange})::text")
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    String attemptScope(@Param("tenant") Long tenant, @Param("factory") String factory,
+            @Param("arrange") Long arrange);
+
     @Select("SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(CONCAT('MES_WORKPIECE_TIME:', #{key}), 0))")
     Integer lockRequest(@Param("key") String key);
 
@@ -51,6 +78,17 @@ public interface MesWorkpieceTimeMapper {
             + "AND arrange_id=#{arrange} AND identifier_type=#{type} AND identifier=#{identifier} AND del_flag='0' FOR UPDATE NOWAIT")
     MesWorkpieceTimeSessionEntity session(@Param("tenant") Long tenant, @Param("factory") String factory,
                                           @Param("arrange") Long arrange, @Param("type") String type, @Param("identifier") String identifier);
+
+    /** 只有同一轮次的同件会话可被新动作写入。 */
+    @Select("""
+            SELECT * FROM mom_mes.mes_workpiece_time_session
+            WHERE tenant_id=#{tenant} AND factory_code=#{factory} AND arrange_id=#{arrange}
+              AND identifier_type=#{type} AND identifier=#{identifier} AND completion_version=#{version}
+              AND del_flag='0' FOR UPDATE NOWAIT
+            """)
+    MesWorkpieceTimeSessionEntity sessionAtVersion(@Param("tenant") Long tenant,
+            @Param("factory") String factory, @Param("arrange") Long arrange,
+            @Param("type") String type, @Param("identifier") String identifier, @Param("version") int version);
 
     @Select("SELECT * FROM mom_mes.mes_workpiece_time_session WHERE tenant_id=#{tenant} AND factory_code=#{factory} "
             + "AND arrange_id=#{arrange} AND status IN ('RUNNING','PAUSED') AND del_flag='0' AND id>#{after} "
@@ -68,8 +106,15 @@ public interface MesWorkpieceTimeMapper {
             + "AND arrange_id=#{arrange} AND del_flag='0'")
     long sessionTotal(@Param("tenant") Long tenant, @Param("factory") String factory, @Param("arrange") Long arrange);
 
-    @Select("SELECT * FROM mom_mes.mes_workpiece_time_interval WHERE tenant_id=#{tenant} AND factory_code=#{factory} "
-            + "AND arrange_id=#{arrange} AND del_flag='0' ORDER BY id DESC LIMIT 200 OFFSET #{offset}")
+    /** 区间可独立翻页，直接投影原会话轮次。历史库尚无该列时按原轮查询。 */
+    @Select("""
+            SELECT i.*,coalesce((to_jsonb(s)->>'completion_version')::integer,0) AS completion_version
+            FROM mom_mes.mes_workpiece_time_interval i
+            JOIN mom_mes.mes_workpiece_time_session s
+              ON (s.tenant_id,s.factory_code,s.arrange_id,s.id)=(i.tenant_id,i.factory_code,i.arrange_id,i.session_id)
+            WHERE i.tenant_id=#{tenant} AND i.factory_code=#{factory} AND i.arrange_id=#{arrange} AND i.del_flag='0'
+            ORDER BY i.id DESC LIMIT 200 OFFSET #{offset}
+            """)
     List<MesWorkpieceTimeIntervalEntity> intervals(@Param("tenant") Long tenant, @Param("factory") String factory,
                                                    @Param("arrange") Long arrange, @Param("offset") Long offset);
 
@@ -94,10 +139,41 @@ public interface MesWorkpieceTimeMapper {
     long knownSessionConflicts(@Param("tenant") Long tenant, @Param("factory") String factory,
                                @Param("task") String task, @Param("arrange") Long arrange, @Param("identifier") String identifier);
 
-    @Insert("INSERT INTO mom_mes.mes_workpiece_time_session(id,tenant_id,factory_code,arrange_id,arrange_code,task_code,"
-            + "produce_task_code,identifier,identifier_type,worker_code,device_code,status,pause_source,version_no,capture_basis,del_flag) "
-            + "VALUES(#{id},#{tenantId},#{factoryCode},#{arrangeId},#{arrangeCode},#{taskCode},#{produceTaskCode},#{identifier},"
-            + "#{identifierType},#{workerCode},#{deviceCode},#{status},#{pauseSource},#{versionNo},#{captureBasis},'0')")
+    /** 只给已经核验的原来源工单让出历史同码；其他生产归属仍冲突。 */
+    @Select("""
+            SELECT count(*) FROM mom_mes.mes_task_report
+            WHERE tenant_id=#{tenant} AND factory_code=#{factory} AND transfer_code=#{identifier}
+              AND task_code IS DISTINCT FROM #{task} AND task_code IS DISTINCT FROM #{originalTask} AND del_flag='0'
+            """)
+    long resumedSnConflicts(@Param("tenant") Long tenant, @Param("factory") String factory,
+            @Param("task") String task, @Param("originalTask") String originalTask,
+            @Param("identifier") String identifier);
+
+    /** 允许来源工单的已结束记录；其他派工及其他旧轮的仍活动同码会话继续拒绝。 */
+    @Select("""
+            SELECT count(*) FROM mom_mes.mes_workpiece_time_session
+            WHERE tenant_id=#{tenant} AND factory_code=#{factory} AND identifier_type='SN'
+              AND identifier=#{identifier} AND del_flag='0'
+              AND ((task_code IS DISTINCT FROM #{task} AND task_code IS DISTINCT FROM #{originalTask})
+                   OR (status IS DISTINCT FROM 'FINISHED'
+                       AND (arrange_id IS DISTINCT FROM #{arrange} OR completion_version IS DISTINCT FROM #{version})))
+            """)
+    long resumedSessionConflicts(@Param("tenant") Long tenant, @Param("factory") String factory,
+            @Param("task") String task, @Param("originalTask") String originalTask, @Param("arrange") Long arrange,
+            @Param("version") int version, @Param("identifier") String identifier);
+
+    /** 新轮附带版本；尚未安装扩展时仍使用原列。启动区间由数据库按实际复工补入本轮。 */
+    @Insert("""
+            <script>
+            INSERT INTO mom_mes.mes_workpiece_time_session(
+                id,tenant_id,factory_code,arrange_id,arrange_code,task_code,produce_task_code,identifier,
+                identifier_type,worker_code,device_code,status,pause_source,version_no,capture_basis,del_flag
+                <if test="completionVersion != null">,completion_version</if>)
+            VALUES(#{id},#{tenantId},#{factoryCode},#{arrangeId},#{arrangeCode},#{taskCode},#{produceTaskCode},
+                #{identifier},#{identifierType},#{workerCode},#{deviceCode},#{status},#{pauseSource},
+                #{versionNo},#{captureBasis},'0'<if test="completionVersion != null">,#{completionVersion}</if>)
+            </script>
+            """)
     int insertSession(MesWorkpieceTimeSessionEntity row);
 
     @Update("UPDATE mom_mes.mes_workpiece_time_session SET status=#{row.status},pause_source=#{row.pauseSource},"

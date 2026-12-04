@@ -24,12 +24,15 @@ public interface MesProduceTaskService extends IService<MesProduceTaskEntity> {
     List<MesProduceTaskEntity> queryList(MesProduceTaskEntity query);
 
     /**
-     * 查询工序任务列表
+     * 查询当前授权组织的原工序进度，保留冻结工序和未知数量。
      *
-     * @param taskCode
-     * @return
+     * @param taskCode 完整生产工单号
+     * @param taskId 调用方已核的原工单主键，可空
+     * @param sourceTenant 调用方已核原工单租户，可空
+     * @param sourceFactory 调用方已核原工单工厂，可空
+     * @return 按路线顺序排列的原工序及数量进度
      */
-    List<RouteProcessDTO> queryProcessList(String taskCode);
+    List<RouteProcessDTO> queryProcessList(String taskCode, String taskId, String sourceTenant, String sourceFactory);
 
 
     /**

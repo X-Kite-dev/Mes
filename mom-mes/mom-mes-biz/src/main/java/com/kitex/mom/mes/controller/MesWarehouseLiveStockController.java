@@ -9,6 +9,7 @@ import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.kitex.common.core.entity.SearchPage;
+import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.util.R;
 import com.kitex.common.excel.annotation.ResponseExcel;
 import com.kitex.common.log.annotation.SysLog;
@@ -16,6 +17,7 @@ import com.kitex.mom.mes.dto.MesLiveStockQueryDTO;
 import com.kitex.mom.mes.dto.MesWarehouseFeedDTO;
 import com.kitex.mom.mes.dto.MesWarehouseLiveStockInoutDTO;
 import com.kitex.mom.mes.entity.MesWarehouseLiveStockEntity;
+import com.kitex.mom.mes.enums.WarehouseInBizTypeEnum;
 import com.kitex.mom.mes.service.MesWarehouseLiveStockService;
 import com.kitex.mom.mes.vo.MesWarehouseLiveStockByMaterialExcelVO;
 import com.kitex.mom.mes.vo.MesWarehouseLiveStockDetailExcelVO;
@@ -152,7 +154,10 @@ public class MesWarehouseLiveStockController {
     }
 
     /**
-     * 线边库实时库存入库
+     * 办理手工线边入库。签收、委外原件及报工库存由各自的实际来源命令登记。
+     *
+     * @param mesWarehouseLiveStock 手工入库的物料、工位与实际数量
+     * @return 入库办理结果
      */
     @Operation(summary = "线边库实时库存入库", description = "线边库实时库存入库")
     @SysLog("线边库实时库存入库")
@@ -160,8 +165,10 @@ public class MesWarehouseLiveStockController {
     @PreAuthorize("@pms.hasPermission('mes_mesWarehouseLiveStock_add')")
     public R inStock(@Validated @RequestBody MesWarehouseLiveStockInoutDTO mesWarehouseLiveStock) {
         if (mesWarehouseLiveStock.getMaterialReceiptId() != null || mesWarehouseLiveStock.getSourceReportId() != null
-                || com.kitex.mom.mes.enums.WarehouseInBizTypeEnum.RECEPTION.getCode().equals(mesWarehouseLiveStock.getBizType()))
-            throw new com.kitex.common.core.exception.CheckedException("生产签收和报工库存须由对应业务命令生成");
+                || WarehouseInBizTypeEnum.RECEPTION.getCode().equals(mesWarehouseLiveStock.getBizType())
+                || WarehouseInBizTypeEnum.OUTSOURCE_HANDOVER.getCode().equals(mesWarehouseLiveStock.getBizType())) {
+            throw new CheckedException("生产签收、委外原件和报工库存须由对应业务命令生成");
+        }
         return R.ok(mesWarehouseLiveStockService.inStock(mesWarehouseLiveStock));
     }
 

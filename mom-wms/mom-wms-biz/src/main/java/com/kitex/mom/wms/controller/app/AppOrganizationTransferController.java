@@ -6,6 +6,7 @@ import com.kitex.mom.wms.dto.WmsOrganizationTransferDTO.Command;
 import com.kitex.mom.wms.dto.WmsOrganizationTransferDTO.Detail;
 import com.kitex.mom.wms.dto.WmsOrganizationTransferDTO.Effect;
 import com.kitex.mom.wms.dto.WmsOrganizationTransferDTO.History;
+import com.kitex.mom.wms.dto.WmsOrganizationTransferDTO.OrganizationTransferView;
 import com.kitex.mom.wms.dto.WmsOrganizationTransferDTO.Page;
 import com.kitex.mom.wms.dto.WmsOrganizationTransferDTO.PolicyCommand;
 import com.kitex.mom.wms.dto.WmsOrganizationTransferDTO.Receipt;
@@ -76,6 +77,12 @@ public class AppOrganizationTransferController {
 	@GetMapping("/{id}")
 	public R<Detail> detail(@PathVariable Long id, @RequestParam String warehouseCode) {
 		return R.ok(service.mobileDetail(warehouseCode, id));
+	}
+
+	/** PDA 复用相同原仓权限和正式调拨实物凭证。 */
+	@GetMapping("/{id}/stock-evidence")
+	public R<OrganizationTransferView> stockEvidence(@PathVariable Long id, @RequestParam String warehouseCode) {
+		return R.ok(service.stockEvidence(warehouseCode, id));
 	}
 
 	@GetMapping("/{id}/history")

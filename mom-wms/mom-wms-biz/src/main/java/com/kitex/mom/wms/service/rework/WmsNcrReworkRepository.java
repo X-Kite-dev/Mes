@@ -2,11 +2,15 @@ package com.kitex.mom.wms.service.rework;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cn.hutool.core.util.IdUtil;
+import com.kitex.mom.wms.dto.WmsNcrReworkActivityDTO.Action;
+import com.kitex.mom.wms.dto.WmsNcrReworkActivityDTO.Criteria;
+import com.kitex.mom.wms.dto.WmsNcrReworkActivityDTO.Row;
 import com.kitex.mom.wms.dto.WmsNcrReworkDTO.*;
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
+import java.math.BigDecimal;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.util.*;
@@ -34,6 +38,25 @@ public class WmsNcrReworkRepository {
 		} catch (org.springframework.dao.DataAccessException e) {
 			throw new com.kitex.common.core.exception.CheckedException("NCR返工数据库章节未安装或保护不完整");
 		}
+	}
+
+	/**
+	 * 读取当前组织、原仓及所选期间的永久动作，上限由 SQL 提供。
+	 * 原量在数据库与 JVM 间使用十进制，返回页面前转换为精确文本。
+	 */
+	public List<Row> activity(Long tenant, String factory, Criteria scope) {
+		return db.query("""
+				SELECT * FROM mom_wms.stock_rework_activity_558(?, ?, ?, ?, ?, ?, ?)
+				""", (row, index) -> {
+			BigDecimal quantity = row.getBigDecimal("quantity");
+			return new Row(Action.valueOf(row.getString("event_kind")), row.getString("event_id"),
+					row.getObject("happened_at", LocalDateTime.class), row.getString("parent_id"),
+					row.getString("detail_no"), row.getString("hold_no"), row.getString("material_code"),
+					row.getString("unit"), quantity == null ? null : quantity.stripTrailingZeros().toPlainString(),
+					row.getString("request_id"), row.getString("completion_id"), row.getString("wms_result_id"),
+					row.getBoolean("awaiting_qms"), row.getString("issue"));
+		}, tenant, factory, scope.warehouseCode(), scope.from().atStartOfDay(), scope.to().plusDays(1).atStartOfDay(),
+				scope.materialCode(), scope.holdNo());
 	}
 
 	/**

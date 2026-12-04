@@ -2,9 +2,12 @@ package com.kitex.mom.mes.service.impl;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.kitex.common.data.tenant.TenantContextHolder;
+import com.kitex.mom.mdm.support.MdmPhysicalTransformStandardCodec;
 import com.kitex.mom.mes.dto.MesPhysicalTransformPolicyContractDTO;
 import com.kitex.mom.mes.entity.MesExecutionTemplateEntity;
 import com.kitex.mom.mes.entity.MesTaskArrangeEntity;
+import com.kitex.mom.mes.mapper.MesPhysicalTransformExecutionMapper;
+import jakarta.annotation.Resource;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
@@ -27,13 +30,16 @@ public class MesPhysicalTransformPolicyValidator {
     private final MesPhysicalTransformCodec codec;
     private final MesActualFactoryAccessService factoryAccess;
 
+    @Resource
+    private MesPhysicalTransformExecutionMapper execution;
+
     /**
      * 草稿仅保存公开配置，不接受服务端模板身份、指纹或资格字段。
      */
     public String normalize(String raw, MesExecutionTemplateEntity template) {
         String normalized = configuration(raw);
         if (!NONE.equals(normalized)) {
-            var policy = codec.policy(normalized);
+            var policy = codec.previewPolicy(normalized);
             codec.code(template.getMaterialCode(), "转换模板实际物料", 100);
             codec.code(template.getRouteCode(), "转换模板实际工序", 100);
             assertMode(template.getReportMode(), policy.getInputObjectType());
@@ -92,17 +98,31 @@ public class MesPhysicalTransformPolicyValidator {
             codec.code(arrange.getRouteCode(), "转换原工序", 100);
             require(root.path("reportMode").isTextual()
                     && Objects.equals(arrange.getReportMode(), root.path("reportMode").textValue()), "转换原报工对象模式与派工不一致");
-            assertMode(arrange.getReportMode(), codec.policy(raw).getInputObjectType());
+            assertMode(arrange.getReportMode(), codec.previewPolicy(raw).getInputObjectType());
         }
         return actual;
     }
 
     /**
-     * 完整执行/下游/三端未贯通期间，只允许NONE发布或派工，不提供本地true旁路。
+     * 正式转换依赖数据库的实物过账和待判质量保护。发布及新派工均核同一目录，历史默认策略可照常使用。
      */
     public void assertPublicationAvailable(String configuration) {
-        require(NONE.equals(configuration(configuration)),
-                "实物转换的永久库存事务、完整谱系/下游保护和三端尚未贯通；当前只可保存转换草稿，不能发布或派工");
+        String normalized = configuration(configuration);
+        if (NONE.equals(normalized)) {
+            return;
+        }
+        if (isCoproduct(normalized)) {
+            var policy = codec.previewPolicy(normalized);
+            require(execution != null && execution.supportsJointOutput(),
+                    "联产执行、库存入账及质量保护尚未部署，请核对联产升级状态");
+            if ("DEPANEL".equals(policy.getOperationType())) {
+                require(execution.supportsJointDepanel(), "联产拆板的板位采集及正式过账保护尚未部署");
+            }
+            return;
+        }
+        require(execution != null && Boolean.TRUE.equals(execution.ngModuleInstalled())
+                        && Boolean.TRUE.equals(execution.ngReady()),
+                "实物转换执行与质量处置保护尚未部署，请核对数据库升级状态");
     }
 
     /**
@@ -113,9 +133,18 @@ public class MesPhysicalTransformPolicyValidator {
         JsonNode root = codec.objectDocument(raw, 256 * 1024);
         if (root.size() == 1 && root.path("operationType").isTextual()
                 && "NONE".equals(root.path("operationType").textValue())) return NONE;
+        if (MdmPhysicalTransformStandardCodec.CO_PRODUCT_POLICY_VERSION.equals(root.path("version").textValue())) {
+            return MdmPhysicalTransformStandardCodec.policy(raw);
+        }
         var policy = codec.policy(raw);
         policy.setEquivalenceFactor(codec.amount(codec.quantity(policy.getEquivalenceFactor(), false, "当量系数")));
         return codec.snapshot(policy);
+    }
+
+    /** 按严格版本决定是否走联产发布门。历史版本继续按原正文和原就绪检查执行。 */
+    private boolean isCoproduct(String configuration) {
+        return MdmPhysicalTransformStandardCodec.CO_PRODUCT_POLICY_VERSION.equals(
+                codec.objectDocument(configuration, 256 * 1024).path("version").textValue());
     }
 
     /**

@@ -1,5 +1,6 @@
 package com.kitex.mom.mes.entity;
 
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableName;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
@@ -35,6 +36,10 @@ public class MesWorkpieceTimeIntervalEntity extends BaseEntity<MesWorkpieceTimeI
     private LocalDateTime endTime;
     private String status;
     private String reasonCode;
+
+    /** 此区间所属原会话的完工轮次，仅供履历查询，未启用分轮的会话为 0。 */
+    @TableField(exist = false)
+    private Integer completionVersion;
 
     @Override
     @JsonSerialize(using = ToStringSerializer.class)

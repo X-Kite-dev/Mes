@@ -18,6 +18,7 @@ import com.kitex.mom.mes.entity.MesTaskArrangeEntity;
 import com.kitex.mom.mes.entity.MesTaskReportEntity;
 import com.kitex.mom.mes.enums.MesProduceTaskStatusEnum;
 import com.kitex.mom.mes.enums.MesReportChannelEnum;
+import com.kitex.mom.mes.enums.ReportModeEnum;
 import com.kitex.mom.mes.mapper.MesOfflineReportPermitMapper;
 import com.kitex.mom.mes.mapper.MesOfflineReportReplayMapper;
 import com.kitex.mom.mes.service.*;
@@ -61,6 +62,9 @@ public class MesOfflineReportPermitServiceImpl
     private final PlatformTransactionManager transactionManager;
     private final MesReportCommandService reportCommands;
     private final MesExecutionTaskLock taskLock;
+    private final MesOutsourceReportInput outsourceReportInput;
+    private final MesOutsourceLocalSerialInput localSerial;
+    private final MesIdentifierMappingService identifierMappings;
 
     @Value("${mom.mes.offline-report.permit-minutes:480}")
     private int permitMinutes;
@@ -85,6 +89,9 @@ public class MesOfflineReportPermitServiceImpl
         }
         if (contract.getIdentifierNodePolicy() != null && !"NONE".equals(contract.getIdentifierNodePolicy().getAction())) {
             throw new CheckedException("动态换码没有离线实例凭证，不允许签发旧弱网授权");
+        }
+        if (outsourceReportInput.requiresSources(arrange)) {
+            throw new CheckedException("本派工按现场委外到件报工，请在线选择原件并按原号核对回执");
         }
         String identifier = required(submittedIdentifier, "生产标识不能为空");
         byte[] tokenBytes = new byte[32];
@@ -167,6 +174,9 @@ public class MesOfflineReportPermitServiceImpl
         String factory = factoryAccess.require("write");
         validateEnvelope(envelope);
         MesTaskReportVO command = envelope.getReport();
+        if (command.getOutsourceSourcesJson() != null) {
+            throw new CheckedException("委外到件选择需要在线核对原件和库存，请按在线报工原号办理");
+        }
         String requestId = required(command.getRequestId(), "报工请求号不能为空");
         replayMapper.lockRequest(tenantId, factory, requestId);
         String fingerprint = commandFingerprint(envelope);
@@ -213,6 +223,13 @@ public class MesOfflineReportPermitServiceImpl
         }
         if (!Objects.equals(permit.getContractFingerprint(), contractFingerprint(arrange, currentContract))) {
             throw new CheckedException("派工执行策略已变化，原离线授权失效，请联网重新扫描");
+        }
+        ReportModeEnum currentMode = ReportModeEnum.fromCodes(currentContract.getReportMode(), arrange.getRouteType());
+        // 原离线信封可能早于本次签收或标识映射。遇到同一码的原接续链时改由在线核对。
+        if ((currentMode == ReportModeEnum.ONE_CODE || currentMode == ReportModeEnum.PACKAGE_ONE_CODE)
+                && identifierMappings.findCanonicalCandidates(command.getTransferCode()).stream()
+                        .anyMatch(code -> localSerial.read(arrange, currentMode, code).required())) {
+            throw new CheckedException("此件须在线核对原在制签收，请联网从原派工扫码");
         }
         // 统一报工会回填派工、包装及实际执行字段。拒绝审计须从原离线信封计算摘要，
         // 否则待审命令获批后，即使逐字段原样重放也会被误判为载荷变化。

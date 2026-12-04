@@ -66,7 +66,7 @@ public abstract class WmsSpecialMovementEndpoints {
 	                           @RequestParam String lineId, @RequestParam(required = false) String sourceFlowId,
 	                           @RequestParam(defaultValue = "") String barcode,
 	                           @RequestParam(required = false) String cursor) {
-		return R.ok(directory.stocks(warehouseCode, orderId, lineId, sourceFlowId, barcode, cursor));
+		return R.ok(directory.stocks(warehouseCode, orderId, lineId, sourceFlowId, barcode, cursor, mobile()));
 	}
 
 	@PostMapping("/actions")

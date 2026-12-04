@@ -14,6 +14,7 @@ import com.kitex.mom.mes.entity.MesProductionNgCaptureEntity;
 import com.kitex.mom.mes.entity.MesTaskArrangeEntity;
 import com.kitex.mom.mes.entity.MesTaskReportUnqualifiedEntity;
 import com.kitex.mom.mes.enums.ReportModeEnum;
+import com.kitex.mom.mes.mapper.MesOutsourceLocalNgStore;
 import com.kitex.mom.mes.mapper.MesProductionNgCaptureMapper;
 import com.kitex.mom.mes.mapper.MesTaskReportUnqualifiedMapper;
 import com.kitex.mom.mes.service.MesProductionMaterialOperationService;
@@ -53,6 +54,8 @@ public class MesTaskReportUnqualifiedServiceImpl
     private final MesProcessTimingGuard processTimingGuard;
     private final MesReportNodeGate reportNodeGate;
     private final MesTravelerQuantityService travelerQuantities;
+    private final MesOutsourceReportInput outsource;
+    private final MesOutsourceLocalNgStore localNg;
 
     private static String searchValue(String value) {
         if (value == null || value.isBlank()) return null;
@@ -68,6 +71,25 @@ public class MesTaskReportUnqualifiedServiceImpl
     @Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
     public void saveFrozenSource(MesTaskReportUnqualifiedEntity report, MesTaskArrangeEntity arrange, ReportModeEnum mode,
                                  String originalInputJson) {
+        saveFrozenSource(report, arrange, mode, originalInputJson, null);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
+    public void saveFrozenSource(MesTaskReportUnqualifiedEntity report, MesTaskArrangeEntity arrange, ReportModeEnum mode,
+                                 String originalInputJson, String outsourceSourcesJson) {
+        saveFrozenSource(report, arrange, mode, originalInputJson, outsourceSourcesJson, null);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
+    public void saveFrozenSource(MesTaskReportUnqualifiedEntity report, MesTaskArrangeEntity arrange, ReportModeEnum mode,
+                                 String originalInputJson, String outsourceSourcesJson, Long expectedLocalReceiptId) {
+        if (expectedLocalReceiptId != null) {
+            require(localNg.installed(), "请先安装本地接续不良隔离保护");
+        }
         String factory = factoryAccess.require("write");
         require(Boolean.TRUE.equals(baseMapper.sourceReady()), "不良来源与标识保护未就绪，请先完成累计V2第286节");
         var actor = SecurityUtils.getUser();
@@ -75,10 +97,11 @@ public class MesTaskReportUnqualifiedServiceImpl
                 && Objects.equals(factory, arrange.getFactoryCode())
                 && Objects.equals(TenantContextHolder.getTenantId(), arrange.getTenantId()), "只能采集当前工厂真实新不良来源");
         // 不良也是实际生产事实：不能借NG入口跳过原节点或逐标识前序；原号恢复在调用前处理。
-        var node = reportNodeGate.validate(arrange, mode, report.getTransferCode(), false, report.getUnqualifiedNum());
+        var check = reportNodeGate.validateNg(arrange, mode, report.getTransferCode(), report.getUnqualifiedNum(),
+                outsourceSourcesJson, expectedLocalReceiptId);
         if (mode == ReportModeEnum.TRANSFER_CARD) {
-            travelerQuantities.requireAvailable(arrange, node.predecessors(), report.getTransferCode(),
-                    report.getUnqualifiedNum());
+            travelerQuantities.requireAvailable(arrange, check.nativePredecessors(), report.getTransferCode(),
+                    report.getUnqualifiedNum(), check.outsourceTravelerAvailable());
         }
         // 仅新事实读取一次物料；历史回放和查询绝不从当前主数据补单位。
         var response = materials.productionMeasure(arrange.getMatCode());
@@ -97,6 +120,9 @@ public class MesTaskReportUnqualifiedServiceImpl
         // PG timestamp保存微秒，写前明确精度，禁止提交后静默改变原证据时间。
         report.setReportTime(LocalDateTime.now().truncatedTo(ChronoUnit.MICROS));
         sourceCodec.freeze(report, arrange, response.getData(), mode);
+        var outsourcePlan = check.outsourcePlan();
+        require(outsourcePlan == null || Objects.equals(outsourcePlan.unit(), report.getReportUnit()),
+                "委外原件单位与本次不良报工基本单位不一致，请核对签收原件");
         require(save(report), "不良原来源未保存，整次上报回滚");
         var persisted = getOne(scoped(factory).eq(MesTaskReportUnqualifiedEntity::getId, report.getId()));
         require(persisted != null && Objects.equals(persisted.getSourceSnapshot(), report.getSourceSnapshot())
@@ -106,6 +132,15 @@ public class MesTaskReportUnqualifiedServiceImpl
                 && Objects.equals(persisted.getIdentificationFingerprint(), report.getIdentificationFingerprint())
                 && Objects.equals(persisted.getSourceFingerprint(), report.getSourceFingerprint()), "不良原来源必要写回读不一致");
         sourceCodec.verify(persisted);
+        if (outsourcePlan != null) {
+            // 以实际 NG 主键登记原库存出流，后续独立处置仍按原不良证据办理。
+            outsource.consume(outsourcePlan, arrange, persisted.getId(), "NG");
+        }
+        if (expectedLocalReceiptId != null) {
+            var intake = check.localSerial();
+            require(localNg.consume(arrange, persisted, intake.stockId(), IdWorker.getId(), actor.getId(), actor.getUsername()),
+                    "同件原签收实物未完整扣减，不良隔离已回滚");
+        }
     }
 
     @Override

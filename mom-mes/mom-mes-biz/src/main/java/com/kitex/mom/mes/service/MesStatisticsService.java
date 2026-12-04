@@ -26,74 +26,99 @@ public interface MesStatisticsService {
     List<MesOrderVO> getOrderList(String startTime, String endTime);
 
     /**
-     * 获取工单数量统计数据（支持时间范围）
+     * 按计划结束日期统计到期工单的当前执行状态。
      *
-     * @param timeRange 时间范围枚举
-     * @param startTime 开始时间（自定义时间范围时使用）
-     * @param endTime   结束时间（自定义时间范围时使用）
+     * @param range 规范化的本地时间范围
      * @return 工单数量统计数据列表
      */
-    List<WorkOrderStatisticsDTO> getWorkOrderStatistics(TimeRangeEnum timeRange, LocalDateTime startTime, LocalDateTime endTime);
+    List<WorkOrderStatisticsDTO> getWorkOrderStatistics(MesStatisticsRange range);
+
+    /** 兼容原按预设或自定义时刻区间的工单统计调用。 */
+    default List<WorkOrderStatisticsDTO> getWorkOrderStatistics(TimeRangeEnum timeRange, LocalDateTime startTime,
+                                                                LocalDateTime endTime) {
+        return getWorkOrderStatistics(MesStatisticsRange.from(timeRange, startTime, endTime));
+    }
 
     /**
-     * 获取工序不良率排名数据（支持时间范围）
+     * 按工序任务创建时间筛选当前累计 GOOD、NG，按节点、物料及原计量单位分别计算不良率。
+     * 报工原件与工程冻结依据不一致时，返回待核任务数。
      *
-     * @param timeRange 时间范围枚举
-     * @param startTime 开始时间（自定义时间范围时使用）
-     * @param endTime   结束时间（自定义时间范围时使用）
+     * @param range 规范化的本地时间范围
      * @param limit     返回数量限制
      * @return 工序不良率排名数据列表
      */
-    List<ProcessDefectRateDTO> getProcessDefectRateRanking(TimeRangeEnum timeRange, LocalDateTime startTime, LocalDateTime endTime, Integer limit);
+    List<ProcessDefectRateDTO> getProcessDefectRateRanking(MesStatisticsRange range, Integer limit);
+
+    /** 兼容原按预设或自定义时刻区间的工序不良率排名调用。 */
+    default List<ProcessDefectRateDTO> getProcessDefectRateRanking(TimeRangeEnum timeRange, LocalDateTime startTime,
+                                                                   LocalDateTime endTime, Integer limit) {
+        return getProcessDefectRateRanking(MesStatisticsRange.from(timeRange, startTime, endTime), limit);
+    }
 
     /**
-     * 获取出货产品数（支持时间范围）
+     * 按工序任务创建时间筛选其当前累计良品数量。
      *
-     * @param timeRange 时间范围枚举
-     * @param startTime 开始时间（自定义时间范围时使用）
-     * @param endTime   结束时间（自定义时间范围时使用）
-     * @return 出货产品数统计数据
+     * @param range 规范化的本地时间范围
+     * @return 工序累计良品数量
      */
-    Map<String, Object> getProductNum(TimeRangeEnum timeRange, LocalDateTime startTime, LocalDateTime endTime);
+    Map<String, Object> getProductNum(MesStatisticsRange range);
+
+    /** 兼容原按预设或自定义时刻区间的工序良品数调用。 */
+    default Map<String, Object> getProductNum(TimeRangeEnum timeRange, LocalDateTime startTime, LocalDateTime endTime) {
+        return getProductNum(MesStatisticsRange.from(timeRange, startTime, endTime));
+    }
 
     /**
-     * 获取生产工单数（支持时间范围）
+     * 按工单创建时间统计生产工单数。
      *
-     * @param timeRange 时间范围枚举
-     * @param startTime 开始时间（自定义时间范围时使用）
-     * @param endTime   结束时间（自定义时间范围时使用）
+     * @param range 规范化的本地时间范围
      * @return 生产工单数统计数据
      */
-    Map<String, Object> getTaskNum(TimeRangeEnum timeRange, LocalDateTime startTime, LocalDateTime endTime);
+    Map<String, Object> getTaskNum(MesStatisticsRange range);
+
+    /** 兼容原按预设或自定义时刻区间的生产工单数调用。 */
+    default Map<String, Object> getTaskNum(TimeRangeEnum timeRange, LocalDateTime startTime, LocalDateTime endTime) {
+        return getTaskNum(MesStatisticsRange.from(timeRange, startTime, endTime));
+    }
 
     /**
-     * 获取在制品数（支持时间范围）
+     * 按工序任务创建时间统计当前在制工序任务数。
      *
-     * @param timeRange 时间范围枚举
-     * @param startTime 开始时间（自定义时间范围时使用）
-     * @param endTime   结束时间（自定义时间范围时使用）
-     * @return 在制品数统计数据
+     * @param range 规范化的本地时间范围
+     * @return 在制工序任务数统计数据
      */
-    Map<String, Object> getWipNum(TimeRangeEnum timeRange, LocalDateTime startTime, LocalDateTime endTime);
+    Map<String, Object> getWipNum(MesStatisticsRange range);
+
+    /** 兼容原按预设或自定义时刻区间的在制工序任务数调用。 */
+    default Map<String, Object> getWipNum(TimeRangeEnum timeRange, LocalDateTime startTime, LocalDateTime endTime) {
+        return getWipNum(MesStatisticsRange.from(timeRange, startTime, endTime));
+    }
 
     /**
-     * 获取不良品数（支持时间范围）
+     * 按工序任务创建时间筛选其当前累计不良数量。
      *
-     * @param timeRange 时间范围枚举
-     * @param startTime 开始时间（自定义时间范围时使用）
-     * @param endTime   结束时间（自定义时间范围时使用）
+     * @param range 规范化的本地时间范围
      * @return 不良品数统计数据
      */
-    Map<String, Object> getBadNum(TimeRangeEnum timeRange, LocalDateTime startTime, LocalDateTime endTime);
+    Map<String, Object> getBadNum(MesStatisticsRange range);
+
+    /** 兼容原按预设或自定义时刻区间的不良品数调用。 */
+    default Map<String, Object> getBadNum(TimeRangeEnum timeRange, LocalDateTime startTime, LocalDateTime endTime) {
+        return getBadNum(MesStatisticsRange.from(timeRange, startTime, endTime));
+    }
 
     /**
-     * 获取工单实时进度列表（支持时间范围）
+     * 按工单创建时间筛选并返回当前进度。
      *
-     * @param timeRange 时间范围枚举
-     * @param startTime 开始时间（自定义时间范围时使用）
-     * @param endTime   结束时间（自定义时间范围时使用）
-     * @param limit     返回数量限制
+     * @param range 规范化的本地时间范围
+     * @param limit 返回数量限制，省略时返回至多十条
      * @return 工单实时进度列表
      */
-    List<MesTaskProcessVO> getTaskProgressList(TimeRangeEnum timeRange, LocalDateTime startTime, LocalDateTime endTime, Integer limit);
+    List<MesTaskProcessVO> getTaskProgressList(MesStatisticsRange range, Integer limit);
+
+    /** 兼容原按预设或自定义时刻区间的工单进度调用。 */
+    default List<MesTaskProcessVO> getTaskProgressList(TimeRangeEnum timeRange, LocalDateTime startTime,
+                                                      LocalDateTime endTime, Integer limit) {
+        return getTaskProgressList(MesStatisticsRange.from(timeRange, startTime, endTime), limit);
+    }
 }

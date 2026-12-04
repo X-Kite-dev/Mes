@@ -25,7 +25,7 @@ import org.springframework.transaction.annotation.*;
 
 import java.util.*;
 
-/** 普通MES工序接受处置；实际身份与前件核对后，原件/任务/历史/事件同事务提交。 */
+/** 工序检验放行、让步及指定实物的正式返工处置，原件、任务、历史和待发事件同事务提交。 */
 @Service
 @RequiredArgsConstructor
 public class QmsProcedureDispositionService {
@@ -40,6 +40,47 @@ public class QmsProcedureDispositionService {
 
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public boolean handleIfManaged(HandleFinishDTO command) {
+        return handle(command, false);
+    }
+
+    /** 在原任务锁下复扫已过账实物，登记正式返工明细、历史、连续质检事件和计划待发。 */
+    @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
+    public QmsReworkPieceDisposition.Detail confirmPiece(long task, long piece, String request, String canonical) {
+        access.requireWrite();
+        require(mapper.parentLocked(task, tenant(), factory()) != null, "当前工厂未找到原工序检验任务");
+        var origin = readPiece(task, piece, request);
+        require(origin != null && canonical != null && origin.canonical().equals(canonical.strip()), "请复扫已判退原件的规范码");
+        if (origin.handleId() != null) {
+            return origin;
+        }
+        var chain = journal.originals("PROCEDURE", task);
+        require(!chain.isEmpty(), "缺少原检验判定，不能登记返工");
+        var head = chain.get(chain.size() - 1);
+        var command = new HandleFinishDTO();
+        command.setId(task);
+        command.setRequestId(PIECE_REWORK_PREFIX + request);
+        command.setHandleResult("REWORK");
+        command.setHandleNum(1);
+        command.setHandleRemark(origin.reason());
+        command.setExpectedEventId(head.getId());
+        command.setExpectedFingerprint(head.getFingerprint());
+        require(handle(command, true), "原检验任务未纳入正式事件管理");
+        var saved = readPiece(task, piece, request);
+        require(saved != null && saved.handleId() != null, "未读回原件的正式处置，整笔回滚");
+        return saved;
+    }
+
+    /** 当班人员查询原申请。尚未过账返回空，已确认时同时显示当前实单和检验余量。 */
+    @Transactional(readOnly = true)
+    public QmsReworkPieceDisposition.Detail readPiece(long task, long piece, String request) {
+        access.requireRead();
+        require(task > 0 && piece > 0 && request != null
+                && request.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"), "原任务、样本或申请号无效");
+        require(mapper.pieceDispositionInstalled() && mapper.pieceDispositionReady(), "逐件正式处置尚未启用，请核对第 456 节");
+        return mapper.postedPiece(tenant(), factory(), task, piece, request);
+    }
+
+    private boolean handle(HandleFinishDTO command, boolean piece) {
         access.requireScope();
         require(command != null && command.getId() != null && command.getId() > 0, "处置任务无效");
         String request = command.getRequestId() == null ? null : command.getRequestId().strip();
@@ -51,6 +92,7 @@ public class QmsProcedureDispositionService {
                     "任务来源已变化，不能把正式处置降级到旧入口");
             return false;
         }
+        require(piece || !"REWORK".equals(command.getHandleResult()), "正式工序检验返工请从已过账的实物办理");
         access.requireWrite();
         installed();
         var old = request == null ? null : mapper.receipt(tenant(), factory(), request);
@@ -65,8 +107,9 @@ public class QmsProcedureDispositionService {
             replay(old, command);
             return true;
         }
+        require(piece || !hasPieceRequest(task.getId()), "本任务有待交接的逐件返工申请，请从已检实物核对原单");
         require(
-                mapper.linkedCases(task.getId(), tenant(), factory()) == 0,
+                piece || mapper.linkedCases(task.getId(), tenant(), factory()) == 0,
                 "已关联NCR，须使用案件的MRB执行与验证流程，不能从工序处置直接放行");
         require(
                 mapper.activeRevision(task.getId(), tenant(), factory()) == 0,
@@ -124,7 +167,7 @@ public class QmsProcedureDispositionService {
                         .setHandlePersonId(actor)
                         .setHandlePersonName(name)
                         .setHandleTime(now)
-                        .setStatus(true);
+                        .setStatus(!piece);
         record.setId(recordId);
         record.setTenantId(tenant());
         record.setFactoryCode(factory());
@@ -140,7 +183,8 @@ public class QmsProcedureDispositionService {
         history.setId(historyId);
         history.setTenantId(tenant());
         history.setFactoryCode(factory());
-        history.setCreateBy(actor.toString());
+        // 历史账号与正式原件记录的认证账号一致，处置人主键另存于明细。
+        history.setCreateBy(proof.body().path("recordedBy").textValue());
         require(mapper.insertHistory(history) == 1, "处置历史未保存，已整体回滚");
         require(
                 mapper.insert(
@@ -180,6 +224,15 @@ public class QmsProcedureDispositionService {
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public QmsProcedureDispositionBasisDTO basis(Long id) {
+        return readBasis(id, false);
+    }
+
+    /** 同一检验批可为不同不合格样本分别申请；逐件入口另按实物和报工防重。 */
+    QmsProcedureDispositionBasisDTO pieceBasis(Long id) {
+        return readBasis(id, true);
+    }
+
+    private QmsProcedureDispositionBasisDTO readBasis(Long id, boolean piece) {
         access.requireRead();
         var task = mapper.parent(id, tenant(), factory());
         require(task != null, "当前组织不存在该检验任务");
@@ -192,7 +245,7 @@ public class QmsProcedureDispositionService {
         } catch (CheckedException | IllegalArgumentException invalid) {
             return basis(task, "EVENT", false, invalid.getMessage(), head);
         }
-        return dispositionBasis(task, head);
+        return dispositionBasis(task, head, piece);
     }
 
     /**
@@ -212,7 +265,7 @@ public class QmsProcedureDispositionService {
         var head = verifiedReportHead(task);
         var source = tree(head.getPayload()).path("source");
         return new QmsProcedureDispositionBasisDTO.FromReport(request, source.path("labelType").textValue(),
-                dispositionBasis(task, head));
+                dispositionBasis(task, head, false));
     }
 
     /**
@@ -261,19 +314,31 @@ public class QmsProcedureDispositionService {
         return before;
     }
 
-    /** 数量可查与允许继续接受是两个条件，NCR 与修订沿原案件办理。 */
+    /** 第 452 节启用后，查询本厂原检验任务尚待交接的逐件申请。 */
+    private boolean hasPieceRequest(long task) {
+        if (mapper.pieceDispositionInstalled()) {
+            return mapper.unsettledPieces(tenant(), factory(), task);
+        }
+        return mapper.pieceRequestsInstalled() && mapper.pendingPieceRequest(tenant(), factory(), task);
+    }
+
+    /** 核对可处置余额及原件，批级办理还须排除正在逐件交接的任务。 */
     private QmsProcedureDispositionBasisDTO dispositionBasis(QmsInspectionProcedureTaskEntity task,
-            QmsInspectionEventEntity head) {
+            QmsInspectionEventEntity head, boolean piece) {
         String reason = null;
         if (!"UN_QUALIFIED".equals(task.getResult()) || !"UNHANDLED".equals(task.getStatus())
-                || task.getHandleNum() >= task.getNum() || !task.getHandleNum().equals(task.getUsableNum())) {
+                || task.getHandleNum() >= task.getNum() || (!task.getHandleNum().equals(task.getUsableNum())
+                        && !(mapper.pieceDispositionInstalled() && task.getHandleResult() != null
+                                && Arrays.asList(task.getHandleResult().split(",")).contains("REWORK")))) {
             reason = "当前没有可通过本入口接受的待处置量";
-        } else if (mapper.linkedCases(task.getId(), tenant(), factory()) != 0) {
+        } else if ((!piece || !mapper.pieceDispositionInstalled()) && mapper.linkedCases(task.getId(), tenant(), factory()) != 0) {
             reason = "已关联NCR，请使用案件的MRB执行与验证流程";
         } else if (mapper.activeRevision(task.getId(), tenant(), factory()) != 0) {
             reason = "修订尚在现场同步，请先恢复修订";
         } else if (mapper.activeDispositionPreparation(task.getId(), tenant(), factory()) != 0) {
             reason = "该任务有放行退回实物准备，请沿原申请办理或解除";
+        } else if (!piece && hasPieceRequest(task.getId())) {
+            reason = "本任务有待交接的逐件返工申请，请从已检实物核对原单";
         }
         return basis(task, "EVENT", reason == null, reason, head);
     }

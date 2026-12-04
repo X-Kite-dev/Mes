@@ -18,11 +18,13 @@ import com.kitex.mom.mes.enums.*;
 import com.kitex.mom.mes.event.FeedRecordSaveEvent;
 import com.kitex.mom.mes.extension.MesReportExtensionChain;
 import com.kitex.mom.mes.extension.MesReportExtensionContext;
+import com.kitex.mom.mes.mapper.MesFurnaceBatchStore;
 import com.kitex.mom.mes.mapper.MesReportReverseRequestMapper;
 import com.kitex.mom.mes.mapper.MesTaskReportMapper;
 import com.kitex.mom.mes.process.ProcessOperationFactory;
 import com.kitex.mom.mes.service.*;
 import com.kitex.mom.mes.support.MesQualityEvidenceSupport;
+import com.kitex.mom.mes.util.MesFrozenExecutionGraph;
 import com.kitex.mom.mes.util.MesWorksiteTriggerProjection;
 import lombok.AllArgsConstructor;
 import org.springframework.beans.BeanUtils;
@@ -34,6 +36,7 @@ import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -66,6 +69,9 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
     private final MesRepairProductionReleaseService repairProductionReleaseService;
     private final MesApsSourceQuantityService sourceQuantityService;
     private final MesStationPassService stationPassService;
+    private final MesPanelChildContinuation panelChildren;
+    private final MesOutsourceReportInput outsource;
+    private final MesOutsourceLocalSerialInput localSerial;
     private final MesExecutionTemplateService executionTemplateService;
     private final MesIdentifierMappingService identifierMappingService;
     private final MesIdentifierRouteReturnCoordinator routeReturnCoordinator;
@@ -76,7 +82,10 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
     private final MesExecutionTaskLock taskLock;
     private final MesIdentifierBindingService identifierBindings;
     private final MesReworkIdentifierUsageService reworkIdentifiers;
+	private final MesPieceReworkExecution pieceRework;
     private final MesTerminalExecutionGuard terminalExecutionGuard;
+	/** 同一炉批的实物先由实际出炉和本事务核验，再进入原生报工。 */
+	private final MesFurnaceBatchStore furnaceBatches;
     private final MesProductionMaterialOperationService productionMaterials;
     private final MesNgMaterialPolicyService ngMaterialPolicy;
     private final MesNgMaterialAccounting ngMaterialAccounting;
@@ -85,7 +94,65 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
     private final MesErpPostingOutboxService erpPostingOutbox;
     private final MesDeviceSamplingWindow samplingWindow;
 	private final MesPackagingExecutionService packagingExecution;
+    private final MesBatchReworkReportAuthority batchReworkReports;
 
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MesBatchReworkReportDTO.View readBatchReport(Long id, String actionId) {
+        MesTaskArrangeEntity arrange = arrangeService.observeScopedDetail(id);
+        MesTaskEntity order = batchReportOrder(arrange, false);
+        if (!MesBatchReworkPlanAuthority.owns(order)) {
+            return null;
+        }
+        MesProduceTaskEntity operation = reportOperation(arrange, false);
+        MesFrozenExecutionGraph.assertArrangement(operation, arrange);
+        return batchReworkReports.read(order, operation, arrange, actionId);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
+    public MesBatchReworkReportDTO.View reportBatch(Long id, String raw, boolean mobile) {
+        require(id != null && id > 0, "请选择有效的实际派工");
+        MesBatchReworkReportDTO.Command command = batchReworkReports.parse(raw);
+        String factory = factoryAccess.require("write");
+        // 共用原生报工的原号锁顺序，先请求号、再工单和真实派工，避免相反顺序并发等待。
+        reportCommands.lockRequests(List.of(command.actionId()));
+        MesTaskArrangeEntity observed = taskLock.arrange(id);
+        MesTaskArrangeEntity arrange = arrangeService.getOne(new LambdaQueryWrapper<MesTaskArrangeEntity>()
+                .eq(MesTaskArrangeEntity::getId, id)
+                .eq(MesTaskArrangeEntity::getTenantId, TenantContextHolder.getTenantId())
+                .eq(MesTaskArrangeEntity::getFactoryCode, factory).last("FOR UPDATE"));
+        taskLock.assertArrange(observed, arrange);
+        MesTaskEntity order = batchReportOrder(arrange, true);
+        MesProduceTaskEntity operation = reportOperation(arrange, true);
+        MesFrozenExecutionGraph.assertArrangement(operation, arrange);
+        MesReportChannelEnum channel = mobile ? MesReportChannelEnum.MOBILE : MesReportChannelEnum.STATION;
+        MesBatchReworkReportDTO.View prepared = batchReworkReports.begin(order, operation, arrange, command, channel);
+        if (prepared.state() == MesBatchReworkReportDTO.State.REPORTED) {
+            return batchReworkReports.outcome(prepared, operation, arrange);
+        }
+        MesTaskReportVO report = new MesTaskReportVO();
+        report.setArrangeCode(arrange.getCode());
+        report.setRequestId(prepared.actionId());
+        report.setWorksiteCode(arrange.getActualWorksiteCode());
+        report.setDeviceCode(arrange.getPlannedDeviceCode());
+        report.setPassNum(new BigDecimal(prepared.quantity()));
+        reportInternal(report, channel, null, true, prepared);
+        return batchReworkReports.finish(order, operation, arrange, prepared, report.getReportId());
+    }
+
+    /** 查询原实际父工单，不由客户端指定产品、组织或生产来源。 */
+    private MesTaskEntity batchReportOrder(MesTaskArrangeEntity arrange, boolean lock) {
+        var orders = taskService.list(new LambdaQueryWrapper<MesTaskEntity>()
+                .eq(MesTaskEntity::getTenantId, arrange.getTenantId())
+                .eq(MesTaskEntity::getFactoryCode, arrange.getFactoryCode())
+                .eq(MesTaskEntity::getCode, arrange.getTaskCode())
+                .last(lock ? "LIMIT 2 FOR UPDATE" : "LIMIT 2"));
+        require(orders.size() == 1, "原派工的实际工单缺失或重复");
+        return orders.get(0);
+    }
 
     /**
      * 生产报工
@@ -124,6 +191,22 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
     }
 
     private void reportInternal(MesTaskReportVO params, MesReportChannelEnum channel, MesAutoReportRuleEntity deviceRule) {
+		reportInternal(params, channel, deviceRule, false, null);
+	}
+
+	/** {@inheritDoc} */
+	@Override
+	@Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
+			rollbackFor = Exception.class)
+	public void reportInProductionTransaction(MesTaskReportVO params, MesReportChannelEnum channel) {
+		require(channel == MesReportChannelEnum.STATION || channel == MesReportChannelEnum.MOBILE,
+				"组合生产报工须沿授权的人工入口执行");
+		reportInternal(params, channel, null, true, null);
+	}
+
+	/** 原生报工流程共用；组合场景的质量判退只向 PLAN 写事务内待发原件。 */
+	private void reportInternal(MesTaskReportVO params, MesReportChannelEnum channel, MesAutoReportRuleEntity deviceRule,
+			boolean deferPlan, MesBatchReworkReportDTO.View preparedBatch) {
         boolean automatic = channel.isAutomatic();
         if (params == null || StrUtil.isBlank(params.getArrangeCode())) {
             throw new CheckedException("派工单号不能为空");
@@ -132,7 +215,10 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         prepareRequestId(params);
         // 原正文先于当前条码解析及可变门状态冻结；回放原号不再次记产、占码或扣料。
         MesReportCommandService.CapturedCommand captured = reportCommands.capture(params, channel);
-        if (captured.replayReportId() != null) return;
+        if (captured.replayReportId() != null) {
+            require(preparedBatch == null, "该原报工请求已经存在，请核对原批返工动作");
+            return;
+        }
         MesTaskArrangeEntity ownership = taskLock.arrange(params.getArrangeCode());
         MesTaskArrangeEntity arrange = arrangeService.getOne(new LambdaQueryWrapper<MesTaskArrangeEntity>()
                 .eq(MesTaskArrangeEntity::getTenantId, TenantContextHolder.getTenantId())
@@ -164,13 +250,20 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         if (Objects.isNull(task)) {
             throw new CheckedException("未找到派工任务对应的生产工单");
         }
+        batchReworkReports.requirePrepared(preparedBatch, task, arrange, channel, params.getRequestId(),
+                params.getPassNum());
 
         validateSourceEvent(params, channel, factory);
         ReportModeEnum reportMode = ReportModeEnum.fromCodes(arrange.getReportMode(), arrange.getRouteType());
+        require(preparedBatch == null || reportMode == ReportModeEnum.QUANTITY,
+                "当前派工须以原生数量模式办理批返工报工");
+		var reworkPiece = pieceRework.origin(task);
         MesReworkIdentifierUsageService.Prepared reworkIdentifier = reworkIdentifiers.prepare(
                 params, arrange, task, reportMode, "GOOD");
         MesIdentifierBindingService.Prepared binding = reworkIdentifier == null
                 ? identifierBindings.prepare(params, arrange, task, reportMode, captured) : null;
+		furnaceBatches.assertNativeReport(new MesFurnaceBatchStore.Scope(arrange.getTenantId(), factory),
+				params.getTransferCode(), params.getRequestId(), "G");
         routeReturnCoordinator.prepareExecution(params, arrange, task, reportMode);
         if (binding != null && (!MesIdentifierRouteReturnCoordinator.NORMAL.equals(params.getExecutionKind())
                 || !Integer.valueOf(1).equals(params.getIdentifierRouteVersion()))) {
@@ -178,6 +271,7 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         }
 		new MesPieceMaterialSelectionCodec().scope(params, arrange, task, binding != null || reworkIdentifier != null);
         boolean routeReturn = MesIdentifierRouteReturnCoordinator.ROUTE_RETURN.equals(params.getExecutionKind());
+        require(preparedBatch == null || !routeReturn, "批返工原实物须办理当前实际工序的报工");
         MesReportParentStateGuard.validateDispatch(arrange, routeReturn);
         MesProduceTaskEntity reportParent = requireReportParents(arrange, task, routeReturn);
         // 成功原号已在取锁前回放。原码回流重过站不形成新的成品产出。
@@ -187,8 +281,13 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
                     + params.getPassNum().stripTrailingZeros().toPlainString());
         }
         executionTemplateService.validateReport(arrange, params, channel);
-        reworkMaterialPlans.assertReady(task);
+        if (preparedBatch == null) {
+            reworkMaterialPlans.assertReady(task);
+        } else {
+            reworkMaterialPlans.assertReadyForBatchReport(task);
+        }
         prepareReportContext(params, arrange, task, reportParent, reportMode, channel);
+		pieceRework.validateReport(reworkPiece, arrange, params, reportMode, routeReturn);
         lockCorrectionPermit(params, arrange, reportMode);
         changePointHandleService.assertReportAllowed(arrange);
         andonProductionReleaseService.assertAllowed(arrange, automatic ? "设备自动报工" : "人工报工");
@@ -214,7 +313,11 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         params.setExtensionEvidenceSnapshot(reportExtensionChain.validate(extensionContext));
 
         // 人员、实际工位、工装、条码物料、重复过站和逐标识前置工序统一在报工事务内校验。
-        stationPassService.validate(params, arrange, task, reportMode, channel);
+        var sourceCheck = stationPassService.validate(params, arrange, task, reportMode, channel);
+        var panelSource = sourceCheck == null ? null : sourceCheck.firstPanelPass();
+        var outsourcePlan = sourceCheck == null ? null : sourceCheck.outsourcePlan();
+        // 实际来源扣减须先完成本地提交；重算质检数量时通过本地事件通知计划。
+        boolean deferPlanUntilCommitted = deferPlan || sourceCheck != null;
 
         MesProcessTimingGuard.Decision timing = processTimingGuard.validate(arrange, reportMode,
                 params.getTransferCode(), params.getExecutionKind(), params.getIdentifierRouteVersion(), binding,
@@ -228,7 +331,7 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         } else {
             gate = qualityGateService.checkReport(arrange.getProduceTaskCode());
             // 每次报工自然触发上一次待判数量同步，避免依赖人工进入台账点“同步”。
-            gate = qualityQuantityService.reconcileForExecution(arrange.getProduceTaskCode(), gate);
+			gate = reconcileReportQuality(arrange.getProduceTaskCode(), gate, deferPlanUntilCommitted);
         }
         if (!Boolean.TRUE.equals(gate.getAllowed())) {
             throw new CheckedException("质量门阻断报工：" + gate.getMessage());
@@ -283,6 +386,13 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         params.setMatUnit(mat.getBasicUnit());
         if (StrUtil.isBlank(params.getMatUnit()))
             throw new CheckedException("产出物料缺少基本单位，不能生成无单位报工事实");
+        require(preparedBatch == null || preparedBatch.unit().equals(params.getMatUnit()),
+                "当前产出基本单位与已批准的原判退实物单位不同，请核对工程和质量凭证");
+        if (panelSource != null && !Objects.equals(panelSource.unit(), params.getMatUnit())) {
+            throw new CheckedException("子板原库存单位与原工单报工单位不一致，请核对工程和接收工单");
+        }
+        require(outsourcePlan == null || Objects.equals(outsourcePlan.unit(), params.getMatUnit()),
+                "委外原件单位与本次良品报工基本单位不一致，请核对签收原件");
 
         // 当前的派工任务
         params.setTaskArrange(arrange);
@@ -297,12 +407,22 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         identifierBindings.stampReport(binding, report);
         require(this.save(report), "GOOD报工主记录必要写失败，整次报工回滚");
         verifySavedReport(report);
+        if (outsourcePlan != null) {
+            // 先以刚保存的本次 GOOD 扣原签收库存，再执行包装、材料耗用及后继产出。
+            outsource.consume(outsourcePlan, arrange, report.getId(), "GOOD");
+        }
+        if (sourceCheck != null) {
+            localSerial.consume(sourceCheck.localSerial(), arrange, report.getId(), "GOOD");
+        }
         processOperationFactory.persistAssociations(reportMode.getCode(), params, reportResult);
         consumeCorrectionPermit(params, report);
         identifierMappingService.recordSuccessfulUse(report, params);
         reportExtensionChain.afterPersist(extensionContext, report);
         if (!routeReturn) {
+            panelChildren.consume(panelSource, report);
+			pieceRework.bindReplacement(reworkPiece, arrange, report);
             processOperationFactory.applyInventory(reportMode.getCode(), params);
+			pieceRework.post(reworkPiece, task, report);
         }
         // 保存操作记录
         MesTaskReportRecordEntity record = new MesTaskReportRecordEntity();
@@ -338,8 +458,10 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         // 成功过站履历必须和报工、物料消耗、产出及数量回写原子提交。
         stationPassService.recordAccepted(params, arrange, task, reportMode, report);
         routeReturnCoordinator.completeIfResume(params, arrange, report);
-        // ERP不可用不能回滚已提交报工；同一本地事务只写MES Outbox，网络转交由后台工作器完成。
-        if (!routeReturn) erpPostingOutbox.captureCompletion(task, report);
+        // 原批返工当前只生成待复检库存，独立复检前没有可发送给 ERP 的完工数量。
+        if (!routeReturn && preparedBatch == null) {
+            erpPostingOutbox.captureCompletion(task, report);
+        }
         // 过站成功后登记原命令回执，与标识绑定、质量分配在同一事务提交。
         reportCommands.accept(captured, report);
         // 动态实例、节点操作、成功回执仍在同一本地事务；任一步失败全部回滚。
@@ -348,10 +470,16 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         if (hasPriorDispositionForPendingOutput(report, gate)) {
             // 原报工、库存出生和命令回执已登记。沿同一工单锁按工序剩余额度分配，
             // 使先到的质检结果也能用于本笔产出；历史已分配量由质量台账扣除。
-            qualityQuantityService.reconcileForExecution(arrange.getProduceTaskCode(), gate);
+			reconcileReportQuality(arrange.getProduceTaskCode(), gate, deferPlanUntilCommitted);
         }
         params.setReportId(report.getId());
     }
+
+	/** 保留原质量结果分配过程，组合报工在提交后独立通知计划。 */
+	private MesQualityGateDecision reconcileReportQuality(String operation, MesQualityGateDecision gate, boolean deferPlan) {
+		return deferPlan ? qualityQuantityService.reconcileForCombinedReport(operation, gate)
+				: qualityQuantityService.reconcileForExecution(operation, gate);
+	}
 
     /**
      * 本笔产出以待判状态入账，且质量门已有累计可用量或处置量时才需要再次分配。
@@ -427,17 +555,28 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
                                                        MesReportChannelEnum channel) {
         return MesReportExtensionContext.builder()
                 .requestId(params.getRequestId()).factoryCode(arrange.getFactoryCode())
-                .taskCode(task.getCode()).arrangeCode(arrange.getCode())
+                .taskCode(task.getCode()).arrangeId(arrange.getId()).arrangeCode(arrange.getCode())
                 .produceTaskCode(arrange.getProduceTaskCode()).materialCode(arrange.getMatCode())
                 .routeCode(arrange.getRouteCode()).worksiteCode(params.getWorksiteCode())
                 .deviceCode(params.getDeviceCode()).canonicalIdentifier(params.getTransferCode())
                 .submittedIdentifier(params.getSubmittedIdentifier()).identifierType(params.getIdentifierType())
-                .quantity(params.getPassNum()).reportMode(mode).channel(channel).build();
+                .quantity(params.getPassNum()).reportMode(mode).channel(channel)
+                .executionKind(params.getExecutionKind())
+                .assemblySlotsConfigured(MesAssemblySlotEngineering.configured(arrange))
+                .manualMaterialSelection(params.getMaterialSelectionJson() != null).build();
     }
 
     private void prepareRequestId(MesTaskReportVO params) {
+		requireOutsourceRequest(params.getRequestId(), params.getOutsourceSourcesJson());
         params.setRequestId(normalizeRequestId(params.getRequestId()));
     }
+
+	/** 库存扣减必须可以由终端沿自己保存的原号安全重试。 */
+	private static void requireOutsourceRequest(String requestId, String sourcesJson) {
+		if (sourcesJson != null && StrUtil.isBlank(requestId)) {
+			throw new CheckedException("委外到件报工必须保留终端生成的原请求号");
+		}
+	}
 
 	/**
 	 * 已成功原号由永久回执直接返回。新命令仅能使用尚未记产的原事件，冲销也不释放原事件号。
@@ -627,16 +766,20 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
      */
     private MesProduceTaskEntity requireReportParents(MesTaskArrangeEntity arrange, MesTaskEntity task,
                                                       boolean approvedReturn) {
-        // 质量来源以实际任务单号识别；同厂重复单号必须先治理，不能按根工单挑一条绕过歧义。
+        MesProduceTaskEntity parent = reportOperation(arrange, true);
+        MesReportParentStateGuard.validate(arrange, task, parent, approvedReturn);
+        return parent;
+    }
+
+    /** 质量来源以实际任务单号唯一识别；查询和报工写入须使用同一原冻结工序。 */
+    private MesProduceTaskEntity reportOperation(MesTaskArrangeEntity arrange, boolean lock) {
         var parents = produceTaskService.list(new LambdaQueryWrapper<MesProduceTaskEntity>()
                 .eq(MesProduceTaskEntity::getTenantId, arrange.getTenantId())
                 .eq(MesProduceTaskEntity::getFactoryCode, arrange.getFactoryCode())
                 .eq(MesProduceTaskEntity::getCode, arrange.getProduceTaskCode())
-                .last("LIMIT 2 FOR UPDATE"));
+                .last(lock ? "LIMIT 2 FOR UPDATE" : "LIMIT 2"));
         require(parents != null && parents.size() == 1, "报工工序任务单号缺失或重复，请先治理实际父工序");
-        MesProduceTaskEntity parent = parents.get(0);
-        MesReportParentStateGuard.validate(arrange, task, parent, approvedReturn);
-        return parent;
+        return parents.get(0);
     }
 
     private void updateArrangeCompletedQuantity(MesTaskArrangeEntity arrange, BigDecimal reportNum,
@@ -728,8 +871,8 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
     /**
      * 生产报工-不合格品上报
      *
-     * <p>在原生产事务冻结实际不良计量并核必要写；不产生库存或质量放行。
-     * 只有显式FEED才登记本次尚未记账的实际投料耗用，声明不自动二次扣料。
+     * <p>在原生产事务冻结实际不良计量并核必要写。后继委外不良同事务扣减本人所选的签收原件，
+     * 后续隔离及质量处置仍沿实际不良报告。只有显式FEED才登记本次尚未记账的实际投料耗用。
      * 成功原号可独立恢复，不重新读取当前计量主数据或再次累加数量。</p>
      *
      * @param params 原请求号、不良项、原数量及派工/标识；其他归属由真实派工确定
@@ -737,6 +880,29 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
     @Override
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public void unqualified(MesTaskReportUnqualifiedVO params) {
+		postUnqualified(params, false, null);
+	}
+
+	/** {@inheritDoc} */
+	@Override
+	@Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
+			rollbackFor = Exception.class)
+	public void unqualifiedInProductionTransaction(MesTaskReportUnqualifiedVO params) {
+		postUnqualified(params, true, null);
+	}
+
+	/** {@inheritDoc} */
+	@Override
+	@Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
+			rollbackFor = Exception.class)
+	public void unqualifiedInProductionTransaction(MesTaskReportUnqualifiedVO params, long expectedLocalReceiptId) {
+		require(expectedLocalReceiptId > 0 && params != null && params.getOutsourceSourcesJson() == null,
+				"本地接续不良须指定唯一实际签收，不可合并直接委外份额");
+		postUnqualified(params, true, expectedLocalReceiptId);
+	}
+
+	/** 原不良单和耗用共用一条链路，组合提交时对应计划通知只在本地事务落原件。 */
+	private void postUnqualified(MesTaskReportUnqualifiedVO params, boolean deferredPlan, Long expectedLocalReceiptId) {
         if (params == null || StrUtil.isBlank(params.getArrangeCode())) {
             throw new CheckedException("派工单号不能为空");
         }
@@ -748,9 +914,13 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         }
         String factory = factoryAccess.require("write");
         params.setMaterialAccountingMode(ngMaterialAccounting.mode(params.getMaterialAccountingMode()));
+		requireOutsourceRequest(params.getRequestId(), params.getOutsourceSourcesJson());
         params.setRequestId(normalizeRequestId(params.getRequestId()));
         // 原成功恢复先于当前生产状态/模板门；不能因已经完工或MDM变更而重新记产。
         if (replayUnqualifiedReport(params, factory)) return;
+		if (params.getOutsourceSourcesJson() != null && !deferredPlan) {
+			throw new CheckedException("委外到件不良请从生产不良隔离入口办理，按实际工位核对执行人和原件");
+		}
         MesTaskArrangeEntity ownership = taskLock.arrange(params.getArrangeCode());
         MesTaskArrangeEntity arrange = arrangeService.getOne(new LambdaQueryWrapper<MesTaskArrangeEntity>()
                 .eq(MesTaskArrangeEntity::getTenantId, TenantContextHolder.getTenantId())
@@ -784,7 +954,9 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         if (task == null) {
             throw new CheckedException("未找到派工任务对应的生产工单");
         }
+        require(!MesBatchReworkPlanAuthority.owns(task), "该批返工原实物须沿专用报工形成待复检产出");
         requireReportParents(arrange, task, false);
+		pieceRework.requireReinspectionPath(task);
         // 五对象模式均复用同一静态解析器，包括可选批次码；保留params原始正文用于原号与时间例外。
         // 新NG的规范码用于全部生产事实，原始输入及实际映射单独留证；动态节点已在上方明确拒绝。
         String originalIdentifier = MesNgIdentificationCodec.original(params.getTransferCode());
@@ -813,6 +985,8 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
             }
             identifierBindings.prepare(identifierInput, arrange, task, reportMode, null);
         }
+		furnaceBatches.assertNativeReport(new MesFurnaceBatchStore.Scope(arrange.getTenantId(), factory),
+				identifierInput.getTransferCode(), params.getRequestId(), "N");
         MomUser currentUser = SecurityUtils.getUser();
         // 保存不合格品上报信息
         MesTaskReportUnqualifiedEntity unqualified = new MesTaskReportUnqualifiedEntity();
@@ -835,7 +1009,8 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         unqualified.setWorkerName(currentUser.getName());
         unqualified.setFactoryCode(arrange.getFactoryCode());
         unqualifiedService.saveFrozenSource(unqualified, arrange, reportMode,
-                com.kitex.mom.mdm.support.MdmProcessTimingPolicy.encodeEvidence(params));
+                com.kitex.mom.mdm.support.MdmProcessTimingPolicy.encodeEvidence(params),
+                params.getOutsourceSourcesJson(), expectedLocalReceiptId);
 
         // 真实NG和耗用仍在同一原生产事务，没有历史补建或假GOOD报告。
         if ("FEED".equals(params.getMaterialAccountingMode())) {
@@ -886,11 +1061,18 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
         }
 
         if (task.getPlanNo() != null || task.getApsBatchNo() != null) {
-            sourceQuantityService.record(task, "UNQUALIFIED-REPORT:" + unqualified.getRequestId(),
-                    MesSourceQuantityKind.UNQUALIFIED_REPORT, unqualified.getUnqualifiedNum(),
-                    String.valueOf(unqualified.getId()),
-                    "MES工单【" + task.getCode() + "】派工单【" + arrange.getCode() + "】直接上报不合格【"
-                            + unqualified.getUnqualifiedNum() + "】，不良类型【" + unqualified.getType() + "】");
+			String request = "UNQUALIFIED-REPORT:" + unqualified.getRequestId();
+			String reference = unqualified.getId().toString();
+			String description = "MES工单【" + task.getCode() + "】派工单【" + arrange.getCode() + "】直接上报不合格【"
+					+ unqualified.getUnqualifiedNum() + "】，不良类型【" + unqualified.getType() + "】";
+			if (deferredPlan || params.getOutsourceSourcesJson() != null) {
+				sourceQuantityService.recordDeferred(task, request, MesSourceQuantityKind.UNQUALIFIED_REPORT,
+						unqualified.getUnqualifiedNum(), reference, description);
+			}
+			else {
+				sourceQuantityService.record(task, request, MesSourceQuantityKind.UNQUALIFIED_REPORT,
+						unqualified.getUnqualifiedNum(), reference, description);
+			}
         }
 
         erpPostingOutbox.captureScrap(task, unqualified);
@@ -920,6 +1102,7 @@ public class MesTaskReportServiceImpl extends ServiceImpl<MesTaskReportMapper, M
             if (!Objects.equals(originalMode, params.getMaterialAccountingMode())) {
                 throw new CheckedException("原不良请求的耗料选择不同；禁止给旧声明补耗料或另号重投");
             }
+            outsource.verifyNgReplay(existing, params.getOutsourceSourcesJson());
             return true;
         }
         throw new CheckedException("原不良请求已登记，身份或业务内容不匹配；请核查原号，禁止另号重投");

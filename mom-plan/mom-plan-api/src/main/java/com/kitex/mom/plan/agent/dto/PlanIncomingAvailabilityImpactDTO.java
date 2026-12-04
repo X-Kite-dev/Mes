@@ -88,9 +88,10 @@ public final class PlanIncomingAvailabilityImpactDTO {
      * @param grossDemandNum 毛需求量
      * @param allocatedNum 本轮 MRP 已分配库存量
      * @param remainingDemandNum 原行剩余需求量
+     * @param materialEvidenceGap 原需求行剩余量、替代批准或预留待核原因
      */
     public record MaterialBalance(String mrpId, boolean receiptMaterial, String materialCode,
                                   String materialName, String materialUnit, String warehouseCode,
-                                  String grossDemandNum, String allocatedNum, String remainingDemandNum) {
+                                  String grossDemandNum, String allocatedNum, String remainingDemandNum, String materialEvidenceGap) {
     }
 }

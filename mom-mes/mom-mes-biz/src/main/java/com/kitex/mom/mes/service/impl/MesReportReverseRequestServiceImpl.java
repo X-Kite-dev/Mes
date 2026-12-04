@@ -13,11 +13,13 @@ import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.mes.dto.MesReportReverseRequestDTO;
 import com.kitex.mom.mes.dto.MesTaskReportReverseVO;
 import com.kitex.mom.mes.entity.*;
+import com.kitex.mom.mes.enums.MesTaskStatusEnum;
 import com.kitex.mom.mes.enums.QualityQuantityStatusEnum;
 import com.kitex.mom.mes.enums.ReportModeEnum;
 import com.kitex.mom.mes.enums.ReportStatusEnum;
 import com.kitex.mom.mes.mapper.*;
 import com.kitex.mom.mes.service.*;
+import com.kitex.mom.mes.support.MesQualityEvidenceSupport;
 import com.kitex.mom.mes.util.MesFrozenExecutionGraph;
 import com.kitex.mom.mes.util.MesReportReverseNodeEvidence;
 import lombok.RequiredArgsConstructor;
@@ -35,8 +37,8 @@ import java.util.*;
 /**
  * 报工冲销的申请、事实冻结、异岗复核和原子执行。
  *
- * <p>当前版本只自动处理未进入QMS数量判定、未形成下游工序或入库事实的报工。
- * 已质量判定、质量隔离、在途或下游已执行的情形故障关闭，不伪造跨域逆向。</p>
+ * <p>处理未进入质量判定的报工、符合条件的含检核减和完工前逐件返工退回。
+ * 涉及已应用的质量结果、在途或下游事实时，须有各自的逆向依据。</p>
  */
 @Service
 @RequiredArgsConstructor
@@ -67,6 +69,11 @@ public class MesReportReverseRequestServiceImpl
     private final MesIdentifierBindingGroupService bindingGroups;
     private final MesIdentifierBindingService identifierBindings;
     private final MesIdentifierBindingInverseCoordinator bindingInverse;
+    private final MesOutsourceReportInput outsource;
+    private final MesOutsourceLocalSerialInput localSerial;
+	private final MesWipSignedReturnService signedReturns;
+	private final MesPieceReworkReturnService pieceReturns;
+	private final MesPieceReworkPlanInverse piecePlanInverse;
 
     @Override
     @Transactional(readOnly = true)
@@ -121,13 +128,105 @@ public class MesReportReverseRequestServiceImpl
                         .eq(MesReportReverseOperationEntity::getReverseRequestId, request.getId())
                         .orderByAsc(MesReportReverseOperationEntity::getId));
         List<MesReportReverseScopeEntity> scopes = scopes(request.getId());
+        var recall = "SUBMITTED".equals(request.getStatus())
+                ? pieceReturns.recallIntent(request.getTenantId(), factory, request.getId()) : null;
+        var viewer = SecurityUtils.getUser();
+        MesReportReverseRequestDTO.PendingRecallReview pendingRecall = null;
+        if (recall != null && viewer != null && Objects.equals(recall.actorId(), viewer.getId())
+                && Objects.equals(recall.actorAccount(), viewer.getUsername())) {
+            pendingRecall = new MesReportReverseRequestDTO.PendingRecallReview(recall.requestId(), recall.reason());
+        }
         return new MesReportReverseRequestDTO.Detail().setRequest(request)
                 .setEvidenceVersion(originalVersion)
                 .setFrozenNodeScopes(MesReportReverseNodeEvidence.frozenScopes(request))
                 .setReturnAllocations(inspectedCorrection.allocations(request))
-                .setCurrentEvidence(currentEvidence).setOperations(operations).setScopes(scopes);
+                .setCurrentEvidence(currentEvidence).setPendingRecallReview(pendingRecall)
+                .setOperations(operations).setScopes(scopes);
     }
 
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    @PreAuthorize("@pms.hasPermission('mesTaskReportReverse:review')")
+    public MesReportReverseRequestDTO.RecallExecution preparePieceRecall(MesReportReverseRequestDTO.ReviewCommand command) {
+        if (command == null || !Boolean.TRUE.equals(command.getApproved()) || !pieceReturns.recallWorksiteReady()) {
+            return null;
+        }
+        validateReview(command);
+        String factory = factoryAccess.require("write");
+        MomUser user = actor();
+        String operation = command.getOperationRequestId().trim();
+        String observed = StrUtil.blankToDefault(StrUtil.trim(command.getObservedIdentifier()), null);
+        baseMapper.lockKey("COMMAND:" + operation);
+        MesReportReverseRequestEntity owner = request(command.getRequestId(), factory, false);
+        if (!"SUBMITTED".equals(owner.getStatus()) || !"SINGLE".equals(owner.getCorrectionMode())) {
+            return null;
+        }
+        bindingGroups.lockDispatchTask(owner.getTaskCode());
+        MesReportReverseRequestEntity approval = request(owner.getId(), factory, true);
+        taskLock.assertTaskCode(owner.getTaskCode(), approval.getTaskCode());
+        if (!"SUBMITTED".equals(approval.getStatus())) {
+            return null;
+        }
+        var recall = pieceReturns.recallIntent(approval.getTenantId(), factory, approval.getId());
+        if (recall == null && !pieceReturns.recallCandidate(taskLock.report(approval.getReportId()))) {
+            return null;
+        }
+        require(operationMapper.selectCount(new LambdaQueryWrapper<MesReportReverseOperationEntity>()
+                .eq(MesReportReverseOperationEntity::getRequestId, operation)) == 0,
+                "该复核原号已由其他操作使用，请核对原申请");
+        require(!Objects.equals(approval.getApplicantId(), user.getId())
+                && !Objects.equals(approval.getApplicantCode(), user.getUsername()), "冲销申请人不能审批自己的申请");
+        require(Objects.equals(approval.getEvidenceFingerprint(), command.getExpectedEvidenceFingerprint().trim()),
+                "审批依据与申请冻结事实不一致");
+        if (recall == null) {
+            CorrectionEvidence current = correctionEvidence(approval.getReportId(), factory, true,
+                    approval.getCorrectionMode(), MesReportReverseNodeEvidence.originalVersion(approval));
+            require(current.blockers().isEmpty() && scopeMatches(approval, current)
+                            && Objects.equals(current.fingerprint(), approval.getEvidenceFingerprint()),
+                    "完工撤回的实物、库存或下游条件已经变化，请核对原报工");
+        }
+        return pieceReturns.freezeRecall(approval, operation, user.getId(), user.getUsername(),
+                reviewFingerprint(command, user, observed), observed, command.getReason().trim());
+    }
+
+    /** 只有原 QMS 能确定撤回从未受理时，释放原审批范围。 */
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    @PreAuthorize("@pms.hasPermission('mesTaskReportReverse:review')")
+    public MesReportReverseRequestEntity settlePieceRecallRefusal(MesReportReverseRequestDTO.ReviewCommand command) {
+        if (!pieceReturns.recallWorksiteReady()) {
+            return null;
+        }
+        validateReview(command);
+        String factory = factoryAccess.require("write");
+        MomUser user = actor();
+        String operation = command.getOperationRequestId().trim();
+        String observed = StrUtil.blankToDefault(StrUtil.trim(command.getObservedIdentifier()), null);
+        String fingerprint = reviewFingerprint(command, user, observed);
+        baseMapper.lockKey("COMMAND:" + operation);
+        MesReportReverseRequestEntity owner = request(command.getRequestId(), factory, false);
+        bindingGroups.lockDispatchTask(owner.getTaskCode());
+        MesReportReverseRequestEntity approval = request(owner.getId(), factory, true);
+        taskLock.assertTaskCode(owner.getTaskCode(), approval.getTaskCode());
+        if (!"SUBMITTED".equals(approval.getStatus()) || !Boolean.TRUE.equals(command.getApproved())) {
+            return null;
+        }
+        String phase = pieceReturns.refuseRecall(approval, operation, user.getId(), user.getUsername(), fingerprint);
+        if (phase == null) {
+            return null;
+        }
+        LocalDateTime now = LocalDateTime.now();
+        fillReview(approval, false, command, fingerprint, user, now);
+        approval.setStatus("STALE").setHandledTime(now)
+                .setResultMessage("QMS 原复检已办理，逐件完工撤回未生效");
+        require(updateById(approval), "原撤回失效回执保存失败");
+        deactivateScopes(approval.getId());
+        saveOperation(approval, operation, fingerprint, "MARK_STALE", "SUBMITTED", "STALE",
+                approval.getResultMessage(), user, now);
+        return approval;
+    }
+
+    /** 在两个域提交后沿原审批定案。前序未确认的情况由持久授权保护。 */
     @Override
     @Transactional(rollbackFor = Exception.class)
     public MesReportReverseRequestEntity submit(MesReportReverseRequestDTO.SubmitCommand command) {
@@ -219,8 +318,8 @@ public class MesReportReverseRequestServiceImpl
         validateReview(command);
         MomUser user = actor();
         String commandId = command.getOperationRequestId().trim();
-        String commandFingerprint = hash(Arrays.asList(command.getRequestId(), command.getApproved(),
-                command.getExpectedEvidenceFingerprint().trim(), command.getReason().trim(), user.getUsername()));
+		String observed = StrUtil.blankToDefault(StrUtil.trim(command.getObservedIdentifier()), null);
+        String commandFingerprint = reviewFingerprint(command, user, observed);
         baseMapper.lockKey("COMMAND:" + commandId);
         MesReportReverseOperationEntity replay = operationMapper.selectOne(
                 new LambdaQueryWrapper<MesReportReverseOperationEntity>()
@@ -238,6 +337,21 @@ public class MesReportReverseRequestServiceImpl
                 "冲销申请人不能审批自己的申请");
         require(Objects.equals(request.getEvidenceFingerprint(), command.getExpectedEvidenceFingerprint().trim()),
                 "审批依据与申请冻结事实不一致");
+
+        // 完工撤回沿冻结原号恢复。先核实 PLAN 已冲减，本地冲减与实物退回沿后续原事务共同提交。
+        var recall = pieceReturns.recallIntent(request.getTenantId(), factory, request.getId());
+        if (recall != null) {
+            require(Boolean.TRUE.equals(command.getApproved())
+                            && Objects.equals(recall.requestId(), commandId)
+                            && Objects.equals(recall.operationFingerprint(), commandFingerprint)
+                            && Objects.equals(recall.actorId(), user.getId())
+                            && Objects.equals(recall.actorAccount(), user.getUsername())
+                            && Objects.equals(recall.canonical(), observed)
+                            && Objects.equals(recall.reason(), command.getReason().trim()),
+                    "该件已有异岗撤回批准，请由原复核人、原操作号和同一实物依据接续");
+            MesTaskReportEntity original = taskLock.report(request.getReportId());
+            piecePlanInverse.apply(original, request.getId(), recall.requestId());
+        }
 
         LocalDateTime now = LocalDateTime.now();
         if (!Boolean.TRUE.equals(command.getApproved())) {
@@ -268,6 +382,10 @@ public class MesReportReverseRequestServiceImpl
         }
         if (!approvalBlockers.isEmpty() || !Objects.equals(current.fingerprint(), request.getEvidenceFingerprint())
                 || !scopeMatches(request, current)) {
+            if (recall != null) {
+                throw new CheckedException("完工撤回期间原报工或下游依据变化，请沿原号核对："
+                        + (approvalBlockers.isEmpty() ? "冻结范围或指纹不一致" : String.join("；", approvalBlockers)));
+            }
             fillReview(request, false, command, commandFingerprint, user, now);
             request.setStatus("STALE").setHandledTime(now)
                     .setResultMessage("批准前事实已变化：" + (approvalBlockers.isEmpty()
@@ -278,6 +396,11 @@ public class MesReportReverseRequestServiceImpl
                     request.getResultMessage(), user, now);
             return request;
         }
+
+		var returnedPiece = current.anchor().pieceRework();
+		if (returnedPiece != null) {
+			require(Objects.equals(returnedPiece.canonical(), observed), "请复扫实际退回原件的规范码");
+		}
 
         Map<Long, MesReportReverseScopeEntity> frozenScopes = scopes(request.getId()).stream()
                 .collect(java.util.stream.Collectors.toMap(MesReportReverseScopeEntity::getReportId,
@@ -319,6 +442,7 @@ public class MesReportReverseRequestServiceImpl
                     reverseCommand.setReason(command.getReason().trim());
                     reverseCommand.setReverseRequestBusinessId(request.getId());
                     reverseCommand.setEvidenceFingerprint(request.getEvidenceFingerprint());
+					reverseCommand.setObservedIdentifier(observed);
                     reverseService.reverse(reverseCommand);
                     MesTaskReportEntity reversed = reportService.getById(step.report().getId());
                     require(reversed != null && ReportStatusEnum.REVERSED.name().equals(reversed.getStatus())
@@ -332,13 +456,19 @@ public class MesReportReverseRequestServiceImpl
         }
         MesTaskEntity taskAfter = taskService.getById(taskBefore.getId());
         require(taskAfter != null, "冲销后的生产工单事实不可读取");
-        MesPlanCompletionReopenOutboxEntity completionEvent = completionReopenEventService.enqueue(
-                taskBefore, taskAfter, request.getId());
+        MesPlanCompletionReopenOutboxEntity completionEvent = recall == null
+                ? completionReopenEventService.enqueue(taskBefore, taskAfter, request.getId()) : null;
         fillReview(request, true, command, commandFingerprint, user, now);
         Map<String, Object> resultSnapshot = new LinkedHashMap<>();
         resultSnapshot.put("correctionMode", current.mode());
         resultSnapshot.put("reportCount", current.steps().size());
         resultSnapshot.put("reports", reversedResults);
+		if (returnedPiece != null) {
+			resultSnapshot.put("pieceRework", MesPieceReworkReturnService.view(returnedPiece));
+		}
+        if (recall != null) {
+            resultSnapshot.put("pieceReworkRecallRequestId", recall.requestId());
+        }
         if (completionEvent != null) {
             resultSnapshot.put("planCompletionReopenEventId", completionEvent.getEventId());
             resultSnapshot.put("planCompletionReopenOutboxId", completionEvent.getId());
@@ -438,7 +568,8 @@ public class MesReportReverseRequestServiceImpl
                 .eq(MesTaskReportEntity::getFactoryCode, factory).last(lock ? "FOR UPDATE" : ""), false);
         require(report != null, "当前租户和工厂下不存在该报工记录");
         // 只按本次已锁定的原件和派工认定模式，旧申请复核仍沿原办理方式。
-        inspectPartial = inspectPartial && MesInspectedCorrection.pending(report)
+        boolean outsourceUse = outsource.hasGoodUse(report) || localSerial.hasGoodUse(report);
+        inspectPartial = inspectPartial && !outsourceUse && MesInspectedCorrection.pending(report)
                 && quantityMode(report, factory);
         MesIdentifierBindingInverseCoordinator.Evidence dynamic = bindingInverse.evidence(report, lock);
         if (dynamic == null) identifierBindings.assertLegacyCorrectionAllowed(report);
@@ -446,6 +577,8 @@ public class MesReportReverseRequestServiceImpl
                 .eq(MesTaskEntity::getCode, report.getTaskCode()).eq(MesTaskEntity::getTenantId, tenantId)
                 .eq(MesTaskEntity::getFactoryCode, factory).last(lock ? "FOR UPDATE" : ""), false);
         require(task != null, "原报工对应的生产工单不存在");
+		var piece = "REWORK".equals(task.getResourceType()) ? pieceReturns.approvalContext(report) : null;
+        String batchReworkBlocker = !lock && piece == null ? batchReworkBlocker(report, task) : null;
         List<MesTaskInWmsReceiptDetailEntity> inboundDetails =
                 inboundAllocationService.activeByTask(report.getTaskCode(), factory, lock);
         List<MesWarehouseLiveStockEntity> stocks = liveStockService.list(
@@ -469,6 +602,10 @@ public class MesReportReverseRequestServiceImpl
                 .last(lock ? "LIMIT 1001 FOR UPDATE" : "LIMIT 1001"));
         List<String> blockers = new ArrayList<>();
         if (dynamic != null) blockers.addAll(dynamic.blockers());
+		if (outsourceUse && ReportStatusEnum.EFFECTIVE.name().equals(report.getStatus())
+				&& signedReturns.returnPending(report)) {
+			blockers.add("该件仍需从最后实收工位原路签回，确认实物处在原发出库位后再冲销本工序");
+		}
         if (consumes.size() <= 1000) {
             addFeedSourceBlocker(report, consumes, blockers);
         }
@@ -496,8 +633,14 @@ public class MesReportReverseRequestServiceImpl
         if (MesIdentifierRouteReturnCoordinator.ROUTE_RETURN.equals(report.getExecutionKind())) {
             blockers.add("该记录属于已批准的逐标识路线版本，不能脱离整段路线单独冲销；需重新申请下一路线版本复核执行");
         }
-        if (!inspectPartial && !QualityQuantityStatusEnum.NOT_REQUIRED.name().equals(report.getQualityQuantityStatus())) {
-            blockers.add("该报工已进入质量数量判定，须先完成QMS判定逆向，不能直接冲销");
+		if (piece != null && piece.blocker() != null) {
+			blockers.add(piece.blocker());
+		}
+        if (piece == null && !inspectPartial
+                && !QualityQuantityStatusEnum.NOT_REQUIRED.name().equals(report.getQualityQuantityStatus())) {
+            blockers.add(batchReworkBlocker == null
+                    ? "该报工已进入质量数量判定，须先完成QMS判定逆向，不能直接冲销"
+                    : batchReworkBlocker);
         }
         if (!inspectPartial && qualityStockProofMapper.selectCount(new LambdaQueryWrapper<MesQualityStockProofEntity>()
                 .eq(MesQualityStockProofEntity::getSourceReportId, reportId)) > 0) {
@@ -559,8 +702,66 @@ public class MesReportReverseRequestServiceImpl
                 item.getOperationRequestId())).toList());
         // 仅真实动态分支扩展取证。旧NONE JSON和摘要字节不变，不能追加空字段使待审申请失效。
         if (dynamic != null) facts.put("identifierBindingReverse", dynamic.facts());
+		if (piece != null) {
+			facts.put("pieceReworkReturn", MesPieceReworkReturnService.view(piece));
+		}
         String json = JSONUtil.toJsonStr(facts);
-        return new EvidenceSnapshot(report, blockers, hash(json), json, dynamic, wraps, task, inspectPartial);
+        return new EvidenceSnapshot(report, blockers, hash(json), json, dynamic, wraps, task, inspectPartial, piece,
+                outsourceUse, batchReworkBlocker);
+    }
+
+    /** 只用原报工冻结模式和实际返工工单解释阻断，完工回传结果未确认时不能推定 QMS 未收件。 */
+    private static String batchReworkBlocker(MesTaskReportEntity report, MesTaskEntity task) {
+        String mode = report.getReportMode();
+        String quality = report.getQualityQuantityStatus();
+        if (!"REWORK".equals(task.getResourceType())
+                || !("QUANTITY".equals(mode) || "TRANSFER_CARD".equals(mode) || "PACKAGE_QUANTITY".equals(mode))
+                || !List.of("PENDING", "PARTIAL", "RELEASED", "REJECTED").contains(Objects.toString(quality, ""))) {
+            return null;
+        }
+        String callback = task.getReworkCallbackStatus();
+        Long inspection = task.getReinspectionTaskId();
+        boolean finished = MesTaskStatusEnum.FINISH.name().equals(task.getStatus());
+        String progress = "原返工工单的完工回传状态待核对";
+        if (finished && "SUCCEEDED".equals(callback) && inspection != null && inspection > 0) {
+            progress = switch (Objects.toString(task.getReinspectionStatus(), "")) {
+                case "WAIT" -> "MES 已确认 QMS 复检任务，等待结论同步";
+                case "PARTIAL" -> "MES 已确认 QMS 复检任务，部分复检数量已同步";
+                case "RELEASED", "REJECTED" -> "MES 已确认 QMS 复检任务，复检数量已同步";
+                default -> "MES 已确认 QMS 复检任务，结论同步状态待核对";
+            };
+        } else if (finished && "FAILED".equals(callback)) {
+            progress = "完工回传结果未确认，有权限的岗位可沿原返工工单恢复回传";
+        } else if (inspection == null && (callback == null || "PENDING".equals(callback))) {
+            if (finished) {
+                progress = "原返工工单已完工，MES 尚未确认 QMS 复检回执";
+            } else if (MesTaskStatusEnum.PRODUCT.name().equals(task.getStatus()) && "PENDING".equals(quality)) {
+                progress = "原返工工单尚未完工，返工产出待复检";
+            }
+        }
+        return "当前未开通批量返工的实物退回。" + progress + "。请从原返工工单核对";
+    }
+
+    /** 核对报工初始空清单或该工单实际同步的返工复检。普通报检与不完整原件仍沿原取证规则。 */
+    private static boolean usesBatchReworkInspection(MesTaskReportEntity report, MesTaskEntity task) {
+        try {
+            var tasks = MesQualityEvidenceSupport.reportTasks(report);
+            if (tasks.isEmpty()) {
+                return true;
+            }
+            if (tasks.size() != 1 || !"SUCCEEDED".equals(task.getReworkCallbackStatus())) {
+                return false;
+            }
+            var reinspection = tasks.get(0);
+            // 独立返工复检同步只有实际工序和检验任务。常规原报检则另有记录、请求或阶段。
+            return Objects.equals(task.getReinspectionTaskId(), reinspection.inspectionId())
+                    && Objects.equals(report.getProduceTaskCode(), reinspection.operationCode())
+                    && reinspection.recordId() == null && reinspection.requestId() == null
+                    && reinspection.taskCode() == null && reinspection.stage() == null
+                    && ("PENDING".equals(reinspection.gateStatus()) || "PASSED".equals(reinspection.gateStatus()));
+        } catch (CheckedException invalidEvidence) {
+            return false;
+        }
     }
 
     /** 优先采用报工原模式，仅在老报工缺少该字段时读取同组织的原派工。 */
@@ -641,6 +842,10 @@ public class MesReportReverseRequestServiceImpl
                     .map(message -> "工序[" + routeLabel + "]：" + message).toList());
             steps.add(new ChainStep(snapshot.report(), candidate.arrange(), candidate.depth(), snapshot));
         }
+		if (steps.stream().anyMatch(step -> step.evidence().pieceRework() != null)
+				&& (!"SINGLE".equals(mode) || steps.size() != 1)) {
+			blockers.add("逐件返工须单独复核原件退回");
+		}
         Set<Long> coveredReports = steps.stream().map(step -> step.report().getId())
                 .collect(java.util.stream.Collectors.toSet());
         for (ChainStep step : steps) {
@@ -691,7 +896,12 @@ public class MesReportReverseRequestServiceImpl
             }).toList());
         }
         MesInspectedCorrection.Basis inspected = null;
-        if (inspectPartial) {
+        boolean batchPreview = !lock && inspectPartial && originalVersion == null && anchor.batchReworkBlocker() != null;
+        if (batchPreview) {
+            blockers.add(0, anchor.batchReworkBlocker());
+        }
+        // 新批返工预览按原工单解释独立复检进度。批准与旧申请继续验证逐阶段签回原件。
+        if (inspectPartial && !(batchPreview && usesBatchReworkInspection(anchor.report(), anchor.task()))) {
             try {
                 inspected = inspectedCorrection.capture(anchor.report(), plan.anchor().arrange(), lock);
                 facts.put("inspectedReturnBasis", MesInspectedCorrection.frozen(inspected));
@@ -717,6 +927,10 @@ public class MesReportReverseRequestServiceImpl
     /** 按本次取证读取的同一组箱内明细核对有效量，预览和批准不再另查一份可能变化的明细。 */
     private void appendPartialCorrectionBlockers(EvidenceSnapshot evidence, MesTaskArrangeEntity arrange,
                                                  boolean whole, List<String> blockers) {
+        if (evidence.outsourceUse()) {
+            blockers.add(MesTaskReportReverseServiceImpl.OUTSOURCE_PARTIAL_BLOCKER);
+            return;
+        }
         MesTaskReportEntity report = evidence.report();
         if (report.getEffectiveReportNum() == null || report.getCorrectedReportNum() == null) {
             blockers.add("历史报工未冻结有效数量和累计纠正谱系，禁止按输入数量猜测部分冲减");
@@ -1028,7 +1242,8 @@ public class MesReportReverseRequestServiceImpl
         } catch (IllegalArgumentException ignored) {
             // 历史派工的模式不可识别时，仅保留原单核对入口。
         }
-        boolean supported = report.getEffectiveReportNum() != null && report.getCorrectedReportNum() != null
+        boolean supported = !selected.anchor().outsourceUse()
+                && report.getEffectiveReportNum() != null && report.getCorrectedReportNum() != null
                 && (mode == ReportModeEnum.QUANTITY || mode == ReportModeEnum.PACKAGE_QUANTITY);
         List<String> partialBlockers = new ArrayList<>();
         appendPartialCorrectionBlockers(selected.anchor(), arrange, selected.wholeFinalOutput(), partialBlockers);
@@ -1047,6 +1262,9 @@ public class MesReportReverseRequestServiceImpl
         BigDecimal effective = effectiveQuantity(report);
         var output = MesBoxReportSources.currentReport(report);
         return new MesReportReverseRequestDTO.Evidence().setReport(report)
+				.setPieceRework(MesPieceReworkReturnService.view(selected.anchor().pieceRework()))
+				.setPieceReworkCompletion(selected.anchor().pieceRework() == null
+						? null : pieceReturns.completionEvidence(report))
                 .setOutputBalance(output)
                 .setPackingBalance(MesReportPackagingCorrection.currentPacking(report, selected.anchor().wraps(), mode,
                         output.effective()))
@@ -1133,6 +1351,8 @@ public class MesReportReverseRequestServiceImpl
                         && validRequestId(command.getOperationRequestId())
                         && validFingerprint(command.getExpectedEvidenceFingerprint()) && validReason(command.getReason()),
                 "冲销审批必须提供申请、永久请求号、冻结指纹、结论和1至500字依据");
+		require(command.getObservedIdentifier() == null || command.getObservedIdentifier().length() <= 200,
+				"退回原件规范码不能超过200字符");
     }
 
     private MomUser actor() {
@@ -1174,6 +1394,16 @@ public class MesReportReverseRequestServiceImpl
         return StrUtil.blankToDefault(user.getName(), user.getUsername());
     }
 
+    /** 原审批摘要继续沿历史字段顺序，逐件复核另包含实际扫描码。 */
+    private String reviewFingerprint(MesReportReverseRequestDTO.ReviewCommand command, MomUser user, String observed) {
+        List<Object> facts = new ArrayList<>(Arrays.asList(command.getRequestId(), command.getApproved(),
+                command.getExpectedEvidenceFingerprint().trim(), command.getReason().trim(), user.getUsername()));
+        if (observed != null) {
+            facts.add(observed);
+        }
+        return hash(facts);
+    }
+
     private String hash(Object value) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
@@ -1189,7 +1419,10 @@ public class MesReportReverseRequestServiceImpl
 
     private record EvidenceSnapshot(MesTaskReportEntity report, List<String> blockers,
                                     String fingerprint, String json,
-                                    MesIdentifierBindingInverseCoordinator.Evidence dynamic, List<MesWrapRecordEntity> wraps, MesTaskEntity task, boolean inspectPartial) {
+                                    MesIdentifierBindingInverseCoordinator.Evidence dynamic,
+                                    List<MesWrapRecordEntity> wraps, MesTaskEntity task, boolean inspectPartial,
+                                    MesPieceReworkReturnMapper.Context pieceRework, boolean outsourceUse,
+                                    String batchReworkBlocker) {
     }
 
     private record ChainCandidate(MesTaskReportEntity report, MesTaskArrangeEntity arrange, int depth, Boolean processLast) {

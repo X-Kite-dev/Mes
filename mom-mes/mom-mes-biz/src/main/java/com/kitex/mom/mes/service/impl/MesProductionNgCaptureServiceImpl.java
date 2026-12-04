@@ -12,10 +12,13 @@ import com.kitex.mom.mdm.feign.RemoteWarehouseLocationService;
 import com.kitex.mom.mdm.feign.RemoteWarehouseService;
 import com.kitex.mom.mes.dto.MesProductionNgCaptureDTO;
 import com.kitex.mom.mes.dto.MesTaskReportUnqualifiedVO;
+import com.kitex.mom.mes.dto.MesTaskReportVO;
 import com.kitex.mom.mes.entity.*;
 import com.kitex.mom.mes.enums.ReportModeEnum;
 import com.kitex.mom.mes.mapper.*;
 import com.kitex.mom.mes.service.MesExecutionTemplateService;
+import com.kitex.mom.mes.service.MesIdentifierBindingService;
+import com.kitex.mom.mes.service.MesIdentifierMappingService;
 import com.kitex.mom.mes.service.MesProductionMaterialOperationService;
 import com.kitex.mom.mes.service.MesProductionNgCaptureService;
 import com.kitex.mom.mes.service.MesTaskReportService;
@@ -48,6 +51,8 @@ public class MesProductionNgCaptureServiceImpl
     public static final String COMMAND_VERSION = "MES_PRODUCTION_NG_CAPTURE_V1";
     public static final String EVIDENCE_VERSION = "MES_PRODUCTION_NG_INVENTORY_V1";
     public static final String CANCELLATION_VERSION = "MES_PRODUCTION_NG_CANCEL_V1";
+    private static final String OUTSOURCE_SOURCES_KEY = "outsourceSourcesJson";
+    private static final String LOCAL_RECEIPT_KEY = "expectedLocalReceiptId";
     private static final Set<String> KEYS = Set.of("version", "requestId", "expectedTenantId",
             "expectedFactoryCode", "expectedActorUserId", "arrangeCode", "quantity", "identifier",
             "badCode", "materialAccountingMode", "locationCode", "reason", "segregationEvidence",
@@ -72,6 +77,11 @@ public class MesProductionNgCaptureServiceImpl
     private final RemoteMaterialService materialCatalog;
     private final MesExecutionTemplateService templates;
     private final PlatformTransactionManager transactions;
+    private final MesOutsourceLocalNgStore localNg;
+    private final MesOutsourceLocalSerialInput localSerial;
+    private final MesTaskMapper tasks;
+    private final MesIdentifierBindingService identifierBindings;
+    private final MesIdentifierMappingService identifiers;
 
     @Override
     @PreAuthorize("@pms.hasPermission('mesTaskReport:ngCapture')")
@@ -100,13 +110,7 @@ public class MesProductionNgCaptureServiceImpl
     @Transactional(readOnly = true)
     public MesProductionNgCaptureDTO.Preparation prepare(String arrangeCode, boolean mobile) {
         String factory = access.require("read");
-        codec.code(arrangeCode, "实际派工", 100);
-        var matches = arrangements.selectList(new LambdaQueryWrapper<MesTaskArrangeEntity>()
-                .eq(MesTaskArrangeEntity::getTenantId, TenantContextHolder.getTenantId())
-                .eq(MesTaskArrangeEntity::getFactoryCode, factory)
-                .eq(MesTaskArrangeEntity::getCode, arrangeCode).last("LIMIT 2"));
-        require(matches.size() == 1, "当前实际租户工厂内派工不存在或不唯一");
-        var arrange = matches.get(0);
+        var arrange = readArrange(arrangeCode, factory);
         var response = materialCatalog.productionMeasure(arrange.getMatCode());
         require(response != null && response.getCode() == 0 && response.getData() != null, "未取得物料实际计量，请检查MDM服务");
         var material = response.getData();
@@ -132,13 +136,69 @@ public class MesProductionNgCaptureServiceImpl
                 arrange.getActualWorksiteCode(), mobile ? "MOBILE" : "STATION", allowed, assigned, restriction);
     }
 
+    /** {@inheritDoc} */
+    @Override
+    @PreAuthorize("@pms.hasPermission('mesTaskReport:ngCapture')")
+    @Transactional(readOnly = true)
+    public MesProductionNgCaptureDTO.LocalReceiptPreparation localReceipt(
+            String arrangeCode, String identifier, boolean mobile) {
+        String factory = access.require("read");
+        codec.code(identifier, "实际扫描的单件标识", 200);
+        var arrange = readArrange(arrangeCode, factory);
+        var mode = ReportModeEnum.fromCodes(arrange.getReportMode(), arrange.getRouteType());
+        require(mode == ReportModeEnum.ONE_CODE || mode == ReportModeEnum.PACKAGE_ONE_CODE,
+                "本地接续签收预检仅用于单件码或包装逐件");
+        var contract = templates.contract(arrange);
+        boolean assigned = arrange.getWorkerCode() != null && Arrays.stream(arrange.getWorkerCode().split(","))
+                .map(String::trim).anyMatch(SecurityUtils.getUser().getUsername()::equals);
+        require(assigned && Boolean.TRUE.equals(mobile ? contract.getMobileAllowed() : contract.getStationAllowed())
+                        && contract.getAllowedTriggers() != null && contract.getAllowedTriggers().contains("MANUAL"),
+                "本派工不是当前用户可用的人工不良采集任务");
+        require("NONE".equals(contract.getIdentifierNodePolicy().getAction()),
+                "动态换码节点暂不支持本地接续不良隔离预检");
+        var task = tasks.selectOne(new LambdaQueryWrapper<MesTaskEntity>()
+                .eq(MesTaskEntity::getTenantId, arrange.getTenantId())
+                .eq(MesTaskEntity::getFactoryCode, factory)
+                .eq(MesTaskEntity::getCode, arrange.getTaskCode()));
+        require(task != null, "原工单不在当前实际工厂");
+        identifierBindings.assertOrdinaryScanAllowed(identifier);
+        var input = new MesTaskReportVO();
+        input.setTransferCode(identifier);
+        identifiers.resolve(arrange, task, mode, input);
+        String canonical = input.getTransferCode();
+        var intake = localSerial.read(arrange, mode, canonical);
+        boolean ready = !intake.required() || localNg.installed();
+        String restriction = !ready ? "委外后继不良隔离尚未启用，请核对累计升级第 525 节"
+                : intake.required() && intake.stockId() == null ? MesOutsourceLocalSerialInput.AWAIT_RECEIPT : "";
+        return new MesProductionNgCaptureDTO.LocalReceiptPreparation(intake.required(),
+                ready && (!intake.required() || intake.stockId() != null),
+                Objects.toString(intake.receiptId(), null), Objects.toString(intake.transferId(), null),
+                Objects.toString(intake.stockId(), null), canonical, restriction);
+    }
+
+    private MesTaskArrangeEntity readArrange(String arrangeCode, String factory) {
+        codec.code(arrangeCode, "实际派工", 100);
+        var matches = arrangements.selectList(new LambdaQueryWrapper<MesTaskArrangeEntity>()
+                .eq(MesTaskArrangeEntity::getTenantId, TenantContextHolder.getTenantId())
+                .eq(MesTaskArrangeEntity::getFactoryCode, factory)
+                .eq(MesTaskArrangeEntity::getCode, arrangeCode).last("LIMIT 2"));
+        require(matches.size() == 1, "当前实际租户工厂内派工不存在或不唯一");
+        return matches.get(0);
+    }
+
     /**
      * 保留完整HTTP原字符串；所有身份/数量是明确文本，不接受客户端生成来源包。
      */
     private JsonNode originalCommand(String raw, String factory) {
         var value = codec.objectDocument(raw, 64 * 1024);
-        require(value.size() == KEYS.size(), "生产不良采集原文缺字段或有额外字段");
+        boolean hasOutsourceSources = value.has(OUTSOURCE_SOURCES_KEY);
+        boolean hasLocalReceipt = value.has(LOCAL_RECEIPT_KEY);
+        require(!(hasOutsourceSources && hasLocalReceipt)
+                        && value.size() == KEYS.size() + (hasOutsourceSources || hasLocalReceipt ? 1 : 0),
+                "生产不良采集原文缺字段、包含多余字段或重复选择原件");
+        require(!hasLocalReceipt || value.get(LOCAL_RECEIPT_KEY).isTextual(), "本地接续签收主键须使用文本");
         KEYS.forEach(key -> require(value.has(key) && value.get(key).isTextual(), key + "必须是文本"));
+        require(!hasOutsourceSources || value.get(OUTSOURCE_SOURCES_KEY).isTextual(), "委外到件选择须为 JSON 数组文本");
         require(COMMAND_VERSION.equals(text(value, "version")), "生产不良采集协议未知");
         require(text(value, "requestId").matches("[A-Za-z0-9_-]{8,64}"), "原请求号须为8至64位");
         require(Objects.equals(codec.id(text(value, "expectedTenantId")), TenantContextHolder.getTenantId())
@@ -169,6 +229,13 @@ public class MesProductionNgCaptureServiceImpl
                 || text(value, "identifier").equals(text(value, "identifier").trim())
                 && text(value, "identifier").length() <= 200, "标识过长或有首尾空白");
         require(Set.of("NONE", "FEED").contains(text(value, "materialAccountingMode")), "原耗料选择只能NONE或FEED");
+        if (value.has(OUTSOURCE_SOURCES_KEY)) {
+            // 限首次执行。原号恢复和作废仍按提交时的完整 HTTP 原文核对。
+            MesOutsourceReportInput.parse(text(value, OUTSOURCE_SOURCES_KEY));
+        }
+        if (value.has(LOCAL_RECEIPT_KEY)) {
+            codec.id(text(value, LOCAL_RECEIPT_KEY));
+        }
         return value;
     }
 
@@ -216,8 +283,18 @@ public class MesProductionNgCaptureServiceImpl
         vo.setTransferCode(text(command, "identifier").isEmpty() ? null : text(command, "identifier"));
         vo.setUnqualifiedType(text(command, "badCode"));
         vo.setMaterialAccountingMode(text(command, "materialAccountingMode"));
-        // 原服务加入本事务：报工记录、NG计数、可选耗料、APS来源只生成一次。
-        production.unqualified(vo);
+        vo.setOutsourceSourcesJson(command.path(OUTSOURCE_SOURCES_KEY).textValue());
+        // 原服务加入本事务，NG、实际到件扣减、可选耗料及隔离库存共用一个不良来源。
+        if (command.has(LOCAL_RECEIPT_KEY)) {
+            production.unqualifiedInProductionTransaction(vo, codec.id(text(command, LOCAL_RECEIPT_KEY)));
+        }
+        else if (vo.getOutsourceSourcesJson() == null) {
+            production.unqualified(vo);
+        }
+        else {
+			// 本入口已核实际执行人、工位和设备门。原件耗用与不良隔离同事务保存。
+			production.unqualifiedInProductionTransaction(vo);
+		}
         var source = source(requestId, factory);
         require(source != null && sourceCodec.verify(source)
                 && Objects.equals(source.getCapturedActorId(), SecurityUtils.getUser().getId()), "首次不良生产原事实未保存");
@@ -321,7 +398,7 @@ public class MesProductionNgCaptureServiceImpl
         if (cancelled != null) return cancellationReceipt(cancelled);
         if (row == null) return new MesProductionNgCaptureDTO.Receipt(requestId, "ABSENT",
                 TenantContextHolder.getTenantId().toString(), factory, SecurityUtils.getUser().getId().toString(),
-                null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
         require(Objects.equals(row.getActorId(), SecurityUtils.getUser().getId()), "只有首次操作人可以恢复原采集请求");
         return verified(row);
     }
@@ -415,7 +492,7 @@ public class MesProductionNgCaptureServiceImpl
         return new MesProductionNgCaptureDTO.Receipt(row.getRequestId(), "CANCELLED", row.getTenantId().toString(),
                 row.getFactoryCode(), row.getActorId().toString(), null, null, null, null, null,
                 row.getCommandVersion(), row.getCommandSnapshot(), row.getCommandFingerprint(), row.getEvidenceVersion(),
-                row.getEvidenceSnapshot(), row.getEvidenceFingerprint(), null, null, null, null);
+                row.getEvidenceSnapshot(), row.getEvidenceFingerprint(), null, null, null, null, null);
     }
 
     @Override
@@ -603,12 +680,20 @@ public class MesProductionNgCaptureServiceImpl
                         && inflow.getStockAfterNum() != null && inflow.getStockAfterNum().compareTo(row.getQuantity()) == 0
                         && qualityCase.getQuantity() != null && qualityCase.getQuantity().compareTo(row.getQuantity()) == 0,
                 "原NG采集五方事实或落库数量精度不一致");
+        var frozen = codec.objectDocument(row.getCommandSnapshot(), 64 * 1024);
+        MesProductionNgCaptureDTO.LocalReceipt intake = null;
+        if (frozen.has(LOCAL_RECEIPT_KEY)) {
+            intake = localNg.source(source);
+            require(intake != null && Objects.equals(text(frozen, LOCAL_RECEIPT_KEY), intake.receiptId())
+                            && Objects.equals(source.getTransferCode(), intake.canonicalIdentifier()),
+                    "原不良采集与实际接续签收不一致，保留原号核对");
+        }
         return new MesProductionNgCaptureDTO.Receipt(row.getRequestId(), row.getStatus(), row.getTenantId().toString(),
                 row.getFactoryCode(), row.getActorId().toString(), row.getId().toString(), source.getId().toString(),
                 stock.getId().toString(), inflow.getId().toString(), qualityCase.getId().toString(), row.getCommandVersion(),
                 row.getCommandSnapshot(), row.getCommandFingerprint(), row.getEvidenceVersion(),
                 row.getEvidenceSnapshot(), row.getEvidenceFingerprint(), row.getExecutionChannel(),
-                source.getIdentificationVersion(), source.getIdentificationSnapshot(), source.getIdentificationFingerprint());
+                source.getIdentificationVersion(), source.getIdentificationSnapshot(), source.getIdentificationFingerprint(), intake);
     }
 
     private MesTaskReportUnqualifiedEntity source(String requestId, String factory) {

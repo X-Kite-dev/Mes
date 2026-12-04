@@ -9,18 +9,21 @@ import com.fasterxml.jackson.databind.module.SimpleModule;
 import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.data.tenant.TenantContextHolder;
+import com.kitex.common.security.component.PermissionService;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.mes.dto.MesLaborCommand;
 import com.kitex.mom.mes.entity.MesLaborEntry;
 import com.kitex.mom.mes.entity.MesLaborOperation;
 import com.kitex.mom.mes.entity.MesTaskArrangeEntity;
 import com.kitex.mom.mes.entity.MesTaskExecutionSegmentEntity;
+import com.kitex.mom.mes.mapper.MesCrewLaborStore;
 import com.kitex.mom.mes.mapper.MesLaborEntryMapper;
 import com.kitex.mom.mes.mapper.MesLaborOperationMapper;
 import com.kitex.mom.mes.mapper.MesTaskArrangeMapper;
 import com.kitex.mom.mes.mapper.MesTaskExecutionSegmentMapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
@@ -40,6 +43,8 @@ public class MesLaborService {
     private final MesTaskExecutionSegmentMapper segments;
     private final MesLaborEntryMapper entries;
     private final MesLaborOperationMapper operations;
+    private final MesCrewLaborStore crewLabor;
+    private final PermissionService permissions;
     private final org.mybatis.spring.SqlSessionTemplate session;
 
     public Object context(String arrangeCode, long page) {
@@ -70,13 +75,43 @@ public class MesLaborService {
 
     public Object detail(Long id) {
         String f = access.require("read");
-        var e = entry(id, f, false);
+        return detailOf(entry(id, f, false), f);
+    }
+
+    /** 派工工作台只能查本人明细，独立复核岗位可查同一原派工的其他人员申报。 */
+    @Transactional(readOnly = true)
+    public Object dispatchDetail(Long arrangeId, Long id) {
+        String factory = access.require("read");
+        var work = entry(id, factory, false);
+        require(Objects.equals(arrangeId, work.getArrangeId()) && (permissions.hasPermission("mesLabor:review")
+                || Objects.equals(work.getWorkerId(), SecurityUtils.getUser().getId())), "当前岗位无此派工工时明细权限");
+        return detailOf(work, factory);
+    }
+
+    private Object detailOf(MesLaborEntry e, String f) {
         var s = segments.selectOne(segmentScope(f).eq(MesTaskExecutionSegmentEntity::getId, e.getSegmentId()));
-        return Map.of("entry", e, "operations", operations.selectList(opScope(f).eq(MesLaborOperation::getEntryId, id).orderByAsc(MesLaborOperation::getId)),
+        return Map.of("entry", e, "operations", operations.selectList(opScope(f)
+                        .eq(MesLaborOperation::getEntryId, e.getId()).orderByAsc(MesLaborOperation::getId)),
                 "sourceState", s == null ? "MISSING" : e.getSourceFingerprint().equals(hash(json(s))) ? "UNCHANGED" : "CHANGED");
     }
 
-    @Transactional(rollbackFor = Exception.class)
+    /** 回读本派工下本人首次提交的工时动作。当前状态可变化，原操作仍按原号读取。 */
+    @Transactional(readOnly = true)
+    public Object receipt(Long arrangeId, String requestId) {
+        String factory = access.require("read");
+        require(arrangeId != null && arrangeId > 0 && requestId != null
+                && requestId.matches("[A-Za-z0-9_-]{16,64}"), "派工或工时原号无效");
+        var original = operations.selectOne(opScope(factory).eq(MesLaborOperation::getRequestId, requestId));
+        if (original == null) {
+            return null;
+        }
+        var work = entry(original.getEntryId(), factory, false);
+        require(Objects.equals(original.getOperatorId(), SecurityUtils.getUser().getId())
+                && arrangeId.equals(work.getArrangeId()), "工时原号不属于当前实名和派工");
+        return Map.of("entry", work, "operation", original, "replayed", true);
+    }
+
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public Object execute(String action, MesLaborCommand c) {
         String f = access.require("write");
         var user = SecurityUtils.getUser();
@@ -200,14 +235,24 @@ public class MesLaborService {
     }
 
     private void assertNoOverlap(MesLaborEntry e) {
-        require(entries.selectCount(scope(e.getFactoryCode()).eq(MesLaborEntry::getWorkerId, e.getWorkerId()).ne(e.getId() != null, MesLaborEntry::getId, e.getId())
-                .in(MesLaborEntry::getStatus, "PENDING", "APPROVED", "VOID_PENDING").lt(MesLaborEntry::getLaborStart, e.getLaborEnd()).gt(MesLaborEntry::getLaborEnd, e.getLaborStart())) == 0, "本人已有重叠的待审/有效/待作废工时，请先核对原记录");
+        require(!crewLabor.overlaps(e.getTenantId(), e.getWorkerId(), e.getId(), e.getLaborStart(), e.getLaborEnd()),
+                "本人已有重叠的待审、有效或待作废工时，请核对原记录");
     }
 
+    /** 审批前重核原时间窗及准备段的真实完结证据；老 RUN 仍用原指纹。 */
     private void eligible(MesTaskExecutionSegmentEntity s) {
-        require("CLOSED".equals(s.getStatus()) && "RUN".equals(s.getSegmentType()) && Boolean.TRUE.equals(s.getSampleEligible())
-                && s.getStartTime() != null && s.getEndTime() != null && s.getEndTime().isAfter(s.getStartTime()) && s.getDurationSeconds() != null
-                && s.getDurationSeconds() == Duration.between(s.getStartTime(), s.getEndTime()).getSeconds() && !"LEGACY_GAP".equals(s.getCloseReason()), "须有已关闭、非历史缺口且秒数守恒的真实生产段，不从设备累计时长猜实际工时");
+        require(validWindow(s) && ("RUN".equals(s.getSegmentType())
+                || "SETUP".equals(s.getSegmentType()) && crewLabor.setupEligible(s.getId())),
+                "须选择已正常结束、时间完整的实际加工或准备段");
+    }
+
+    /** 工时申报只在真实、已结束并保持整数秒数的原时间段内。 */
+    static boolean validWindow(MesTaskExecutionSegmentEntity s) {
+        return "CLOSED".equals(s.getStatus()) && Boolean.TRUE.equals(s.getSampleEligible())
+                && !"LEGACY_GAP".equals(s.getCloseReason())
+                && s.getStartTime() != null && s.getEndTime() != null && s.getEndTime().isAfter(s.getStartTime())
+                && s.getDurationSeconds() != null && s.getDurationSeconds() > 0
+                && s.getDurationSeconds() == Duration.between(s.getStartTime(), s.getEndTime()).getSeconds();
     }
 
     private boolean member(MesTaskExecutionSegmentEntity s, String code) {

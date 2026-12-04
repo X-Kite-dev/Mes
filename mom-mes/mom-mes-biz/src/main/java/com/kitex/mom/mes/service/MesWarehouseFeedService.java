@@ -9,6 +9,7 @@ import com.kitex.mom.mes.dto.MesWorkOrderFeedDTO;
 import com.kitex.mom.mes.dto.MesWarehouseUseDTO;
 import com.kitex.mom.mes.entity.MesWarehouseFeedEntity;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 /**
@@ -36,6 +37,37 @@ public interface MesWarehouseFeedService extends IService<MesWarehouseFeedEntity
      * pad投料接口
      */
     Boolean saveFeed(MesWarehouseFeedEntity mesWarehouseFeed);
+
+    /**
+     * 按真实放行库存与当前接收工位领入冻结派工，参与本次永久供料命令的同一个事务。
+     */
+    MesWarehouseFeedEntity saveTransformReleaseFeed(MesWarehouseFeedEntity feed, long stockId,
+            long releaseReceiptId, BigDecimal expectedBalance, String receivingWorksite);
+
+	/**
+	 * 按本事务已登记的同厂原合格报工半成品领料，真实扣出整件并登记目标派工的投料出生原账。
+	 *
+	 * @param feed 目标工单、派工及槽位需求对应的整件投料原文
+	 * @param stockId 本事务已占用的原半成品库存ID
+	 * @param sourceReportId 原库存对应的子工单完工合格报工ID
+	 * @param receivingWorksite 已实际接收并执行该派工的工位编码
+	 * @return 带真实投料ID的持久发生记录
+	 */
+	MesWarehouseFeedEntity saveAssemblySubassemblyFeed(MesWarehouseFeedEntity feed, long stockId,
+			long sourceReportId, String receivingWorksite);
+
+	/**
+	 * 锁定独立放行的拆下原件，在已接收的装配派工上形成一件实际投料。
+	 * 须已有同事务的定向交接登记，原装配和隔离案保持历史凭证。
+	 *
+	 * @param feed 含实际条码和冻结槽位需求的投料明细
+	 * @param stockId 独立放行生成的实际库存行
+	 * @param releaseReceiptId 本件质量案的独立放行回执
+	 * @param receivingWorksite 目标派工的实际接收工位
+	 * @return 已落真实扣库与投料出生的投料记录
+	 */
+	MesWarehouseFeedEntity saveAssemblyRecoveredComponentFeed(MesWarehouseFeedEntity feed, long stockId,
+			long releaseReceiptId, String receivingWorksite);
 
     /**
      * 退料

@@ -6,6 +6,7 @@ import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.kitex.common.core.entity.SearchPage;
 import com.kitex.common.core.util.R;
 import com.kitex.common.excel.annotation.RequestExcel;
@@ -13,6 +14,7 @@ import com.kitex.common.excel.annotation.ResponseExcel;
 import com.kitex.common.log.annotation.SysLog;
 import com.kitex.mom.mdm.entity.MdmProcedureEntity;
 import com.kitex.mom.mdm.service.MdmProcedureService;
+import com.kitex.mom.mdm.service.impl.MdmProcedureLaborQuotaService;
 import com.kitex.mom.mdm.vo.excel.MdmWorkingProcedureExcelVO;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
@@ -43,6 +45,7 @@ import java.util.stream.Collectors;
 public class MdmProcedureController {
 
     private final MdmProcedureService mdmProcedureService;
+    private final MdmProcedureLaborQuotaService laborQuotaService;
 
     /**
      * 分页查询工序信息
@@ -118,6 +121,33 @@ public class MdmProcedureController {
     @PreAuthorize("@pms.hasPermission('mdm_mdmWorkingProcedure_view')")
     public R<MdmProcedureEntity> getById(@PathVariable("id") Long id) {
         return R.ok(mdmProcedureService.getById(id));
+    }
+
+    /** 读取当前实际工厂的工序人工定额及维护能力。 */
+    @Operation(summary = "查询工序人工定额")
+    @GetMapping("/{id}/labor-quota")
+    @PreAuthorize("@pms.hasPermission('mdm_mdmWorkingProcedure_view')")
+    public R<MdmProcedureLaborQuotaService.View> laborQuota(@PathVariable("id") Long id) {
+        return R.ok(laborQuotaService.read(id));
+    }
+
+    /** 在工序原值基础上完整设置定额，或通过显式空值停用。 */
+    @Operation(summary = "维护工序人工定额")
+    @SysLog("维护工序人工定额")
+    @PutMapping("/{id}/labor-quota")
+    @PreAuthorize("@pms.hasPermission('mdm_mdmWorkingProcedure_edit')")
+    public R<MdmProcedureLaborQuotaService.View> saveLaborQuota(@PathVariable("id") Long id,
+                                                               @RequestBody MdmProcedureLaborQuotaService.Command command) {
+        return R.ok(laborQuotaService.save(id, command));
+    }
+
+    /** 独立更新选定的批量或工时与单位组合，允许成对清除原值。 */
+    @Operation(summary = "维护工序标准工时")
+    @SysLog("维护工序标准工时")
+    @PutMapping("/{id}/labor-standard")
+    @PreAuthorize("@pms.hasPermission('mdm_mdmWorkingProcedure_edit')")
+    public R<Boolean> saveLaborStandard(@PathVariable("id") Long id, @RequestBody JsonNode command) {
+        return R.ok(laborQuotaService.saveStandard(id, command));
     }
 
     /**

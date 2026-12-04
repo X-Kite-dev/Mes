@@ -4,11 +4,15 @@ import com.kitex.common.core.util.R;
 import com.kitex.mom.mes.dto.MesManufacturingPieceCohortDTO.Query;
 import com.kitex.mom.qms.dto.QmsInspectionFirstPassCohortDTO.*;
 import com.kitex.mom.qms.service.impl.QmsInspectionFirstPassCohortService;
+import com.kitex.mom.qms.service.impl.QmsInspectionFirstPassSourceService;
 
 import lombok.RequiredArgsConstructor;
 
+import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
+
+import java.time.LocalDateTime;
 
 /**
  * 实际工厂完整制造登记总体的原首轮统计与逐件证据下钻入口。
@@ -19,6 +23,7 @@ import org.springframework.web.bind.annotation.*;
 @PreAuthorize("@pms.hasPermission('procedureTask:show')")
 public class QmsInspectionFirstPassCohortController {
 	private final QmsInspectionFirstPassCohortService service;
+	private final QmsInspectionFirstPassSourceService sources;
 
 	/**
 	 * 读取当前实际工厂精确工单的原已下达工程节点与产品单位；无权限、不唯一或冻结来源损坏时拒绝。
@@ -46,5 +51,30 @@ public class QmsInspectionFirstPassCohortController {
 	public R<Detail> detail(
 			Query query, @RequestParam String collectionHash, @RequestParam String identifier) {
 		return R.ok(service.detail(query, collectionHash, identifier));
+	}
+
+	/** 按在册任务建单时间定位原送检依据，供核对尚未绑定生产量段的检验。 */
+	@GetMapping("/inspection-sources")
+	public R<QmsInspectionFirstPassSourceService.View> inspectionSources(
+			@RequestParam String orderCode,
+			@RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime createdFrom,
+			@RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime createdTo) {
+		return R.ok(sources.find(orderCode, createdFrom, createdTo));
+	}
+
+	/** 有检验历史权限的岗位核对整笔数量首判，合批时指定原报工。 */
+	@GetMapping("/inspection-sources/{taskId}/quantity")
+	@PreAuthorize("@pms.hasPermission('procedureTask:show') and @pms.hasPermission('procedureTask:history')")
+	public R<QmsInspectionFirstPassSourceService.QuantityView> quantity(@PathVariable long taskId, @RequestParam String orderCode,
+			@RequestParam(required = false) Long reportId) {
+		return R.ok(sources.quantity(taskId, orderCode, reportId));
+	}
+
+	/** 同一原首判的报工内件序和原生检项结果。 */
+	@GetMapping("/inspection-sources/{taskId}/quantity/unit")
+	@PreAuthorize("@pms.hasPermission('procedureTask:show') and @pms.hasPermission('procedureTask:history')")
+	public R<QmsInspectionFirstPassSourceService.UnitView> quantityUnit(@PathVariable long taskId,
+			@RequestParam String orderCode, @RequestParam int unitOrdinal, @RequestParam(required = false) Long reportId) {
+		return R.ok(sources.unit(taskId, orderCode, unitOrdinal, reportId));
 	}
 }

@@ -3,6 +3,7 @@ package com.kitex.mom.mes.service;
 import com.baomidou.mybatisplus.extension.service.IService;
 import com.kitex.mom.mes.dto.MesDispatchedOrderProgressDTO;
 import com.kitex.mom.mes.dto.MesPlanExecutionEvidenceDTO;
+import com.kitex.mom.mes.dto.MesPlanToolingExecution;
 import com.kitex.mom.mes.dto.MesSourcePlanOrdersDTO;
 import com.kitex.mom.mes.dto.MesReportInboundLedger;
 import com.kitex.mom.mes.dto.MesReportTravelerDTO;
@@ -23,6 +24,13 @@ public interface MesPlanExecutionEvidenceService extends IService<MesTaskEntity>
      * @return 当前一致性快照中的来源份额、各工序及待核原因；身份不符时拒绝读取
      */
     MesDispatchedOrderProgressDTO.View orderProgress(MesDispatchedOrderProgressDTO.Query query);
+
+    /**
+     * 沿原接单及实际工序分页核对派工工装和已核定的换型事实。
+     * @param query 原接单、工序任务和派工游标
+     * @return 同一 MES 快照的现场记录，来源不符时拒绝读取
+     */
+    MesPlanToolingExecution.Page orderTooling(MesPlanToolingExecution.Query query);
 
     /**
      * 按原接单身份读取整张工单的末序新产出，多个来源的工单仍按整单展示。

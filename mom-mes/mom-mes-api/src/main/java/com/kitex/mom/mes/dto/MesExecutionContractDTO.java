@@ -74,6 +74,10 @@ public class MesExecutionContractDTO {
     @Schema(description = "派工冻结正式转换工程版本；不等于库存/母件位置执行资格")
     private MdmPhysicalTransformStandardDTO.Frozen physicalTransformStandard;
 
+    /** 当前稳定节点的派工装配原件；历史派工和未启用模板均为空。 */
+    @Schema(description = "派工冻结的逐件装配槽位和工程依据，空值表示未启用")
+    private MesAssemblySlotDTO.Frozen assemblySlots;
+
     private List<String> allowedTriggers = new ArrayList<>();
 
     /** 工站及 PDA 查看实际派工时按原工单填入。为真时，本轮新成品报工须按整件录入。 */

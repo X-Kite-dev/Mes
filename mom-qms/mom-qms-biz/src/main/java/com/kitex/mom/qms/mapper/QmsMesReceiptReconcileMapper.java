@@ -18,7 +18,18 @@ public interface QmsMesReceiptReconcileMapper extends BaseMapper<QmsMesReceiptRe
 
     // 仅后台发现待办，返回确切租户/工厂；工作器随后恢复单租户单工厂上下文及行锁。
     @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
-    @Select("SELECT d.* FROM qms_bad_info_detail d WHERE d.id>#{afterId} AND d.resource_type IN('MES_WIP_TRANSFER','MES_PRODUCTION_NG') AND d.mes_decision_key IS NOT NULL AND d.del_flag='0' AND d.status IN('WAIT_EXECUTION','WAIT_VERIFY','CLOSED','WAIT_MRB') AND NOT EXISTS(SELECT 1 FROM qms_mes_receipt_reconcile r WHERE r.detail_id=d.id AND r.decision_key=d.mes_decision_key) ORDER BY d.id LIMIT #{limit}")
+    @Select("""
+            SELECT d.* FROM qms_bad_info_detail d
+            WHERE d.id > #{afterId}
+                AND d.resource_type IN ('MES_WIP_TRANSFER', 'MES_PRODUCTION_NG', 'MES_TRANSFORM_NG', 'MES_REWORK_COMPONENT')
+                AND d.mes_decision_key IS NOT NULL AND d.del_flag = '0'
+                AND d.status IN ('WAIT_EXECUTION', 'WAIT_VERIFY', 'CLOSED', 'WAIT_MRB')
+                AND NOT EXISTS (
+                    SELECT 1 FROM qms_mes_receipt_reconcile r
+                    WHERE r.detail_id = d.id AND r.decision_key = d.mes_decision_key
+                )
+            ORDER BY d.id LIMIT #{limit}
+            """)
     List<QmsBadInfoDetailEntity> undiscovered(@Param("limit") int limit, @Param("afterId") long afterId);
 
     @InterceptorIgnore(tenantLine = "true", dataPermission = "true")

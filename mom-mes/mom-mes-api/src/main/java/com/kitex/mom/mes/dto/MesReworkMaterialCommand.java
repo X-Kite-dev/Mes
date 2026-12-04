@@ -1,10 +1,12 @@
 package com.kitex.mom.mes.dto;
 
+import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 
 import java.math.BigDecimal;
 import java.util.List;
 
+/** 返工执行方案的提案、独立复核、撤回与原请求恢复命令。 */
 @Data
 public class MesReworkMaterialCommand {
     private Long taskId;
@@ -13,6 +15,12 @@ public class MesReworkMaterialCommand {
     private String requestId;
     private String reason;
     private Boolean noMaterialConfirmed;
+	/**
+	 * 批返工提案当时在当前工厂观察到的实际接收动作 UUID。
+	 * 仅批返工 PROPOSE 使用；复核按方案内冻结接收回执校验。
+	 */
+	@Schema(description = "批返工提案引用的当前实物接收动作UUID")
+	private String batchInputActionId;
     /**
      * 首轮返工执行方案必须明确时间口径；追加用料不能借机改变。
      */

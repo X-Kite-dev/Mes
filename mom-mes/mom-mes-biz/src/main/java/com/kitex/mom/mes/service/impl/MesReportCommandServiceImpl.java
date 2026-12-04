@@ -47,6 +47,7 @@ public class MesReportCommandServiceImpl extends ServiceImpl<MesReportCommandMap
 	private static final String LEGACY_VERSION = "MES_REPORT_COMMAND_V1";
 	private static final String VERSION = "MES_REPORT_COMMAND_V2";
 	private static final String MATERIAL_VERSION = "MES_REPORT_COMMAND_V3";
+	private static final String OUTSOURCE_VERSION = "MES_REPORT_COMMAND_V4";
 	private static final MesPieceMaterialSelectionCodec MATERIAL_INPUT = new MesPieceMaterialSelectionCodec();
 	private final MesActualFactoryAccessService factoryAccess;
 	private final MesTaskReportMapper reportMapper;
@@ -78,9 +79,16 @@ public class MesReportCommandServiceImpl extends ServiceImpl<MesReportCommandMap
 		MesReportRequestCloseEntity closed = requestCloses.findOwn(request);
 		require(old == null || closed == null, "原号同时存在成功及封存证据，请人工核查");
 		String version = old != null ? old.getCommandVersion() : closed != null ? closed.getCommandVersion() :
-				command.getMaterialSelectionJson() == null ? VERSION : MATERIAL_VERSION;
-		require(VERSION.equals(version) || LEGACY_VERSION.equals(version) || MATERIAL_VERSION.equals(version),
-				"原正文算法版本未知，禁止猜测重放");
+				newVersion(command);
+		require(VERSION.equals(version) || LEGACY_VERSION.equals(version) || MATERIAL_VERSION.equals(version)
+				|| OUTSOURCE_VERSION.equals(version), "原正文算法版本未知，禁止猜测重放");
+		if (OUTSOURCE_VERSION.equals(version)) {
+			require(command.getOutsourceSourcesJson() != null, "V4原号必须保留原委外签收选择全文");
+			require(command.getMaterialSelectionJson() == null, "委外到件与本件指定用料的联合报工尚未开放");
+			MesOutsourceReportInput.parse(command.getOutsourceSourcesJson());
+		} else {
+			require(command.getOutsourceSourcesJson() == null, "原报工命令版本不能附加委外签收原件选择");
+		}
 		if (MATERIAL_VERSION.equals(version)) {
 			require(command.getMaterialSelectionJson() != null, "V3原号必须保留原本件用料全文");
 			MATERIAL_INPUT.command(command, channel);
@@ -131,6 +139,10 @@ public class MesReportCommandServiceImpl extends ServiceImpl<MesReportCommandMap
 		if (MATERIAL_VERSION.equals(version)) {
 			body.put("materialSelectionJson", command.getMaterialSelectionJson());
 		}
+		if (OUTSOURCE_VERSION.equals(version)) {
+			// 只在新版本冻结选择原文；库存过账再按实际签收份额复核。
+			body.put("outsourceSourcesJson", command.getOutsourceSourcesJson());
+		}
 		String snapshot = JSONUtil.toJsonStr(body);
 		require(snapshot.length() <= 16000, "报工原正文过长，请核查输入而不是截断重试");
 		String fingerprint = hash(version + ":" + snapshot);
@@ -156,6 +168,13 @@ public class MesReportCommandServiceImpl extends ServiceImpl<MesReportCommandMap
 		}
 		return new CapturedCommand(request, factory, tenant, actor.getId(), actor.getUsername(), channel.name(),
 				version, snapshot, fingerprint, old == null ? null : old.getReportId());
+	}
+
+	private String newVersion(MesTaskReportVO command) {
+		if (command.getOutsourceSourcesJson() != null) {
+			return OUTSOURCE_VERSION;
+		}
+		return command.getMaterialSelectionJson() == null ? VERSION : MATERIAL_VERSION;
 	}
 
 	@Override
@@ -239,6 +258,7 @@ public class MesReportCommandServiceImpl extends ServiceImpl<MesReportCommandMap
 		MesReportCommandEntity old = baseMapper.findPermanent(TenantContextHolder.getTenantId(),
 				requestId(command.getRequestId()));
 		if (old == null) {
+			require(command.getOutsourceSourcesJson() == null, "历史弱网报工没有可核对的委外签收选择");
 			return false;
 		}
 		// 旧弱网V1摘要未包含重报许可等输入，新成功账必须再核完整正文，不能被外层提前返回绕过。

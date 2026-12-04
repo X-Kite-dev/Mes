@@ -2,6 +2,7 @@ package com.kitex.mom.wms.service.organization;
 
 import cn.hutool.core.util.IdUtil;
 import cn.hutool.json.JSONUtil;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.mom.wms.dto.WmsOrganizationTransferDTO.*;
 import com.kitex.mom.wms.dto.app.WmsMobileOrganizationTransferDTO.MobileContext;
@@ -10,6 +11,7 @@ import com.kitex.mom.wms.repository.WmsOrganizationTransferRepository;
 import com.kitex.mom.wms.service.organization.WmsOrganizationTransferAccess.Scope;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -103,9 +105,11 @@ public class WmsOrganizationTransferService {
 	private Detail detail(Scope scope, Long id) {
 		var bill = own(scope, id, false);
 		var lines = repository.lines(scope.tenant(), id);
-		var effects = repository.effects(scope.tenant(), id, 0, 101);
+		var effects = repository.effects(scope, id, 0, 101);
 		var history = repository.history(scope.tenant(), id, 0, 101);
-		return new Detail(bill, lines.stream().map(this::lineView).toList(), effects.stream().limit(100).toList(),
+		boolean sourceSide = isSource(scope, bill);
+		return new Detail(bill, lines.stream().map(line -> lineView(line, sourceSide)).toList(),
+				effects.stream().limit(100).toList(),
 				history.stream().limit(100).map(this::historyView).toList(), actions(scope, bill), effects.size() > 100,
 				history.size() > 100);
 	}
@@ -117,11 +121,42 @@ public class WmsOrganizationTransferService {
 		return repository.history(scope.tenant(), id, (page - 1) * 100, 100).stream().map(this::historyView).toList();
 	}
 
+	/** 已核本侧仓查看权后分页读取本侧实际库存和流水。 */
 	public List<Effect> effects(String warehouse, Long id, int page) {
 		var scope = access.scope(warehouse, false);
 		own(scope, id, false);
 		require(page > 0 && page <= 10000, "实物分页无效");
-		return repository.effects(scope.tenant(), id, (page - 1) * 100, 100);
+		return repository.effects(scope, id, (page - 1) * 100, 100);
+	}
+
+	/**
+	 * 核本侧调拨单、正式库存流水和实际库存行。接收侧的新库存号只在其授权范围内读取。
+	 *
+	 * @param warehouse 当前实际参与方的仓库编码
+	 * @param id 所选正式组织调拨单主键
+	 * @return 本侧已核实物凭证；旧库未部署时为空
+	 */
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public OrganizationTransferView stockEvidence(String warehouse, Long id) {
+		var scope = access.scope(warehouse, false);
+		var bill = own(scope, id, false);
+		if (!repository.stockEvidenceInstalled()) {
+			return null;
+		}
+		String raw = repository.stockEvidence(scope, id);
+		if (raw == null) {
+			return null;
+		}
+		try {
+			var view = json.readValue(raw, OrganizationTransferView.class);
+			require(view != null && view.truncated() != null && view.evidenceGap() != null && view.transfers() != null
+						&& view.transfers().stream().allMatch(effect -> effect != null && id.toString().equals(effect.billId())
+								&& Objects.equals(bill.getBillNo(), effect.billNo())),
+					"本侧实物核验结果与原调拨单不一致");
+			return view;
+		} catch (JsonProcessingException exception) {
+			throw new CheckedException("本侧实物核验凭证格式无法核对", exception);
+		}
 	}
 
 	public Receipt lookup(String warehouse, String request) {
@@ -410,9 +445,11 @@ public class WmsOrganizationTransferService {
 						receipt.status(), receipt.completedTime(), scope.userId())) == 1, "组织调拨永久回执保存失败");
 	}
 
-	private LineView lineView(WmsOrganizationTransferLine line) {
+	/** 接收作业沿调拨明细 ID 执行。来源库存主键只向实际发出仓提供。 */
+	private LineView lineView(WmsOrganizationTransferLine line, boolean sourceSide) {
 		var source = stock.source(line);
-		return new LineView(line.getId(), line.getSourceStockId(), source.getMatCode(), source.getMatName(),
+		Long sourceStockId = sourceSide ? line.getSourceStockId() : null;
+		return new LineView(line.getId(), sourceStockId, source.getMatCode(), source.getMatName(),
 				source.getMatBatch(), source.getMatUnit(), source.getMatBarcode(),
 				Boolean.TRUE.equals(source.getSerialManaged()), source.getQualityStatus(), source.getQualityResult(),
 				line.getQuantity(), line.getReceivedQuantity(), line.getReturnedQuantity(), line.getExceptionQuantity(),

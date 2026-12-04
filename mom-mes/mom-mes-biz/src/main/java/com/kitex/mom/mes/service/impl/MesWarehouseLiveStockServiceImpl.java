@@ -139,7 +139,9 @@ public class MesWarehouseLiveStockServiceImpl extends ServiceImpl<MesWarehouseLi
 		boolean qualityBlocked = QualityQuantityStatusEnum.PENDING.name().equals(inspectionStatus)
 				|| QualityQuantityStatusEnum.REJECTED.name().equals(inspectionStatus)
 				|| QualityQuantityStatusEnum.PARTIAL.name().equals(inspectionStatus);
-		liveStockEntity.setStatus(qualityBlocked ? YesNoEnum.YES.getCode() : YesNoEnum.NO.getCode());
+		// 委外加工品已有质检结论。实物接回后仍保留原工序的所有权，等待受控生产处理。
+		boolean heldForOutsource = WarehouseInBizTypeEnum.OUTSOURCE_HANDOVER.getCode().equals(liveStock.getBizType());
+		liveStockEntity.setStatus(qualityBlocked || heldForOutsource ? YesNoEnum.YES.getCode() : YesNoEnum.NO.getCode());
 		if (!save(liveStockEntity)) {
 			throw new CheckedException("库存入库保存失败");
 		}
@@ -218,16 +220,31 @@ public class MesWarehouseLiveStockServiceImpl extends ServiceImpl<MesWarehouseLi
 								QualityQuantityStatusEnum.NOT_REQUIRED.name(),
 								QualityQuantityStatusEnum.RELEASED.name(),
 								"QUALIFIED", "RELEASE", "RECEIVE", "EXEMPTION"));
-		// 原GOOD倒冲、领出及独立NG倒冲共用同一原预留/BOM资格，不降级来源检查。
+		var assemblySource = lineage == null ? null : lineage.assemblySource();
+		Long recoveredReceiptId = assemblySource == null ? null : assemblySource.recoveredReleaseReceiptId();
+		Long transformReceiptId = lineage == null ? null : lineage.transformReleaseReceiptId();
+		// 原GOOD倒冲、领出及独立NG倒冲共用同一原预留/BOM资格。
 		if (MesMaterialSourceEligibility.requiresProductionContext(liveStock.getBizType())) {
 			var context = sourceEligibility.productionContext(liveStock, factory);
-			queryWrapper.lambda()
-					.and(scope -> scope.eq(MesWarehouseLiveStockEntity::getProduceTaskCode, context.produceTaskCode())
+			Long releaseReceiptId = recoveredReceiptId != null ? recoveredReceiptId : transformReceiptId;
+			queryWrapper.lambda().eq(releaseReceiptId != null, MesWarehouseLiveStockEntity::getQualityReleaseReceiptId,
+							releaseReceiptId)
+					.and(releaseReceiptId == null && assemblySource == null,
+							scope -> scope.eq(MesWarehouseLiveStockEntity::getProduceTaskCode, context.produceTaskCode())
 							.or().isNull(MesWarehouseLiveStockEntity::getProduceTaskCode).or()
 							.eq(MesWarehouseLiveStockEntity::getProduceTaskCode, ""));
 			sourceEligibility.constrain(queryWrapper, context.task(), liveStock.getRequirementMatCode(),
 					liveStock.getMatCode(), liveStock.getSubstituteRatio());
 		}
+		// 各质量放行库存由本类实际原件回执消费。普通库存查询、倒冲与自动分配沿正常可用库存。
+		queryWrapper.apply(transformReceiptId == null, """
+				NOT EXISTS (SELECT 1 FROM mom_mes.mes_inventory_quality_case qc
+					WHERE qc.id=mes_warehouse_live_stock.quality_origin_case_id AND qc.origin_type='TRANSFORM_NG')
+				""");
+		queryWrapper.apply(recoveredReceiptId == null, """
+				NOT EXISTS (SELECT 1 FROM mom_mes.mes_inventory_quality_case qc
+					WHERE qc.id=mes_warehouse_live_stock.quality_origin_case_id AND qc.origin_type='REWORK_COMPONENT')
+				""");
 		return queryWrapper;
 	}
 
@@ -330,13 +347,49 @@ public class MesWarehouseLiveStockServiceImpl extends ServiceImpl<MesWarehouseLi
 	@Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
 	public MesWarehouseStockOutReceiptDTO outStockWithReceipt(MesWarehouseLiveStockInoutDTO request,
 	                                                          MesWarehouseStockOutReceiptDTO.Lineage lineage) {
-		if (lineage == null) {
+		if (request == null || lineage == null) {
 			throw new CheckedException("内部原单位出库回执必须明确完整的库存预留谱系");
+		}
+		if (lineage.transformReleaseReceiptId() != null
+				&& (lineage.stockId() == null || lineage.transformReleaseReceiptId() <= 0
+				|| !"feeding".equals(request.getBizType()))) {
+			throw new CheckedException("转换放行只能按精确库存和实际放行回执定向供料");
+		}
+		if (lineage.assemblySource() != null) {
+			assertAssemblyHandover(request, lineage);
 		}
 		List<MesWarehouseStockOutReceiptDTO.Line> rows = applyStockOut(request, lineage, false);
 		return new MesWarehouseStockOutReceiptDTO("STOCK_LINE_V1", TenantContextHolder.getTenantId(),
 				requireStockScope(request), request.getBillId(), request.getBillNo(), request.getBizType(),
 				request.getMatCode(), request.getMatUnit(), request.getNum(), rows);
+	}
+
+	/** 依据原报工或质量放行回执，将同事务登记的唯一实物交给指定派工。 */
+	private void assertAssemblyHandover(MesWarehouseLiveStockInoutDTO request,
+			MesWarehouseStockOutReceiptDTO.Lineage lineage) {
+		var source = lineage.assemblySource();
+		String factory = requireStockScope(request);
+		Long reportId = source.sourceReportId();
+		Long releaseId = source.recoveredReleaseReceiptId();
+		boolean recovered = releaseId != null;
+		if (lineage.transformReleaseReceiptId() != null || lineage.stockId() == null || lineage.stockId() <= 0
+				|| recovered == (reportId != null) || (recovered ? releaseId <= 0 : reportId <= 0)
+				|| source.targetArrangeId() <= 0 || !Objects.equals(request.getSourceReportId(), reportId)
+				|| !WarehouseOutBizTypeEnum.FEEDING.getCode().equals(request.getBizType())
+				|| !(recovered ? "WIP" : "SEMI_FINISHED").equals(request.getMatDetailType()) || request.getNum() == null
+				|| BigDecimal.ONE.compareTo(request.getNum()) != 0 || StrUtil.isBlank(request.getMatBarcode())
+				|| Boolean.TRUE.equals(request.getAllowQualityBlocked())) {
+			throw new CheckedException("装配件领出须提供准确的原件来源、整件库存和实际接收派工");
+		}
+		Long tenant = TenantContextHolder.getTenantId();
+		Boolean authorized = recovered
+				? baseMapper.assemblyRecoveredComponentAuthorized(tenant, factory, lineage.stockId(), releaseId,
+						source.targetArrangeId())
+				: baseMapper.assemblySubassemblyAuthorized(tenant, factory, lineage.stockId(), reportId,
+						source.targetArrangeId());
+		if (!Boolean.TRUE.equals(authorized)) {
+			throw new CheckedException("原件尚未登记给当前实际派工，交接未扣库");
+		}
 	}
 
 	/**
@@ -364,7 +417,10 @@ public class MesWarehouseLiveStockServiceImpl extends ServiceImpl<MesWarehouseLi
 		if (nativeReceipt) {
 			proofCodec.quantity(proofCodec.amount(liveStock.getNum()), false, "实际出库原量");
 		}
-		boolean fifo = Boolean.TRUE.equals(mdmMaterial.getFifo());
+		// 旧件已按唯一序列号、库存和独立放行回执指定，缺历史生产日期不影响该件的确切归属。
+		boolean recovered = lineage != null && lineage.assemblySource() != null
+				&& lineage.assemblySource().recoveredReleaseReceiptId() != null;
+		boolean fifo = Boolean.TRUE.equals(mdmMaterial.getFifo()) && !recovered;
 		String orderByField = resolveFifoField(fifo, mdmMaterial.getFifoField());
 		java.time.LocalDate stockDate = java.time.LocalDate.now();
 		String policy = cn.hutool.json.JSONUtil.toJsonStr(Map.of("version", "STOCK_LINE_V1", "fifo", fifo,

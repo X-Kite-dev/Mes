@@ -146,9 +146,72 @@ public final class MdmPhysicalTransformStandardDTO {
          */
         private String processCode;
         /**
-         * 需要匹配的严格九字段政策JSON。
+         * 实际稳定路线节点。正式联产派工必填，历史同物料调用可空。
+         */
+        private String routeNodeCode;
+        /**
+         * 需要与工程原正文匹配的完整政策JSON。
          */
         private String policyJson;
+    }
+
+    /**
+     * MES 执行模板版本选择条件。范围不足时仍可回读当前保存的版本摘要。
+     */
+    @Data
+    public static class TemplateOptionsQuery {
+        /** 页面打开时的期望租户，仅用于拒绝迟到请求。 */
+        private String expectedTenantId;
+        /** 页面打开时的期望工厂，仅用于拒绝迟到请求。 */
+        private String expectedFactoryCode;
+        /** 当前模板物料编码。 */
+        private String materialCode;
+        /** 当前模板工程路线编码。 */
+        private String processRouteCode;
+        /** 当前模板精确路线节点编码。 */
+        private String routeNodeCode;
+        /** 当前模板主工序编码。 */
+        private String processCode;
+        /** 当前模板的完整转换规则文本。按正式联产标准选取时可空。 */
+        private String policyJson;
+        /** 选择已发布的联产拆分配置。只按真实物料、路线和节点取候选。 */
+        private Boolean jointOutput;
+        /** 当前已保存或选中的精确工程版本 ID，可空。 */
+        private String selectedId;
+        /** 候选页码，从 1 开始。 */
+        private int current = 1;
+        /** 单页候选条数，最多 50。 */
+        private int size = 20;
+    }
+
+    /**
+     * 可选择的新版本与当前引用的历史摘要分开回读，保持原工程 ID。
+     *
+     * @param tenantId 实际租户 ID 文本
+     * @param factoryCode 当前实际工厂
+     * @param current 返回页码
+     * @param total 符合范围、规则及发布状态的候选数
+     * @param records 本页可选版本
+     * @param selected 当前引用的同组织原版本，可空
+     */
+    public record TemplateOptions(String tenantId, String factoryCode, int current, long total,
+                                  List<TemplateOption> records, TemplateOption selected) {
+    }
+
+    /**
+     * 模板选版所需字段，不交付完整工程快照、依赖或审批人。
+     *
+     * @param id 精确工程版本 ID 文本
+     * @param standardNo 工程标准编码
+     * @param standardName 工程标准名称
+     * @param versionNo 工程发布版本号
+     * @param status 原标准状态
+     * @param releasedTime 首次发布时间文本，未发布为空
+     * @param selectable 该版本可按当前精确范围及规则引用
+     * @param policyJson 可引用联产标准的原规则，供模板自动装载，其他状态为空
+     */
+    public record TemplateOption(String id, String standardNo, String standardName, int versionNo, String status,
+                                 String releasedTime, boolean selectable, String policyJson) {
     }
 
     /**

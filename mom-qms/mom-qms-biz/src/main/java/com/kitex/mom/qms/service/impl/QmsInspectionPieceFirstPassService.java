@@ -174,6 +174,40 @@ public class QmsInspectionPieceFirstPassService {
 				a == null ? null : sampleCapturedAt);
 	}
 
+	/** 仅用于排除不可能竞争首判的候选。未知冻结依据保留待核。 */
+	record CandidateOrigin(String orderId, String routeNodeCode, String samplingBasisFingerprint) {
+		static final CandidateOrigin UNKNOWN = new CandidateOrigin(null, null, null);
+	}
+
+	/** 用已验证的冻结检验依据核候选的工单、稳定节点和抽检方式，独立于样本是否完整。 */
+	CandidateOrigin candidateOrigin(Long taskId) {
+		try {
+			var frozen = basis.authorizedView("PROCEDURE", taskId);
+			var original = frozen.original();
+			var current = frozen.current();
+			if (original == null || current == null) {
+				return CandidateOrigin.UNKNOWN;
+			}
+			var initialPlan = original.plan();
+			var currentPlan = current.plan();
+			boolean sampling = initialPlan != null && currentPlan != null
+					&& samplingMethod(initialPlan.method()) && samplingMethod(currentPlan.method());
+			String samplingBasis = sampling ? basis.currentFingerprint("PROCEDURE", taskId) : null;
+			var context = original.productionContext();
+			if (context == null || !Objects.equals(context, current.productionContext())) {
+				return new CandidateOrigin(null, null, samplingBasis);
+			}
+			QmsInspectionProductionBasisService.matches(context, current.task());
+			return new CandidateOrigin(context.orderId(), context.routeNodeCode(), samplingBasis);
+		} catch (RuntimeException failure) {
+			return CandidateOrigin.UNKNOWN;
+		}
+	}
+
+	private boolean samplingMethod(String method) {
+		return "FIXED".equals(method) || "RANDOM".equals(method) || "PENDING".equals(method);
+	}
+
 	/**
 	 * 核对当前实际工厂单件的制造出生、永久原首轮归属及原FULL样本；复检不计首轮，未证来源保留未知。
 	 *

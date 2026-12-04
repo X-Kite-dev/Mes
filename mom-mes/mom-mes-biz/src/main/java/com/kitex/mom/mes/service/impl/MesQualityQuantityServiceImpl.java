@@ -60,6 +60,14 @@ public class MesQualityQuantityServiceImpl implements MesQualityQuantityService 
         return reconcileQuantities(produceTaskCode, decision, null, null, false);
     }
 
+	/** {@inheritDoc} */
+	@Override
+	@Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY,
+			rollbackFor = Exception.class)
+	public MesQualityGateDecision reconcileForCombinedReport(String produceTaskCode, MesQualityGateDecision decision) {
+		return reconcileQuantities(produceTaskCode, decision, null, null, false, true);
+	}
+
     @Override
     @Transactional(rollbackFor = Exception.class)
     public MesQualityGateDecision reconcileEvent(String code, Long recordId, Long eventId, java.util.Date time) {
@@ -68,6 +76,12 @@ public class MesQualityQuantityServiceImpl implements MesQualityQuantityService 
 
     private MesQualityGateDecision reconcileQuantities(String produceTaskCode, MesQualityGateDecision decision,
                                                        ReworkQuantities rework, EventApplication event, boolean includeTotals) {
+		return reconcileQuantities(produceTaskCode, decision, rework, event, includeTotals, false);
+	}
+
+	/** 组合报工的额外事务要求只影响 PLAN 通知时序，原质量依据和库存动作继续复用。 */
+	private MesQualityGateDecision reconcileQuantities(String produceTaskCode, MesQualityGateDecision decision,
+			ReworkQuantities rework, EventApplication event, boolean includeTotals, boolean deferPlan) {
         String factory = FactoryContextHolder.getFactoryCode();
         if (TenantContextHolder.getTenantId() == null || TenantContextHolder.getTenantId() <= 0
                 || TenantContextHolder.getTenantSkip()
@@ -158,7 +172,7 @@ public class MesQualityQuantityServiceImpl implements MesQualityQuantityService 
                 MesTaskEntity task = source.task();
                 if (!"REWORK".equals(task.getResourceType())
                         && (task.getPlanNo() != null || task.getApsBatchNo() != null)) {
-                    if (eventControlled) sourceQuantityService.recordDeferred(task,
+                    if (eventControlled || deferPlan) sourceQuantityService.recordDeferred(task,
                             "QUALITY-REJECTED:" + report.getId() + ":"
                                     + report.getQualityRejectedNum().stripTrailingZeros().toPlainString(),
                             MesSourceQuantityKind.QUALITY_REJECTED, reject, String.valueOf(report.getId()),

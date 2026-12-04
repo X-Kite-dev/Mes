@@ -4,6 +4,9 @@ import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.util.IdUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.kitex.common.data.orgFilter.FactoryContextHolder;
+import com.kitex.common.data.tenant.TenantContextHolder;
+import com.kitex.mom.qms.mapper.QmsPieceReworkApprovalMapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
@@ -21,6 +24,8 @@ import com.kitex.mom.qms.entity.QmsBadInfoDetailEntity;
 import com.kitex.mom.qms.entity.QmsBadInfoEntity;
 import com.kitex.mom.qms.entity.QmsBadOperationEntity;
 import com.kitex.mom.qms.mapper.QmsBadInfoMapper;
+import com.kitex.mom.qms.mapper.QmsBatchReworkInstructionMapper;
+import com.kitex.mom.qms.mapper.QmsOutsourceInspectionStore;
 import com.kitex.mom.qms.service.QmsBadInfoDetailService;
 import com.kitex.mom.qms.service.QmsBadInfoService;
 import com.kitex.mom.qms.service.QmsBadOperationService;
@@ -66,7 +71,11 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
     private final QmsBadOperationService operationService;
     private final QmsMesReceiptReconcileQueue mesReceiptQueue;
     private final QmsMrbService mrbService;
+    private final QmsPieceReworkApprovalMapper pieceApprovals;
+    private final QmsBatchReworkInstructionMapper batchInstructions;
+    private final QmsInspectionHistorySupport inspectionAccess;
 	private final QmsNcrReworkRepository ncrReworkLedger;
+	private final QmsOutsourceInspectionStore outsourceInspections;
     @org.springframework.beans.factory.annotation.Value("${mom.quality-receipt-reconcile.read-secret:${MOM_MES_RECEIPT_READ_SECRET:}}")
     private String receiptReadSecret;
 
@@ -120,7 +129,24 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void add(QmsBadInfoEntity info) {
+        addCase(info, false);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(rollbackFor = Exception.class, propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public void addFromProcedureInspection(QmsBadInfoEntity info) {
+        require(info != null && "PROCEDURE".equals(info.getResourceType()), "须从正式工序检验登记不合格品单");
+        addCase(info, true);
+    }
+
+    private void addCase(QmsBadInfoEntity info, boolean fromProcedure) {
         require(info != null, "不合格品信息不能为空");
+		require(info.getBatchReworkSource() == null, "原生批量返工来源由正式工序检验确认");
+		if ("PURCHASE".equalsIgnoreCase(info.getResourceType())) {
+			require(!outsourceInspections.containsTask(info.getResourceTaskId()),
+					"委外实收不合格沿原隔离实物处置，不能从普通采购来料任务登记不合格单");
+		}
         require(!isSpecialReturn(info) && info.getWmsSpecialReturnTargetJson() == null,
                 "特殊退回必须从专用原件选择入口登记，普通填报不能写入冻结来源");
         if (isMesCase(info)) {
@@ -160,6 +186,23 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
                 .setUnJudgeNum(info.getNum()).setJudgedNum(BigDecimal.ZERO).setDisposedNum(BigDecimal.ZERO).setClosedNum(BigDecimal.ZERO)
                 .setStatus(WAIT_JUDGE).setDetectedBy(userCode(user)).setDetectedByName(userName(user))
                 .setDetectedTime(LocalDateTime.now());
+        // 逐件工序检验原件在 MES 线边。原报工待判由实物申请证实，避免按物料误隔离 WMS 其他批次。
+        boolean pieceCase = "PROCEDURE".equals(info.getResourceType()) && info.getResourceTaskId() != null
+                && pieceApprovals.installed() && pieceApprovals.procedureCase(
+                        TenantContextHolder.getTenantId(), FactoryContextHolder.getFactoryCode(),
+                        info.getResourceTaskId(), info.getNum());
+		boolean batchCase = !pieceCase && info.getResourceTaskId() != null && fromProcedure && batchCaseInstalled()
+				&& Boolean.TRUE.equals(batchInstructions.nativeCase(TenantContextHolder.getTenantId(),
+						FactoryContextHolder.getFactoryCode(), info.getResourceTaskId(), info.getNum()));
+        info.setPieceReworkSource(pieceCase);
+		if (batchCase) {
+			info.setTenantId(TenantContextHolder.getTenantId());
+			info.setFactoryCode(FactoryContextHolder.getFactoryCode()).setBatchReworkSource(true).setHoldSyncStatus("PENDING")
+					.setHoldSyncMessage("待沿原工序检验核对批量返工实物及 MES 交接回执");
+		}
+        if (pieceCase) {
+            info.setHoldSyncStatus("PENDING").setHoldSyncMessage("待从原工序检验任务核对 MES 实物");
+        }
         require(save(info), "NCR保存失败");
         var stored = getById(info.getId());
         require(stored != null && stored.getNum() != null && stored.getNum().compareTo(info.getNum()) == 0
@@ -167,7 +210,9 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
                 "NCR数据库数量精度不匹配，请先执行累计升级，已回滚且未调用WMS");
         saveOperation(info, null, info.getRequestId(), "CREATE", null, WAIT_JUDGE,
                 "发现不合格，数量=" + info.getNum());
-        syncInitialHold(info, "WMS-HOLD:" + info.getNcrNo());
+        if (!pieceCase && !batchCase) {
+            syncInitialHold(info, "WMS-HOLD:" + info.getNcrNo());
+        }
     }
 
     @Override
@@ -186,6 +231,7 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
 
         QmsBadInfoEntity info = lockInfo(req.getId());
         require(info != null, "NCR不存在");
+		assertOrdinaryCase(info);
         if (hasOperation(req.getRequestId())) {
             assertSameClassification(req);
             return;
@@ -196,11 +242,24 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
         }
         require("SUCCESS".equals(info.getHoldSyncStatus()), "库存尚未成功隔离，禁止MRB判定");
         require(!CLOSED.equals(info.getStatus()), "NCR已关闭");
+        if (Boolean.TRUE.equals(info.getPieceReworkSource())) {
+            requirePieceCaseWrite(info);
+            require(req.getProcedurePieceId() != null && BigDecimal.ONE.compareTo(req.getNum()) == 0,
+                    "请选择已核实的原返工实物，判定数量为一件");
+            var candidates = pieceApprovals.candidates(info.getTenantId(), info.getFactoryCode(), info.getId());
+            require(candidates.stream().anyMatch(p -> p.pieceId().equals(req.getProcedurePieceId().toString())),
+                    "该件未登记有效返工申请、已分类或已由质检签发");
+            require(info.getUnJudgeNum().subtract(BigDecimal.valueOf(pieceApprovals.reserved(info.getId())))
+                    .compareTo(req.getNum()) >= 0, "该不合格品单的未分类余额已被其他实物占用");
+        } else {
+            require(req.getProcedurePieceId() == null, "原不合格品单未纳入 MES 工序逐件处置");
+        }
         require(req.getNum().compareTo(value(info.getUnJudgeNum())) <= 0, "此次判定数量大于未判定数量");
 
         QmsBadInfoDetailEntity detail = new QmsBadInfoDetailEntity();
         BeanUtil.copyProperties(info, detail);
         detail.setId(null);
+        detail.setProcedurePieceId(req.getProcedurePieceId());
         detail.setDetailNo("NCRD-" + IdUtil.getSnowflakeNextIdStr()).setRequestId(req.getRequestId())
                 .setBadId(info.getId()).setJudgeNum(req.getNum()).setBadType(req.getBadType())
                 .setBadTypeName(req.getBadTypeName()).setBadReason(req.getBadReason()).setStatus(WAIT_MRB);
@@ -211,7 +270,7 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
         String afterStatus = req.getNum().compareTo(value(info.getUnJudgeNum())) == 0 ? WAIT_MRB : WAIT_JUDGE;
         info.setUnJudgeNum(value(info.getUnJudgeNum()).subtract(req.getNum()))
                 .setJudgedNum(value(info.getJudgedNum()).add(req.getNum())).setStatus(afterStatus);
-        updateById(info);
+        require(updateById(info), "不合格品分类数量更新失败");
         saveOperation(info, detail, req.getRequestId(), "CLASSIFY", WAIT_JUDGE, afterStatus,
                 "MRB分类=" + req.getBadType() + "，数量=" + req.getNum() + "，原因=" + req.getBadReason());
     }
@@ -223,6 +282,9 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
 		// 与返工准备/落账共用detail锁；重放MRB也不得越过未知验证意图。
 		QmsBadInfoDetailEntity detail = lockDetail(req.getDetailId());
 		require(detail != null, "不合格明细不存在");
+		QmsBadInfoEntity info = lockInfo(detail.getBadId());
+		require(info != null, "NCR不存在");
+		assertOrdinaryCase(info);
 		assertNoPendingRework(detail);
 		if (mrbService.replay(req)) {
 			return;
@@ -269,10 +331,12 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
 			return;
 		}
 		require(WAIT_MRB.equals(detail.getStatus()), "仅待MRB决策的明细允许处置");
-		QmsBadInfoEntity info = lockInfo(detail.getBadId());
-		require(info != null, "NCR不存在");
 		require("SUCCESS".equals(info.getHoldSyncStatus()), "库存隔离未成功，禁止处置");
 		mrbService.claim(req, info, detail);
+		if (detail.getProcedurePieceId() != null) {
+			publishPieceRework(info, detail, req);
+			return;
+		}
 		if (isMesCase(info)) {
 			var source = assertMesSource(info);
 			require(!Boolean.TRUE.equals(source.getIndivisible()) || detail.getJudgeNum().compareTo(info.getNum()) == 0,
@@ -336,6 +400,21 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
 						+ "，WMS=" + outcome.status() + "，说明=" + req.getHandleRemark());
 	}
 
+	/** 原 MRB 会签发布只批准这件实物，尚待车间按原申请执行判退及返工。 */
+	private void publishPieceRework(QmsBadInfoEntity info, QmsBadInfoDetailEntity detail, QmsBadHandleReq req) {
+		requirePieceCaseWrite(info);
+		require(Boolean.TRUE.equals(info.getPieceReworkSource()) && "REWORK".equals(req.getHandleResult())
+				&& BigDecimal.ONE.compareTo(detail.getJudgeNum()) == 0, "逐件分类请按原件发布返工");
+		var actor = currentUser();
+		detail.setHandleResult("REWORK").setHandleRemark(req.getHandleRemark()).setHandleFile(req.getHandleFile())
+				.setExpectedCompletionTime(req.getExpectedCompletionTime()).setHandlePersonId(userCode(actor))
+				.setHandlePersonName(userName(actor)).setHandleTime(new Date()).setStatus(WAIT_EXECUTION);
+		require(saveMrbDecision(detail), "逐件返工的 MRB 决策登记失败");
+		refreshHeader(info);
+		saveOperation(info, detail, req.getRequestId(), "MRB_DECIDE", WAIT_MRB, WAIT_EXECUTION,
+				"MRB 已批准原样本 " + detail.getProcedurePieceId() + " 返工 1 件，待车间签发过账");
+	}
+
 	@Override
 	@Transactional(rollbackFor = Exception.class)
 	public void verify(QmsBadVerifyReq req) {
@@ -348,7 +427,12 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
 		require(detail != null, "不合格明细不存在");
 		QmsBadInfoEntity info = lockInfo(detail.getBadId());
 		require(info != null, "NCR不存在");
+		assertOrdinaryCase(info);
 		assertNoPendingRework(detail);
+		if (detail.getProcedurePieceId() != null) {
+			verifyPieceRework(info, detail, req);
+			return;
+		}
 		// 必须早于hasOperation快捷返回；旧文本编号不能替代实作、独立复核和WMS永久终态。
 		require(isMesCase(info) || !"REWORK".equals(detail.getHandleResult()),
 				"仓储返工须使用原位返工完成/独立复核入口，旧验证不能办理REWORK");
@@ -402,16 +486,57 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
 				beforeStatus, detail.getStatus(), "验证=" + req.getResult() + "，说明=" + req.getRemark());
 	}
 
+    /** 工序逐件处置沿用质检原任务的实际工厂授权，复核范围及 NCR 归属。 */
+    private void requirePieceCaseWrite(QmsBadInfoEntity info) {
+        String factory = inspectionAccess.requireWrite();
+        require(Boolean.TRUE.equals(info.getPieceReworkSource())
+                && Objects.equals(info.getTenantId(), TenantContextHolder.getTenantId())
+                && Objects.equals(info.getFactoryCode(), factory), "逐件返工不合格品单不属于当前租户工厂");
+    }
+
+    /** 对已收到的同件复检结果独立结案，沿原处置明细记录一次验证。 */
+    private void verifyPieceRework(QmsBadInfoEntity info, QmsBadInfoDetailEntity detail, QmsBadVerifyReq req) {
+        requirePieceCaseWrite(info);
+        var actor = currentUser();
+        require(actor != null && !Objects.equals(userCode(actor), detail.getHandlePersonId()),
+                "请由非原处置人员核验复检与 MES 回执");
+        if (hasOperation(req.getRequestId())) {
+            long tenant = TenantContextHolder.getTenantId();
+            var previous = operationService.getOne(new LambdaQueryWrapper<QmsBadOperationEntity>()
+                    .eq(QmsBadOperationEntity::getTenantId, tenant)
+                    .eq(QmsBadOperationEntity::getFactoryCode, FactoryContextHolder.getFactoryCode())
+                    .eq(QmsBadOperationEntity::getRequestId, req.getRequestId())
+                    .eq(QmsBadOperationEntity::getDetailId, detail.getId())
+                    .eq(QmsBadOperationEntity::getOperatorCode, userCode(actor))
+                    .eq(QmsBadOperationEntity::getOperationType, "VERIFY_PASS"), false);
+            require(previous != null && "PASS".equals(req.getResult())
+                    && Objects.equals(req.getRemark(), detail.getVerificationRemark()), "原验证请求与本次不一致");
+            return;
+        }
+        require("PASS".equals(req.getResult()) && WAIT_EXECUTION.equals(detail.getStatus())
+                && pieceApprovals.passed(info.getTenantId(), info.getFactoryCode(), detail.getId()),
+                "须先取得原件合格复检及 MES 接收回执。复检不合格时保留原案待处理");
+        detail.setStatus(CLOSED).setVerificationResult("PASS").setVerificationRemark(req.getRemark())
+                .setVerifierCode(userCode(actor)).setVerifierName(userName(actor))
+                .setVerificationTime(LocalDateTime.now());
+        require(detailService.updateById(detail), "逐件返工验证未保存");
+        refreshHeader(info);
+        saveOperation(info, detail, req.getRequestId(), "VERIFY_PASS", WAIT_EXECUTION, CLOSED,
+                "原件复检合格且 MES 已接收，独立确认：" + req.getRemark());
+    }
+
     @Override
     @Transactional(rollbackFor = Exception.class)
 	public void retryHold(Long id) {
 		QmsBadInfoEntity info = lockInfo(id);
 		require(info != null, "NCR不存在");
+		assertOrdinaryCase(info);
 		require(!"LEGACY_CLOSED".equals(info.getStatus()), "历史已关闭NCR无需重新隔离");
 		if (isSpecialReturn(info) && "SUCCESS".equals(info.getHoldSyncStatus())) {
 			specialReturnTarget(info);
 			return;
 		}
+		require(!Boolean.TRUE.equals(info.getPieceReworkSource()), "请从原工序检验任务核对并申请返工实物");
 		require(!"SUCCESS".equals(info.getHoldSyncStatus()), "库存已经隔离成功，无需重试");
 		syncInitialHold(info, "WMS-HOLD:" + info.getNcrNo());
 	}
@@ -422,8 +547,10 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
 		QmsBadInfoDetailEntity detail = lockDetail(detailId);
 		require(detail != null, "不合格明细不存在");
 		assertNoPendingRework(detail);
+		require(detail.getProcedurePieceId() == null, "请从原工序检验任务查询该实物的返工回执");
 		require(Set.of(WAIT_WMS, WAIT_EXECUTION).contains(detail.getStatus()), "当前处置无需重试");
 		QmsBadInfoEntity info = lockInfo(detail.getBadId());
+		assertOrdinaryCase(info);
 		String before = detail.getStatus();
 		SyncOutcome outcome = syncDisposition(info, detail);
 		applyDispositionOutcome(detail, outcome);
@@ -477,6 +604,20 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
 		updateById(info);
 		saveOperation(info, null, UUID.randomUUID().toString(), "WMS_HOLD", null, info.getStatus(),
 				"库存隔离=" + outcome.status() + "，" + outcome.message());
+	}
+
+	private boolean batchCaseInstalled() {
+		Boolean available = batchInstructions.available(QmsBatchReworkInstructionService.NATIVE_CASE);
+		require(!Boolean.FALSE.equals(available), "原工序批量返工资格的数据库权限无法核实");
+		return Boolean.TRUE.equals(available);
+	}
+
+	/** 原生批量不合格品单沿原检验、实物交接及签发处理，不转入普通仓储处置。 */
+	private void assertOrdinaryCase(QmsBadInfoEntity info) {
+		if (info != null && "PROCEDURE".equals(info.getResourceType()) && batchCaseInstalled()) {
+			Boolean nativeCase = batchInstructions.nativeOwner(info.getTenantId(), info.getFactoryCode(), info.getId());
+			require(Boolean.FALSE.equals(nativeCase), "请从原工序检验核对批量返工申请、实物交接和正式签发");
+		}
 	}
 
     private SyncOutcome syncDisposition(QmsBadInfoEntity info, QmsBadInfoDetailEntity detail) {
@@ -676,6 +817,7 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
         var response = new com.kitex.mom.qms.dto.QmsMesCaseDecision();
         response.setNcr(info);
         response.setDetail(detail);
+        response.setDecisionSnapshot(mesReceiptQueue.publishedSnapshot(info, detail));
         return response;
     }
 
@@ -738,7 +880,7 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
                 && Objects.equals(info.getResourceTaskId(), job.getCaseId()) && Objects.equals(info.getTenantId(), job.getTenantId()) && Objects.equals(info.getFactoryCode(), job.getFactoryCode()), "对账NCR来源或归属变化");
         if (!Objects.equals(detail.getMesDecisionKey(), job.getDecisionKey()))
             return Map.of("status", "SUPERSEDED", "applied", 0, "message", "已有其他决策版本，停止重放旧决策");
-        require(job.getDecisionSnapshot().equals(com.kitex.mom.qms.dto.QmsMesCaseDecisionSnapshot.of(info, detail)), "本地决策证据变化，停止自动恢复并转人工核对");
+        mesReceiptQueue.validateDecision(info, detail, job);
         var query = new com.kitex.mom.mes.dto.MesCaseReceiptRead();
         query.setTenantId(job.getTenantId());
         query.setFactoryCode(job.getFactoryCode());
@@ -812,7 +954,7 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
         require(receipt.getId() != null && receipt.getOperatorId() != null && receipt.getDeciderId() != null
                 && Objects.equals(receipt.getDeciderId(), detail.getMesDeciderUserId()) && !Objects.equals(receipt.getOperatorId(), receipt.getDeciderId())
                 && Objects.equals(receipt.getDeciderCode(), detail.getHandlePersonId())
-                && Objects.equals(receipt.getDecisionSnapshot(), com.kitex.mom.qms.dto.QmsMesCaseDecisionSnapshot.of(info, detail)), "MES原始决策证据或独立人员身份不一致，不能补同步");
+                && Objects.equals(receipt.getDecisionSnapshot(), mesReceiptQueue.publishedSnapshot(info, detail)), "MES原始决策证据或独立人员身份不一致，不能补同步");
         String event = "MES-RECEIPT:" + receipt.getId();
         if (hasOperation(event)) return;
         String before = detail.getStatus();
@@ -955,7 +1097,7 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
         else if (info.getUnJudgeNum().signum() > 0) info.setStatus(WAIT_JUDGE);
         else if (details.stream().anyMatch(item -> WAIT_MRB.equals(item.getStatus()))) info.setStatus(WAIT_MRB);
         else if (details.stream().anyMatch(item -> WAIT_WMS.equals(item.getStatus()) || WAIT_EXECUTION.equals(item.getStatus())))
-            info.setStatus(isMesCase(info) ? WAIT_EXECUTION : WAIT_WMS);
+            info.setStatus(isMesCase(info) || Boolean.TRUE.equals(info.getPieceReworkSource()) ? WAIT_EXECUTION : WAIT_WMS);
         else if (details.stream().anyMatch(item -> WAIT_VERIFY.equals(item.getStatus()))) info.setStatus(WAIT_VERIFY);
         else if (closed.compareTo(value(info.getNum())) == 0) info.setStatus(CLOSED);
         require(updateById(info), "NCR数量进度保存失败");
@@ -1015,7 +1157,9 @@ public class QmsBadInfoServiceImpl extends ServiceImpl<QmsBadInfoMapper, QmsBadI
                 .eq(QmsBadInfoDetailEntity::getRequestId, req.getRequestId()), false);
         require(previous != null && Objects.equals(previous.getBadId(), req.getId()) && previous.getJudgeNum() != null
                 && previous.getJudgeNum().compareTo(req.getNum()) == 0 && Objects.equals(previous.getBadType(), req.getBadType())
-                && Objects.equals(previous.getBadReason(), req.getBadReason()), "判定请求号已用于不同NCR、数量或分类内容");
+                && Objects.equals(previous.getBadReason(), req.getBadReason())
+                && Objects.equals(previous.getProcedurePieceId(), req.getProcedurePieceId()),
+                "判定请求号已用于不同 NCR、实物、数量或分类内容");
     }
 
     private void saveOperation(QmsBadInfoEntity info, QmsBadInfoDetailEntity detail, String requestId,

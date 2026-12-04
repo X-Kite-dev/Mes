@@ -63,6 +63,7 @@ public final class MesProductionPauseDTO {
 	 * @param taskCode        可空的原工单编码
 	 * @param produceTaskCode 可空的原工序任务编码
 	 * @param arrangeCode     可空的原派工编码
+	 * @param arrangeId       下钻时使用的原派工主键
 	 * @param workshopCode    可空的原车间筛选
 	 * @param shiftCode       可空的原班次筛选
 	 * @param identifier      可空的原实物标识，保留原文
@@ -73,7 +74,7 @@ public final class MesProductionPauseDTO {
 	 */
 	@JsonInclude(JsonInclude.Include.ALWAYS)
 	public record Scope(String startTime, String endTime, String taskCode, String produceTaskCode,
-	                    String arrangeCode, String workshopCode, String shiftCode, String identifier,
+	                    String arrangeCode, String arrangeId, String workshopCode, String shiftCode, String identifier,
 	                    String identifierType,
 	                    String groupBy, int detailPage, int detailSize) {
 	}
@@ -86,6 +87,7 @@ public final class MesProductionPauseDTO {
 	 * @param taskCode        可空的原工单编码，缺失则来源不计时
 	 * @param produceTaskCode 可空的原工序任务编码
 	 * @param arrangeCode     可空的原派工编码，缺失则来源不计时
+	 * @param arrangeId       原暂停事实关联的派工主键
 	 * @param workshopCode    可空的原派工车间编码
 	 * @param shiftCode       可空的原派工班次编码
 	 * @param deviceCode      可空的原设备编码，不据此推断物理停机
@@ -101,7 +103,7 @@ public final class MesProductionPauseDTO {
 	 */
 	@JsonInclude(JsonInclude.Include.ALWAYS)
 	public record Source(String sourceType, String sourceId, String taskCode, String produceTaskCode,
-	                     String arrangeCode, String workshopCode, String shiftCode, String deviceCode,
+	                     String arrangeCode, String arrangeId, String workshopCode, String shiftCode, String deviceCode,
 	                     String workerCode,
 	                     String identifier, String identifierType, String kind, String startTime, String endTime,
 	                     String state, Boolean eligible, String reason) {

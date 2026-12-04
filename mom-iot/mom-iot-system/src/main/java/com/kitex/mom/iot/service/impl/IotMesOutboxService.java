@@ -16,6 +16,7 @@ import com.kitex.mom.iot.mapper.*;
 import com.kitex.mom.mes.api.feign.RemoteMesAutoReportService;
 import com.kitex.mom.mes.dto.MesAutoReportEventDTO;
 import com.kitex.mom.mes.dto.MesAutoReportResultDTO;
+import com.kitex.mom.mes.dto.MesMoldCycleDTO.Capture;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -26,12 +27,18 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import static com.kitex.mom.iot.service.impl.IotAlarmService.require;
 
-@Service @RequiredArgsConstructor @Slf4j
+/** 按同一来源号投递设备产出或模次计量，持久记录实际 MES 回执。 */
+@Service
+@RequiredArgsConstructor
+@Slf4j
 public class IotMesOutboxService {
+    private static final String MOLD_CYCLE_EVENT = "MOLD_CYCLE";
+    private static final String CAPTURE_REJECTED = "CAPTURE_REJECTED";
     private final IotMesOutboxMapper boxes;
     private final IotMesOutboxOperationMapper operations;
     private final IotDeviceEventMapper events;
@@ -42,11 +49,27 @@ public class IotMesOutboxService {
     @org.springframework.beans.factory.annotation.Value("${mom.iot.mes-outbox.enabled:false}")
     private boolean schedulerEnabled;
 
+    /** 生产产出与计量使用同一可靠投递流程，事件类型在首次入队时冻结。 */
+    static boolean isProductionEvidence(String eventType) {
+        return "PRODUCTION_OUTPUT".equalsIgnoreCase(eventType) || isMoldCycle(eventType);
+    }
+
+    /** 模次是设备读数证据，必须采用实际采集时刻和专用投递。 */
+    static boolean isMoldCycle(String eventType) {
+        return MOLD_CYCLE_EVENT.equalsIgnoreCase(eventType);
+    }
+
+    /** 重试查看锁内最新回执，避免旧的拒绝响应让已成功计量被重排。 */
+    private static boolean captureRejected(IotDeviceEventEntity event, IotMesOutbox outbox) {
+        return isMoldCycle(event.getEventType()) && StrUtil.isNotBlank(outbox.getReceiptJson())
+                && CAPTURE_REJECTED.equals(JSONUtil.parseObj(outbox.getReceiptJson()).getStr("status"));
+    }
+
     /** 原始事件与箱内事实同事务提交，绝不调用远端。历史记录只允许显式、有原因地补建。 */
     @Transactional(propagation=Propagation.MANDATORY)
     public IotMesOutbox enqueue(IotDeviceEventEntity event) {
         require(event != null && event.getId()!=null && Boolean.TRUE.equals(event.getScopeVerified())
-                && "PRODUCTION_OUTPUT".equalsIgnoreCase(event.getEventType()), "只接受已核验归属的生产产量原始事件");
+                && isProductionEvidence(event.getEventType()), "只接受已核验归属的生产设备原始事件");
         scope(event.getTenantId(),event.getFactoryCode());
         String snapshot=snapshot(event);
         var old=bySource(event.getId());
@@ -67,7 +90,7 @@ public class IotMesOutboxService {
     }
 
     public Map<String,Object> detail(Long eventId,long current) {
-        authorized(eventId,"read");
+        var event = authorized(eventId,"read");
         var box=bySource(eventId);
         if(box==null)return Map.of("exists",false,"schedulerEnabled",schedulerEnabled,"message","尚无投递箱；历史事件不会自动补报");
         var page=operations.selectPage(new Page<>(Math.max(1,current),20),new LambdaQueryWrapper<IotMesOutboxOperation>()
@@ -77,7 +100,8 @@ public class IotMesOutboxService {
                 .eq(IotMesOutbox::getDeviceId,box.getDeviceId()).eq(IotMesOutbox::getFactoryCode,box.getFactoryCode())
                 .lt(IotMesOutbox::getSourceId,box.getSourceId()).ne(IotMesOutbox::getStatus,"DELIVERED")
                 .orderByAsc(IotMesOutbox::getSourceId).last("LIMIT 1"));
-        return Map.of("exists",true,"schedulerEnabled",schedulerEnabled,"outbox",box,"operations",page,"blockers",blockers);
+        return Map.of("exists",true,"schedulerEnabled",schedulerEnabled,"outbox",box,"operations",page,"blockers",blockers,
+                "captureRejected", captureRejected(event, box));
     }
 
     @Transactional(rollbackFor=Exception.class)
@@ -95,12 +119,13 @@ public class IotMesOutboxService {
         }
         var existing=bySource(eventId);
         if(existing==null) {
-            require(!Set.of("SUCCESS","IGNORED").contains(StrUtil.blankToDefault(event.getMesForwardStatus(),"")),
-                    "历史成功或忽略事件不得补报；请在MES台账核验回执");
+            require(!Set.of("SUCCESS","IGNORED","CAPTURED").contains(StrUtil.blankToDefault(event.getMesForwardStatus(),"")),
+                    "已有终态的历史设备事件不得重新投递，请核对 MES 原回执");
             existing=enqueue(event);
         }
         var row=lock(existing.getId());
-        require(!"DELIVERED".equals(row.getStatus()),"MES已受理；业务失败或忽略请在MES自动报工台账处理，不能重复投递代替业务审批");
+        require(!"DELIVERED".equals(row.getStatus()) || captureRejected(event, row),
+                "MES已受理；请在原报工或计量凭证核对");
         require(!"SENDING".equals(row.getStatus()) || !row.getLeaseUntil().isAfter(LocalDateTime.now()),"正在投递，请等待当前租约结束");
         require(Objects.equals(snapshot(event),row.getPayloadJson()),"原始事实已变更，禁止重新冻结覆盖");
         row.setStatus("PENDING");row.setCycleAttempts(0);row.setNextAttemptTime(LocalDateTime.now());
@@ -156,17 +181,14 @@ public class IotMesOutboxService {
             require(device!=null && Objects.equals(device.getFactoryCode(),source.getFactoryCode())
                     && Objects.equals(device.getDeviceCode(),source.getDeviceCode()) && Objects.equals(device.getProductId(),source.getProductId())
                     && Objects.equals(device.getProductCode(),source.getProductCode()),"设备身份或产品归属已变更，请人工核实");
-            var payload=command(source);
-            var lookup=mes.receipt(payload);
-            require(lookup!=null && lookup.isOk(),"MES回执核验失败");
-            receipt=lookup.getData();
-            if(receipt==null || "RECEIVED".equals(receipt.getStatus())) {
-                var response=mes.accept(payload);
-                require(response!=null && response.isOk(),"MES未确认受理，请保留原事件号重试");receipt=response.getData();
-            }
-            require(receipt!=null && Objects.equals(receipt.getSourceEventId(),claimed.getSourceEventId()) && receipt.getEventId()!=null,
+            receipt = isMoldCycle(source.getEventType())
+                    ? forwardMoldCycles(source, claimed.getSourceEventId()) : forwardProduction(source);
+            require(receipt != null && Objects.equals(receipt.getSourceEventId(), claimed.getSourceEventId())
+                    && (receipt.getEventId() != null || CAPTURE_REJECTED.equals(receipt.getStatus())),
                     "MES回执来源事件不一致");
-            require(Set.of("SUCCESS","FAILED","IGNORED").contains(StrUtil.blankToDefault(receipt.getStatus(),"")),"MES尚未形成终态回执");
+            require(Set.of("SUCCESS","FAILED","IGNORED","CAPTURED",CAPTURE_REJECTED)
+                    .contains(StrUtil.blankToDefault(receipt.getStatus(),"")),
+                    "MES尚未形成终态回执");
             require(!"SUCCESS".equals(receipt.getStatus()) || receipt.getReportId()!=null,"MES成功回执缺少报工记录");
         } catch(Exception ex) { error=safe(ex.getMessage()); }
         final var accepted=receipt;final String failure=error;
@@ -213,8 +235,10 @@ public class IotMesOutboxService {
                 .eq(IotDeviceEventEntity::getTenantId,row.getTenantId()).eq(IotDeviceEventEntity::getFactoryCode,row.getFactoryCode())
                 .eq(IotDeviceEventEntity::getScopeVerified,true).set(IotDeviceEventEntity::getMesForwardStatus,status)
                 .set(IotDeviceEventEntity::getMesForwardMessage,StrUtil.isBlank(message)?"MES状态："+status:safe(message));
-        if(receipt!=null) update.set(IotDeviceEventEntity::getMesAutoReportEventId,receipt.getEventId())
-                .set(IotDeviceEventEntity::getMesReportId,receipt.getReportId());
+        if (receipt != null && !Set.of("CAPTURED", CAPTURE_REJECTED).contains(receipt.getStatus())) {
+            update.set(IotDeviceEventEntity::getMesAutoReportEventId, receipt.getEventId())
+                    .set(IotDeviceEventEntity::getMesReportId, receipt.getReportId());
+        }
         if(!"PENDING".equals(status))update.set(IotDeviceEventEntity::getMesForwardTime,LocalDateTime.now());
         int changed=events.update(null,update);
         // 来源被逻辑删除或归属已变化时，只落失败箱和审计，不写入别厂原始行，也不能无限卡在过期租约。
@@ -230,6 +254,65 @@ public class IotMesOutboxService {
         return JSONUtil.toJsonStr(Arrays.asList(e.getId(),e.getTenantId(),e.getFactoryCode(),e.getDeviceId(),e.getDeviceCode(),
                 e.getProductId(),e.getProductCode(),e.getIdentifier(),e.getEventType(),e.getEventTime()==null?null:e.getEventTime().toString(),e.getEventData()));
     }
+
+    /** 原产出事件沿现有自动报工入口，并优先查已提交的原回执。 */
+    private MesAutoReportResultDTO forwardProduction(IotDeviceEventEntity event) {
+        var payload = command(event);
+        var lookup = mes.receipt(payload);
+        require(lookup != null && lookup.isOk(), "MES回执核验失败");
+        var receipt = lookup.getData();
+        if (receipt == null || "RECEIVED".equals(receipt.getStatus())) {
+            var response = mes.accept(payload);
+            require(response != null && response.isOk(), "MES未确认受理，请保留原事件号重试");
+            return response.getData();
+        }
+        return receipt;
+    }
+
+    /** 设备模次走专用登记入口。重复投递同一设备原号只能取回同次计量。 */
+    private MesAutoReportResultDTO forwardMoldCycles(IotDeviceEventEntity event, String sourceEventId) {
+        if (event.getEventTime() == null || StrUtil.isBlank(event.getEventData())
+                || event.getEventData().length() > 20000) {
+            return rejectedCapture(sourceEventId, "设备模次须有实际结束读数时间和完整原数据");
+        }
+        JSONObject data = JSONUtil.parseObj(event.getEventData());
+        if (!(data.get("cycles") instanceof Number) || StrUtil.isBlank(data.getStr("measuredFrom"))
+                || StrUtil.isBlank(data.getStr("arrangeCode")) || StrUtil.isBlank(data.getStr("runCode"))) {
+            return rejectedCapture(sourceEventId, "设备模次原文须有增量、起始时间、原派工及实际生产段");
+        }
+        Capture command;
+        try {
+            command = new Capture(sourceEventId, event.getFactoryCode(), event.getDeviceCode(), event.getIdentifier(),
+                    data.getStr("arrangeCode"), data.getStr("runCode"),
+                    LocalDateTime.parse(data.getStr("measuredFrom")).toString(), event.getEventTime().toString(),
+                    new BigDecimal(data.get("cycles").toString()).intValueExact());
+        }
+        catch (ArithmeticException | DateTimeParseException failure) {
+            return rejectedCapture(sourceEventId, "设备模次须为整模增量，起始时间使用工厂本地标准时间格式");
+        }
+        var response = mes.captureMoldCycles(command);
+        require(response != null && response.isOk(),
+                response == null ? "MES未返回设备模次受理结果" : response.getMsg());
+        var result = response.getData();
+        require(result != null, "MES设备模次结果未知，请重试同一原号");
+        if (result.evidence() == null && StrUtil.isNotBlank(result.rejection())) {
+            return rejectedCapture(sourceEventId, result.rejection());
+        }
+        var evidence = result.evidence();
+        require(evidence != null && evidence.id() != null && StrUtil.isBlank(result.rejection())
+                && command.equals(evidence.measurement()),
+                "MES设备计量回执与原读数不一致");
+        return new MesAutoReportResultDTO().setEventId(Long.valueOf(evidence.id())).setSourceEventId(sourceEventId)
+                .setArrangeCode(command.arrangeCode()).setStatus("CAPTURED")
+                .setMessage("已接收 " + command.cycles() + " 模，等待原派工核对逐穴结果");
+    }
+
+    /** 已确定未生成计量的业务拒绝留在原投递账，可在核清原因后用同号重新排队。 */
+    private MesAutoReportResultDTO rejectedCapture(String sourceEventId, String reason) {
+        return new MesAutoReportResultDTO().setSourceEventId(sourceEventId)
+                .setStatus(CAPTURE_REJECTED).setMessage(reason);
+    }
+
     private MesAutoReportEventDTO command(IotDeviceEventEntity event) {
         require(event.getEventTime()!=null && (event.getEventData()==null || event.getEventData().length()<=20000),"事件时间缺失或MES报文超过20000字，不裁剪原始事实");
         JSONObject data=StrUtil.isBlank(event.getEventData())?new JSONObject():JSONUtil.parseObj(event.getEventData());

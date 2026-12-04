@@ -46,10 +46,11 @@ public interface MesTaskArrangeService extends IService<MesTaskArrangeEntity> {
      * @param taskCode 当前实际组织的原工单编码
      * @param lines 有序分配行，每行产生一条真实派工，回传列表顺序一致
      * @param beforeSave 必须在同一事务写完整命令和配额；失败使实际派工一起回滚
+     * @param batchReworkAuthorized 本事务已核实批返工原件及整批派工范围
      * @return 本次实际保存的派工，严格与输入顺序一致
      */
     List<MesTaskArrangeEntity> arrangeAllocated(String taskCode, List<MesDispatchAllocationDTO.Line> lines,
-            Consumer<List<MesTaskArrangeEntity>> beforeSave);
+            Consumer<List<MesTaskArrangeEntity>> beforeSave, boolean batchReworkAuthorized);
 
     /**
      * 修正审批事务的窄补派入口；不能绕过精确来源、员工和候选资源约束。
@@ -60,6 +61,13 @@ public interface MesTaskArrangeService extends IService<MesTaskArrangeEntity> {
      * 现场任务按当前租户工厂、班次、人员和工位统一查询，和状态计数保持同一口径。
      */
     IPage<MesTaskArrangeEntity> padPage(Page<MesTaskArrangeEntity> page, MesTaskArrangeEntity query);
+
+	/**
+	 * 从当前实际租户工厂读取准确的派工详情和现场停留标记。
+	 * @param id 实际派工主键
+	 * @return 当前实际工厂的派工明细
+	 */
+	MesTaskArrangeEntity observeScopedDetail(Long id);
 
     /**
      * 根据工位获取正在加工的任务
@@ -135,6 +143,39 @@ public interface MesTaskArrangeService extends IService<MesTaskArrangeEntity> {
      */
     void receive(Long id, String worksiteCode);
 
+	/**
+	 * 核对实际派工的原实物及当前接收状态，或读取指定原动作的已提交回执。
+	 * @param id 实际派工主键
+	 * @param actionId 原动作 UUID，空值读取当前状态
+	 * @return 当前批返工原件或历史回执，普通派工和不存在的指定动作返回空
+	 */
+	MesBatchReworkStationDTO.View readBatchStationReceipt(Long id, String actionId);
+
+	/**
+	 * 由原派工员工在指定实际工位确认全部判退实物并办理普通派工接收。
+	 * @param id 实际派工主键
+	 * @param raw 含原 UUID、指定工位和逐笔实际证据的命令 JSON
+	 * @return 同事务提交的到站实际回执，同原号返回首次回执
+	 */
+	MesBatchReworkStationDTO.View receiveBatchStation(Long id, String raw);
+
+	/**
+	 * 读取同实际派工当前首次开工状态或指定原动作的已提交回执。
+	 * @param id 当前实际工厂的派工主键
+	 * @param actionId 开工原动作 UUID，空值查询当前状态
+	 * @return 批返工开工原件，普通派工及未受理的指定动作返回空
+	 */
+	MesBatchReworkStartDTO.View readBatchStart(Long id, String actionId);
+
+	/**
+	 * 由原派工员工确认实际签收并沿标准资源和物料门禁开始实际生产。
+	 * @param id 当前实际工厂的派工主键
+	 * @param raw 本次开工 UUID、原工位签收 UUID、实际工位的命令 JSON
+	 * @param mobile 是否从移动执行入口发起，须符合冻结的移动策略
+	 * @return 原动作已提交的正式开工回执，绑定实际生产首段
+	 */
+	MesBatchReworkStartDTO.View startBatch(Long id, String raw, boolean mobile);
+
     /**
      * 由获派人员提交整套扫码编码，按原工艺节点、设备和冻结寿命用量复核后领用。
      * @param dto 原派工主键和本次扫描的实物编码
@@ -147,6 +188,13 @@ public interface MesTaskArrangeService extends IService<MesTaskArrangeEntity> {
      * @return 按工装编码排序的执行明细，尚未领用时为空
      */
     List<MesToolingExecutionEntity> listToolingExecutions(Long arrangeId);
+
+    /**
+     * 读取可办理轮次、当前派工状态和各轮真实工装原账，供工站按实际轮次扫码。
+     * @param arrangeId 已认证工厂中的派工主键
+     * @return 当前轮次和历史领还明细
+     */
+    MesToolingCheckInDTO.ExecutionScope toolingExecutionScope(Long arrangeId);
 
     /**
      * 核对原派工已释放的固定用量，沿用原扣减或补记缺失流水。
@@ -190,6 +238,23 @@ public interface MesTaskArrangeService extends IService<MesTaskArrangeEntity> {
      * @param id
      */
     void finish(Long id);
+
+    /**
+     * 查询批返工实际派工的未报余额或已提交完工凭证。
+     * @param id 同厂实际派工主键
+     * @param actionId 要恢复的原完工 UUID，空值读取当前状态
+     * @return 当前资格、正式原回执或无对应原件时的空值
+     */
+    MesBatchReworkFinishDTO.View readBatchFinish(Long id, String actionId);
+
+    /**
+     * 原派工员工结束已全部报工的返工批次，待复检产出同时冻结。
+     * @param id 同厂实际派工主键
+     * @param raw 原完工及原首次实际开工动作
+     * @param mobile 是否经由受信的移动完工入口
+     * @return 正式完工和首段结束回执
+     */
+    MesBatchReworkFinishDTO.View finishBatch(Long id, String raw, boolean mobile);
 
     /**
      * 按当前工厂、工位和设备办理开机或完成已开始的换模。

@@ -179,8 +179,9 @@ public class QmsReworkOrderServiceImpl
             return row;
         }
         row.setMesTaskCode(response.getData()).setStatus("MES_CREATED").setLastError(null);
-        markHandleDispatched(row);
+        // 处置明细登记已下发时，数据库需能从原协调单核对同一笔 MES 接单结果。
         write(row);
+        markHandleDispatched(row);
         return row;
     }
 
@@ -257,7 +258,7 @@ public class QmsReworkOrderServiceImpl
                                     .setStandardId(original.standardId())
                                     .setBatchNo(row.getBatchNo())
                                     .setNum(quantity)
-                                    .setInspectionNum(original.inspectionNum())
+                                    .setInspectionNum(original.inspectionNum() == null ? null : Math.min(quantity, original.inspectionNum()))
                                     .setLabelType(original.label())
                                     .setDeptCode(original.dept())
                                     .setOrderNo(row.getMesTaskCode()));

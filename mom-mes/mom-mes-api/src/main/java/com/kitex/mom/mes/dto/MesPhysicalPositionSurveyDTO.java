@@ -1,5 +1,6 @@
 package com.kitex.mom.mes.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.Data;
 
 import java.util.List;
@@ -20,7 +21,7 @@ public final class MesPhysicalPositionSurveyDTO {
     @Data
     public static class Body {
         /**
-         * 独立协议版本MES_PHYSICAL_POSITION_SURVEY_V1。
+         * 位置采集协议；V1 为同质拆板，V2 为冻结逐板位联产规格。
          */
         private String version;
         /**
@@ -97,7 +98,7 @@ public final class MesPhysicalPositionSurveyDTO {
          */
         private String stockId;
         /**
-         * 正量精确当量；一个STOCKED位置全部分配合计1。
+         * 正量精确当量；V1 的库存化位置合计为 1，V2 合计为该板位的冻结工程当量。
          */
         private String quantity;
     }
@@ -150,6 +151,21 @@ public final class MesPhysicalPositionSurveyDTO {
      */
     @Data
     public static class Receipt {
+        /**
+         * 联产位置采集的永久协议版本；旧同质拆板不返回此附加字段。
+         */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private String surveyProtocol;
+        /**
+         * 联产冻结工程的共同当量单位，独立于每片的原生库存单位。
+         */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private String equivalentUnit;
+        /**
+         * 原完整联产布局的逐位工程规格，保留采集时的冻结顺序。
+         */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private List<PositionSpecification> positionSpecifications;
         /**
          * 永久原采集号，不因结果不明另号重投。
          */
@@ -277,6 +293,16 @@ public final class MesPhysicalPositionSurveyDTO {
     @Data
     public static class Preview {
         /**
+         * 联产冻结工程的共同核量单位，旧同质拆板为空。
+         */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private String equivalentUnit;
+        /**
+         * 按原布局排序的冻结逐位规格，端侧可据此显示当量并填写来源分配。
+         */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private List<PositionSpecification> positionSpecifications;
+        /**
          * 独立预检版本。
          */
         private String version;
@@ -376,5 +402,18 @@ public final class MesPhysicalPositionSurveyDTO {
          * 当前位置预检与永久执行的边界。
          */
         private String message;
+    }
+
+    /**
+     * 一片完整板位在原发布工程中的身份和计量。仅服务器根据原派工冻结工程计算。
+     *
+     * @param positionCode 原完整布局的板位编码
+     * @param outputSpecKey 原联产只读规格键
+     * @param materialCode 该板位产出的实际物料
+     * @param unit 该实物的原生库存单位
+     * @param equivalentQuantity 一件完整实物在共同单位下的正量文本
+     */
+    public record PositionSpecification(String positionCode, String outputSpecKey, String materialCode, String unit,
+                                        String equivalentQuantity) {
     }
 }

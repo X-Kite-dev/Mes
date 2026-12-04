@@ -966,6 +966,7 @@ public class PlnSchedulingAgentServiceImpl implements PlnSchedulingAgentService 
                     .setCandidateFingerprint(candidateFingerprint).setTradeoffSummary(tradeoff(task))
                     .setImpactedPlanCount(details.size()).setPriorityPlanImpacts(planImpacts)
                     .setPlanImpactTruncated(details.size() > planImpacts.size())
+                    .setToolingLife(PlnToolingWindowService.summarize(operations))
                     .setResourceHotspots(resourceHotspots)
                     .setResourceHotspotTruncated(resourceDayCount(task.getCandidateMetricsSnapshot())
                             > resourceHotspots.size()));

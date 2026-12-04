@@ -1,5 +1,6 @@
 package com.kitex.mom.mes.service.impl;
 
+import cn.hutool.core.util.IdUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
 
@@ -45,7 +46,15 @@ public class MesWipTransferService {
     private final MesWipTransferRequestStore requestStore;
     private final MesWipDispatchTargetService dispatchTargets;
     private final MesWipRedirectEffects redirects;
+	private final MesWipSignedReturnService signedReturns;
 
+	/**
+	 * 核对当前工厂的精确在制库存并返回发出前的实物及生产目标选择要求。
+	 *
+	 * @param id 原库存主键
+	 * @return 发出预览，包含是否须选择直接后继派工
+	 * @throws CheckedException 库存无法核实、在制数量未知或原生规范码不一致
+	 */
     public Map<String, Object> source(Long id) {
         String factory = access.require("read");
         require(id != null, "须提供精确库存ID");
@@ -67,6 +76,20 @@ public class MesWipTransferService {
         result.put("inspectionStatus", s.getInspectionStatus());
         result.put("stockStatus", s.getStatus());
         result.put("factoryCode", factory);
+		// 只预览该件的生产性交接要求，发出时仍锁原生规范码并重新校验目标。
+		boolean productionTargetRequired = false;
+		if (StrUtil.isNotBlank(s.getMatBarcode()) && Boolean.TRUE.equals(transfers.localSerialOriginInstalled())) {
+			String serial = transfers.localSerialOrigin(s.getTenantId(), factory, s.getId());
+			require(serial == null || serial.equals(s.getMatBarcode()), "委外衔接单件的当前条码与原生规范码不一致");
+			productionTargetRequired = serial != null;
+		}
+		result.put("productionTargetRequired", productionTargetRequired);
+		if (productionTargetRequired) {
+			var signedReturn = signedReturns.basis(s.getTenantId(), factory, s.getId(), null);
+			if (signedReturn != null) {
+				result.put("signedReturnSource", signedReturn);
+			}
+		}
         return result;
     }
 
@@ -122,7 +145,18 @@ public class MesWipTransferService {
                                 .eq(MesWipTransferOperationEntity::getFactoryCode, factory)
                                 .eq(MesWipTransferOperationEntity::getTransferId, id)
                                 .orderByDesc(MesWipTransferOperationEntity::getId));
-        return Map.of("transfer", redirects.display(doc), "operations", history);
+		var result = new LinkedHashMap<String, Object>();
+		result.put("transfer", redirects.display(doc));
+		result.put("operations", history);
+		var returnOf = signedReturns.dispatch(doc);
+		if (returnOf != null) {
+			result.put("signedReturnOf", returnOf.originalTransferId());
+		}
+		var signedReturn = signedReturns.basis(doc.getTenantId(), factory, null, doc.getId());
+		if (signedReturn != null) {
+			result.put("signedReturnSource", signedReturn);
+		}
+		return result;
     }
 
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
@@ -156,6 +190,7 @@ public class MesWipTransferService {
         }
         requestStore.assertOpen(c, factory);
         MesWipTransferEntity doc;
+		MesWipSignedReturnService.Basis signedReturn = null;
         MesWipTransferOperationEntity op = new MesWipTransferOperationEntity();
         op.setTenantId(TenantContextHolder.getTenantId());
         op.setFactoryCode(factory);
@@ -181,6 +216,7 @@ public class MesWipTransferService {
             require(
                     observed != null && observed.getSourceReportId() != null,
                     "转运须有本厂有效原报工库存，不按批次猜测");
+			boolean tracked = lockLocalSerial(factory, observed.getId(), observed.getMatBarcode());
             lockReport(observed.getSourceReportId(), factory);
             var source =
                     stocks.selectOne(
@@ -235,6 +271,25 @@ public class MesWipTransferService {
                     "缺少唯一同厂原派工，无法核验实物标识粒度");
             ReportModeEnum mode =
                     ReportModeEnum.fromCodes(arrange.getReportMode(), arrange.getRouteType());
+			if (tracked) {
+				require(
+						Objects.equals(observed.getMatBarcode(), source.getMatBarcode())
+								&& Objects.equals(mode.getCode(), report.getReportMode())
+								&& (mode == ReportModeEnum.ONE_CODE
+										|| mode == ReportModeEnum.PACKAGE_ONE_CODE)
+								&& source.getNum().compareTo(BigDecimal.ONE) == 0,
+						"委外衔接单件必须沿原报工方式及规范码整件转运");
+				// 同一件仍计在原待装或封箱时，不得同时登记为独立在途件。
+				if (mode == ReportModeEnum.PACKAGE_ONE_CODE) {
+					require(!transfers.hasActivePackageMembership(
+								source.getTenantId(), factory, report.getId(), source.getMatBarcode()),
+							"该件仍在原待装清单或包装箱中，请先办理原包装解除再单件发出");
+				}
+				if (c.getDispatchTarget() == null) {
+					signedReturn = signedReturns.basis(source.getTenantId(), factory, source.getId(), null);
+					require(signedReturn != null, "须选定原冻结路线的直接后继或从实际签收账发起原路退回");
+				}
+			}
             if (mode.isIdentifierRequired()) {
                 require(
                         StrUtil.isNotBlank(source.getMatBarcode())
@@ -270,6 +325,14 @@ public class MesWipTransferService {
             require(Boolean.TRUE.equals(c.getConditionConfirmed()), "请确认实物身份、数量和质量条件");
             var from = location(c.getFromLocationCode(), factory);
             var to = location(c.getToLocationCode(), factory);
+			if (signedReturn != null) {
+				signedReturns.checkLocations(signedReturn, from, to);
+			}
+			if (tracked) {
+				require(
+						from.getId() != null && from.getId() > 0,
+						"须确认委外衔接单件的原发出库位身份");
+			}
             require(!from.getLocationCode().equals(to.getLocationCode()), "来源与目标现场库位不能相同");
             require(
                     StrUtil.isNotBlank(from.getWarehouseCode())
@@ -356,17 +419,26 @@ public class MesWipTransferService {
             op.setEvidence(JSONUtil.toJsonStr(evidence));
         } else {
             require(c.getTransferId() != null && c.getSourceStockId() == null, "交接命令须指定转运单，不能另选库存");
-            doc =
+			var observed =
                     transfers.selectOne(
                             scope(factory).eq(MesWipTransferEntity::getId, c.getTransferId()));
-            require(doc != null, "当前工厂转运单不存在");
-            lockReport(doc.getSourceReportId(), factory);
+			require(observed != null, "当前工厂转运单不存在");
+			boolean tracked =
+					lockLocalSerial(factory, observed.getSourceStockId(), observed.getMatBarcode());
+			lockReport(observed.getSourceReportId(), factory);
             doc =
                     transfers.selectOne(
                             scope(factory)
                                     .eq(MesWipTransferEntity::getId, c.getTransferId())
                                     .last("FOR UPDATE"));
             require(doc != null && !"CLOSED".equals(doc.getStatus()), "转运已结清，不得重复交接");
+			if (tracked) {
+				require(
+						Objects.equals(doc.getSourceStockId(), observed.getSourceStockId())
+								&& Objects.equals(doc.getSourceReportId(), observed.getSourceReportId())
+								&& Objects.equals(doc.getMatBarcode(), observed.getMatBarcode()),
+						"委外衔接单件的转运来源已变化，请核对原发出单");
+			}
             require(
                     Objects.equals(doc.getRevision(), c.getExpectedRevision()),
                     "转运已被其他命令推进，请刷新核对原回执后操作");
@@ -428,6 +500,12 @@ public class MesWipTransferService {
                     String target = redirects.receivingTarget(doc, returning);
                     require(target.equals(c.getScannedLocationCode()), "扫描库位与本次接收目标不一致");
                     var loc = location(target, factory);
+					if (tracked) {
+						require(
+								returning || redirect == null,
+								"委外衔接单件的接收目标已改向，请按原发出办理退回");
+						verifyTrackedReceiptLocation(doc, loc, returning);
+					}
                     if (!returning && redirect != null)
                         require(
                                 Objects.equals(
@@ -467,7 +545,7 @@ public class MesWipTransferService {
                     result.setPhysicalLocationName(loc.getLocationName());
                     result.setPhysicalConfirmedTime(LocalDateTime.now());
                     if (quarantine) {
-                        result.setQualityCaseId(cn.hutool.core.util.IdUtil.getSnowflakeNextId());
+						result.setQualityCaseId(IdUtil.getSnowflakeNextId());
                         result.setStatus("1");
                         result.setInspectionStatus("PENDING");
                         result.setJudgeStatus(null);
@@ -475,6 +553,20 @@ public class MesWipTransferService {
                         result.setQualityOriginCaseId(null);
                         result.setQualityReleaseReceiptId(null);
                     }
+					if (tracked) {
+						// 先确定原生库存、操作的完整身份，提交时核同一事务的实际接收效果。
+						result.setId(IdUtil.getSnowflakeNextId());
+						op.setId(IdUtil.getSnowflakeNextId());
+						require(
+								Boolean.TRUE.equals(transfers.prepareLocalSerialReceive(
+										doc.getTenantId(),
+										factory,
+										doc.getId(),
+										result.getId(),
+										op.getId(),
+										c.getOperationType())),
+								"委外衔接单件的原发出、实收库存或接收原件无法核对");
+					}
                     require(stocks.insert(result) == 1, "实收库存保存失败，已回滚");
                     var saved = stocks.selectById(result.getId());
                     require(
@@ -504,7 +596,9 @@ public class MesWipTransferService {
                                             "result",
                                             saved)));
                     if (quarantine) {
-                        op.setId(cn.hutool.core.util.IdUtil.getSnowflakeNextId());
+						if (op.getId() == null) {
+							op.setId(IdUtil.getSnowflakeNextId());
+						}
                         op.setQualityCaseId(result.getQualityCaseId());
                         var incident = new MesInventoryQualityCaseEntity();
                         incident.setId(result.getQualityCaseId());
@@ -571,8 +665,59 @@ public class MesWipTransferService {
         op.setAfterRemaining(doc.getRemainingQuantity());
         op.setAfterStatus(doc.getStatus());
         require(operations.insert(op) == 1, "转运永久回执保存失败，已回滚");
+		if (signedReturn != null) {
+			signedReturns.register(doc, signedReturn);
+		}
         return Map.of("transfer", doc, "operation", op, "replayed", false);
     }
+
+	/** 已追踪单件先锁规范码，再锁原报工及库存或转运单，和原件耗用、归还使用同一把锁。 */
+	private boolean lockLocalSerial(String factory, Long stockId, String barcode) {
+		if (StrUtil.isBlank(barcode) || !Boolean.TRUE.equals(transfers.localSerialOriginInstalled())) {
+			return false;
+		}
+		Long tenant = TenantContextHolder.getTenantId();
+		String serial = transfers.localSerialOrigin(tenant, factory, stockId);
+		if (serial == null) {
+			return false;
+		}
+		require(serial.equals(barcode), "委外衔接单件的当前条码与原生规范码不一致");
+		transfers.lockLocalSerial(tenant, factory, serial);
+		return true;
+	}
+
+	/** 实收按原发出工序目标的库位主键核对，退回按原发出库位主键核对。 */
+	private void verifyTrackedReceiptLocation(
+			MesWipTransferEntity doc, MdmWarehouseLocationEntity location, boolean returning) {
+		var originals = operations.selectList(
+				new LambdaQueryWrapper<MesWipTransferOperationEntity>()
+						.eq(MesWipTransferOperationEntity::getTenantId, doc.getTenantId())
+						.eq(MesWipTransferOperationEntity::getFactoryCode, doc.getFactoryCode())
+						.eq(MesWipTransferOperationEntity::getTransferId, doc.getId())
+						.eq(MesWipTransferOperationEntity::getSequenceNo, 1L)
+						.last("LIMIT 2"));
+		String expectedId;
+		if (returning) {
+			MesWipTransferOriginVerifier.verify(doc, originals);
+			expectedId = JSONUtil.parseArray(doc.getLocationSnapshot()).getJSONObject(0).getStr("id");
+		} else {
+			var signedReturn = signedReturns.dispatch(doc);
+			if (signedReturn != null) {
+				MesWipTransferOriginVerifier.verify(doc, originals);
+				expectedId = signedReturn.toLocationId();
+			}
+			else {
+				var target = MesWipDeliveryBoundOrigin.freeze(doc, originals);
+				require(target != null, "委外衔接单件缺少实际发出时冻结的后继工位和接收位置");
+				expectedId = target.reference().point().id();
+			}
+		}
+		require(
+				location.getId() != null
+						&& location.getId() > 0
+						&& location.getId().toString().equals(expectedId),
+				"扫描库位身份与原交接依据不一致，请核对原库位");
+	}
 
     private MdmWarehouseLocationEntity location(String code, String factory) {
         require(StrUtil.isNotBlank(code), "须扫描或填写实际现场库位编码");

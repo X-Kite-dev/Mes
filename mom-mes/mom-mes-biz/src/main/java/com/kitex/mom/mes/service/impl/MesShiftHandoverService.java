@@ -276,8 +276,12 @@ public class MesShiftHandoverService {
         snapshot.put("reports", r);
         snapshot.put("unqualified", u);
         if (includeLabor) {
+            boolean classifiedLabor = laborEntries.preparationLedgerExists();
             var labor = laborEntries.selectList(new LambdaQueryWrapper<MesLaborEntry>().eq(MesLaborEntry::getTenantId, TenantContextHolder.getTenantId()).eq(MesLaborEntry::getFactoryCode, f)
                     .in(MesLaborEntry::getArrangeCode, c.getArrangeCodes()).in(MesLaborEntry::getStatus, "APPROVED", "VOID_PENDING")
+                    // V2 班次交接保持原加工工时口径。现场准备由班组工时归集。
+                    .apply(classifiedLabor, "NOT (COALESCE(jsonb_extract_path_text(CAST(source_json AS jsonb),"
+                            + "'segmentType'),'RUN')='SETUP' AND mom_mes.labor_setup_eligible_515(segment_id))")
                     .lt(MesLaborEntry::getLaborStart, c.getWindowEnd()).gt(MesLaborEntry::getLaborEnd, c.getWindowStart()).orderByAsc(MesLaborEntry::getId).last("LIMIT 5001"));
             require(labor.size() <= 5000, "有效工时超过5000条，请明确拆组，不截断");
             Map<String, Map<String, Object>> totals = new TreeMap<>();

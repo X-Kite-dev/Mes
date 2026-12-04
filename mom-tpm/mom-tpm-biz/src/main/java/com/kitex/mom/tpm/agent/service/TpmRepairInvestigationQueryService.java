@@ -2,6 +2,7 @@ package com.kitex.mom.tpm.agent.service;
 
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.kitex.common.core.exception.CheckedException;
@@ -33,6 +34,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -210,7 +212,7 @@ public class TpmRepairInvestigationQueryService {
         try {
             if (version.getWorkJson() == null || version.getWorkJson().length() > 1_000_000)
                 throw new IllegalArgumentException("维修版本快照无效");
-            JsonNode work = mapper.readTree(version.getWorkJson());
+            JsonNode work = mapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).readTree(version.getWorkJson());
             JsonNode rows = work.path("detailsList");
             if (!Objects.equals(work.path("id").asText(), String.valueOf(task.getId()))
                     || !Objects.equals(work.path("tenantId").asText(), String.valueOf(task.getTenantId()))
@@ -344,7 +346,8 @@ public class TpmRepairInvestigationQueryService {
                     || !Objects.equals(receipt.getMovementType(), application.getType().toUpperCase())
                     || !("OUT".equals(receipt.getMovementType()) || "IN".equals(receipt.getMovementType())))
                 return false;
-            JsonNode payload = mapper.readTree(receipt.getPayloadJson());
+            JsonNode payload = mapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+                    .readTree(receipt.getPayloadJson());
             JsonNode items = payload.path("items");
             if (!"TPM_REPAIR_SPARE_STOCK_V1".equals(payload.path("contract").asText())
                     || !String.valueOf(task.getTenantId()).equals(payload.path("tenantId").asText())
@@ -355,8 +358,7 @@ public class TpmRepairInvestigationQueryService {
                     || !task.getTaskCode().equals(payload.path("repairTaskCode").asText())
                     || !receipt.getMovementType().equals(payload.path("movementType").asText())
                     || !Objects.equals(receipt.getApprovedBy(), payload.path("approvedBy").asText(null))
-                    || !Objects.equals(receipt.getApprovedTime(),
-                    LocalDateTime.parse(payload.path("approvedTime").asText()))
+                    || !matchesReceiptTime(receipt.getApprovedTime(), payload.path("approvedTime").asText())
                     || !items.isArray() || items.size() != records.size()) return false;
             Map<String, TpmSparePartsInOrOutRecordEntity> recordById = new HashMap<>();
             records.forEach(record -> recordById.put(String.valueOf(record.getId()), record));
@@ -381,6 +383,14 @@ public class TpmRepairInvestigationQueryService {
         } catch (Exception invalid) {
             return false;
         }
+    }
+
+    /** 兼容旧正文的页面时间与 ISO 时间。PG 的微秒舍入只在旧纳秒凭据的半微秒范围内接受。 */
+    private static boolean matchesReceiptTime(LocalDateTime stored, String raw) {
+        LocalDateTime frozen = LocalDateTime.parse(raw.replace(' ', 'T'));
+        return stored != null && (stored.equals(frozen) || stored.getNano() % 1000 == 0
+                && frozen.getNano() % 1000 != 0
+                && Duration.between(frozen, stored).abs().compareTo(Duration.ofNanos(500)) <= 0);
     }
 
     private void reconcilePartBalances(TpmRepairInvestigationDTO.Evidence evidence,

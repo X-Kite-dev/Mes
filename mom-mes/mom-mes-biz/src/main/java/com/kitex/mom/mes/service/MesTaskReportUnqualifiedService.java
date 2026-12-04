@@ -25,6 +25,26 @@ public interface MesTaskReportUnqualifiedService extends IService<MesTaskReportU
                           String originalInputJson);
 
     /**
+     * 在真实不良上报事务保存精确原报告并扣减委外签收原件。
+     * outsourceSourcesJson 为原份额选择全文，普通报工为空；任一份额或计量不符时整笔回滚。
+     */
+    void saveFrozenSource(MesTaskReportUnqualifiedEntity report, MesTaskArrangeEntity arrange, ReportModeEnum mode,
+                          String originalInputJson, String outsourceSourcesJson);
+
+    /**
+     * 原生隔离采集核对并耗用另一站实际签收的同件来源。普通或直接委外报工不填该签收号。
+     *
+     * @param report 待保存的真实不良报告
+     * @param arrange 本次实际派工
+     * @param mode 原冻结报工对象
+     * @param originalInputJson 原生不良命令正文
+     * @param outsourceSourcesJson 直接委外前序的来源份额原文；本地同件接续时必须为空
+     * @param expectedLocalReceiptId 已确认的接续签收原号；既有报工路径为空
+     */
+    void saveFrozenSource(MesTaskReportUnqualifiedEntity report, MesTaskArrangeEntity arrange, ReportModeEnum mode,
+                          String originalInputJson, String outsourceSourcesJson, Long expectedLocalReceiptId);
+
+    /**
      * 回放核原证据，不再次读取当前MDM单位或创建库存。
      */
     void verifySource(MesTaskReportUnqualifiedEntity report);

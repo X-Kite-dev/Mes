@@ -4,7 +4,7 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 
 /**
- * 调拨接收按钮权限
+ * 库内移动按钮权限
  *
  * @author kitex
  * @date 2025-1-14 10:53:43
@@ -26,7 +26,12 @@ public enum ButtonMoveSiteTypeEnum {
     /**
      * 导入导出
      */
-    EXPORT("wms_wmsMaterialMoveSite_export", "导入导出", 3);
+    EXPORT("wms_wmsMaterialMoveSite_export", "导入导出", 3),
+
+    /**
+     * 对本仓已生效的原移库办理反向移库。
+     */
+    REVERSE("wms_wmsMaterialMoveSite_reverse", "反向移库", 4);
 
     private final String code;
     private final String name;

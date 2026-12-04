@@ -180,5 +180,10 @@ public class ProcessProcedureDTO {
 
         @Schema(description = "型号")
         private String model;
+
+        /** 原工程发布时随该模具冻结的完整穴位布局，旧版工程可空。 */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        @Schema(description = "工程冻结的模具穴位及启用状态")
+        private MesRouteMoldCavityDTO.Layout cavityLayout;
     }
 }

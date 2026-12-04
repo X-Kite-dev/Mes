@@ -77,7 +77,7 @@ public class MesTaskArrangeController {
     @GetMapping("/findById")
     @PreAuthorize("@pms.hasPermission('mesProduceTask:show')")
     public R<MesTaskArrangeEntity> findById(Long id) {
-        return R.ok(service.getById(id));
+        return R.ok(service.observeScopedDetail(id));
     }
 
     @Operation(summary = "派工列表", description = "派工列表")
@@ -186,6 +186,13 @@ public class MesTaskArrangeController {
     @GetMapping("/tooling/executions")
     public R<List<MesToolingExecutionEntity>> listToolingExecutions(Long arrangeId) {
         return R.ok(service.listToolingExecutions(arrangeId));
+    }
+
+    /** 现场工具领用面板按实际派工轮次区分可办理明细与历史。 */
+    @Operation(summary = "查询派工工装轮次和领还明细")
+    @GetMapping("/tooling/executions/scope")
+    public R<MesToolingCheckInDTO.ExecutionScope> toolingExecutionScope(@RequestParam Long arrangeId) {
+        return R.ok(service.toolingExecutionScope(arrangeId));
     }
 
     @Operation(summary = "任务开工", description = "任务开工")

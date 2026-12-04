@@ -13,7 +13,7 @@ import java.math.BigDecimal;
  * @since 2025-01-09
  */
 @Data
-@Schema(description = "所选建单期间工序任务的当前累计GOOD/NG快照；非期间检验事件或一次合格率，缺失证据返回null")
+@Schema(description = "按工序、节点、物料及原单位汇总所选建单期间工序任务的当前累计GOOD/NG，缺少依据时保留待核数量")
 public class ProcessDefectRateDTO implements Serializable {
 
     private static final long serialVersionUID = 1L;
@@ -42,22 +42,36 @@ public class ProcessDefectRateDTO implements Serializable {
     @Schema(description = "工序描述")
     private String processDescription;
 
-    /**
-     * 总检验数量
-     */
-    @Schema(description = "总检验数量")
+	/** 稳定工程节点编码，历史工序缺失时为空。 */
+	@Schema(description = "工程节点编码")
+	private String routeNodeCode;
+
+	/** 实际产出物料编码，历史工序缺失时为空。 */
+	@Schema(description = "产出物料编码")
+	private String materialCode;
+
+	/** 工程原件与报工记录一致的计量单位，待核时为空。 */
+	@Schema(description = "确认的报工计量单位")
+	private String reportUnit;
+
+	/** 本组缺单位、来源或数量依据的工序任务数。 */
+	@Schema(description = "本组待核工序任务数")
+	private long pendingTaskCount;
+
+	/** 整个查询范围内的待核工序任务数，包含超出返回排名的任务。 */
+	@Schema(description = "当前筛选范围的待核工序任务数")
+	private long scopePendingTaskCount;
+
+    /** 累计合格与不良报工之和，沿确认后的本组计量单位。 */
+    @Schema(description = "累计合格与不良报工总量")
     private BigDecimal totalInspectionCount;
 
-    /**
-     * 不良品数量
-     */
-    @Schema(description = "不良品数量")
+    /** 累计不良报工量，沿确认后的本组计量单位。 */
+    @Schema(description = "累计不良报工量")
     private BigDecimal defectCount;
 
-    /**
-     * 合格品数量
-     */
-    @Schema(description = "合格品数量")
+    /** 累计合格报工量，沿确认后的本组计量单位。 */
+    @Schema(description = "累计合格报工量")
     private BigDecimal qualifiedCount;
 
     /**
@@ -85,7 +99,7 @@ public class ProcessDefectRateDTO implements Serializable {
     private String qualifiedRateStr;
 
     /**
-     * 排名
+     * 已确认比率的排名；缺证或没有分母时为空。
      */
     @Schema(description = "排名")
     private Integer ranking;

@@ -1,5 +1,6 @@
 package com.kitex.mom.mes.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.Data;
 
 import java.util.List;
@@ -20,7 +21,7 @@ public final class MesPhysicalTransformDTO {
     @Data
     public static class Policy {
         /**
-         * 严格政策版本：MES_PHYSICAL_TRANSFORM_POLICY_V1。
+         * 严格政策版本。V1 为同一产出单位，V2 为按工程规格折算的联产预检。
          */
         private String version;
         /**
@@ -32,7 +33,7 @@ public final class MesPhysicalTransformDTO {
          */
         private String inputObjectType;
         /**
-         * 实物产出对象：BATCH、SN、TRAVELER，不使用载具替代实物。
+         * V1 的统一产出对象类型，V2 的主产出对象类型。
          */
         private String outputObjectType;
         /**
@@ -40,7 +41,7 @@ public final class MesPhysicalTransformDTO {
          */
         private String inputUnit;
         /**
-         * 全部分配及产出统一使用的当量单位。
+         * 全部来源分配、公用守恒合计使用的单位。V2 的实物数量另有规格实际单位。
          */
         private String outputUnit;
         /**
@@ -55,7 +56,34 @@ public final class MesPhysicalTransformDTO {
          * 面板完整位置集合；非拆板动作必须为空。
          */
         private List<String> positionCodes;
+
+		/** 联产允许的正式规格键与计量规则，旧政策省略。 */
+		@JsonInclude(JsonInclude.Include.NON_NULL)
+		private List<OutputSpecification> outputSpecifications;
     }
+
+	/** 联产预检的工程规格。其计量、物料和位置均由同一政策承载。 */
+	@Data
+	public static class OutputSpecification {
+		/** 工程版本内唯一规格键。 */
+		private String outputSpecKey;
+		/** 产出角色，取 PRIMARY、CO_PRODUCT、BY_PRODUCT 或 RESIDUAL。 */
+		private String role;
+		/** 本规格真实产出物料编码。 */
+		private String materialCode;
+		/** 本规格实物计量单位。 */
+		private String unit;
+		/** 本规格实物形态，取 BATCH、SN 或 TRAVELER。 */
+		private String objectType;
+		/** 一实物单位对应的共同当量，精确十进制文本。 */
+		private String equivalenceFactor;
+		/** 工程跨单位换算记录 ID，同单位为空字符串。 */
+		private String unitConversionId;
+		/** DIRECT 可直接判合格；INSPECTION 的实物须待判或记终态。 */
+		private String qualityMode;
+		/** 拆板时本规格实际负责的位置集合，拆分时为空。 */
+		private List<String> positionCodes;
+	}
 
     /**
      * 纯计算预检的完整原正文，不是永久执行命令。
@@ -133,17 +161,21 @@ public final class MesPhysicalTransformDTO {
          */
         private String objectType;
         /**
-         * 产出当量文本；SN为1，缺位为0。
+         * 产出实物数量文本。V1 使用共同当量单位，V2 使用该规格单位。SN 为 1，缺位为 0。
          */
         private String quantity;
         /**
-         * GOOD、SCRAP、MISSING；报废不能作为合格产量。
+         * GOOD 为合格库存，NG 为待判隔离实物，SCRAP 为终态报废，MISSING 为零量缺位。
          */
         private String disposition;
         /**
          * 板位编码；非拆板动作必须为空。
          */
         private String positionCode;
+
+		/** 联产预检所选工程规格键。旧预检和永久命令省略。 */
+		@JsonInclude(JsonInclude.Include.NON_NULL)
+		private String outputSpecKey;
     }
 
     /**
@@ -175,9 +207,14 @@ public final class MesPhysicalTransformDTO {
          */
         private String stockId;
         /**
-         * 冻结原报工主键；空或失效时不得猜来源。
+         * 冻结原报工主键。正式质量放行子库存采用独立放行回执作为直接来源。
          */
         private String sourceReportId;
+		/**
+		 * 仅放行来源携带原实物对象，实际取该笔放行原产出。普通来源沿真实报工模式。
+		 */
+		@JsonInclude(JsonInclude.Include.NON_NULL)
+		private String physicalObjectType;
         /**
          * 原报工真实工单编码。
          */
@@ -285,6 +322,11 @@ public final class MesPhysicalTransformDTO {
          */
         private String goodQuantity;
         /**
+         * 本次进入质量隔离的 NG 输出当量合计。没有 NG 的命令省略该字段，保留历史冻结原文。
+         */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private String ngQuantity;
+        /**
          * SCRAP输出当量合计。
          */
         private String scrapQuantity;
@@ -304,7 +346,29 @@ public final class MesPhysicalTransformDTO {
          * 本次未选位置全集；实际执行必须由永久位置余额账验证。
          */
         private List<String> remainingPositions;
+
+		/** 联产逐行折算和汇总使用的共同守恒单位，旧计算快照省略。 */
+		@JsonInclude(JsonInclude.Include.NON_NULL)
+		private String equivalentUnit;
+
+		/** 联产逐实物行的数量及当量，旧计算快照省略。 */
+		@JsonInclude(JsonInclude.Include.NON_NULL)
+		private List<OutputMeasurement> outputs;
     }
+
+	/** 联产预检行，仅陈述本次数学折算所采用的工程规格和数量。 */
+	public record OutputMeasurement(
+			/** 与申请及分配相同的输出键。 */ String outputKey,
+			/** 对应工程规格键。 */ String outputSpecKey,
+			/** 主产、联产、副产或余料角色。 */ String role,
+			/** 产出物料编码。 */ String materialCode,
+			/** 本行实物数量的计量单位。 */ String unit,
+			/** 实物形态。 */ String objectType,
+			/** 本行的合格、待判、报废或零量缺位。 */ String disposition,
+			/** 原面板位置，拆分时为空字符串。 */ String positionCode,
+			/** 本行实物量，精确十进制文本。 */ String quantity,
+			/** 本行折合共同守恒单位的当量，精确十进制文本。 */ String equivalentQuantity) {
+	}
 
     /**
      * 数学预检完整证据；明确无执行放行能力。
@@ -312,7 +376,7 @@ public final class MesPhysicalTransformDTO {
     @Data
     public static class Preview {
         /**
-         * MES_PHYSICAL_PREVIEW_V1。
+         * MES_PHYSICAL_PREVIEW_V1 或采用逐规格计量的 MES_PHYSICAL_PREVIEW_V2。
          */
         private String version;
         /**
@@ -328,7 +392,7 @@ public final class MesPhysicalTransformDTO {
          */
         private String previewSnapshot;
         /**
-         * MES_PHYSICAL_PREVIEW_V1|previewSnapshot的SHA-256。
+         * 按当前预检版本域计算的原正文 SHA-256。
          */
         private String fingerprint;
         /**

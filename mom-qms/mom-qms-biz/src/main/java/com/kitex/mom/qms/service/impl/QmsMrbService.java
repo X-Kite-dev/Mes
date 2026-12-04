@@ -26,6 +26,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 /**
@@ -87,7 +88,7 @@ public class QmsMrbService {
         var source = source(command == null ? null : command.getDetailId(), access("read"), false);
         var c = normalize(command);
         ready(source, c);
-        String json = snapshot(source, c);
+        String json = snapshot(source, commandJson(c));
         return Map.of("disposition", c, "requiredRoles", roles(source.info()), "policyVersion", POLICY,
                 "detail", source.detail(), "fingerprint", hash(json));
     }
@@ -120,7 +121,8 @@ public class QmsMrbService {
             require(proposals.selectCount(scope(factory).eq(QmsMrbProposal::getDetailId, c.getDetailId()).in(QmsMrbProposal::getStatus, "PENDING", "APPROVED")) == 0, "已有待签/待发布提案，须先驳回或撤回");
             var command = normalize(c.getDisposition());
             ready(source, command);
-            String json = snapshot(source, command);
+            String frozenCommand = commandJson(command);
+            String json = snapshot(source, frozenCommand);
             require(hash(json).equals(c.getExpectedFingerprint()), "来源或处置内容变化，请重新预览");
             row = new QmsMrbProposal();
             row.setTenantId(tenant());
@@ -129,7 +131,7 @@ public class QmsMrbService {
             row.setDetailId(c.getDetailId());
             row.setPolicyVersion(POLICY);
             row.setRequiredRoles(String.join(",", roles(source.info())));
-            row.setCommandJson(JSONUtil.toJsonStr(command));
+            row.setCommandJson(frozenCommand);
             row.setSourceSnapshot(json);
             row.setSourceFingerprint(hash(json));
             row.setReason(c.getReason());
@@ -181,7 +183,8 @@ public class QmsMrbService {
 		require(row != null && "APPROVED".equals(row.getStatus()), "提案未全签或已发布/撤回");
 		require(Objects.equals(row.getApplicantId(), SecurityUtils.getUser().getId()) &&
 				new PermissionService().hasPermission("bad:handle"), "由原申请人明确发布已全签提案");
-		require(row.getCommandJson().equals(JSONUtil.toJsonStr(normalize(req))), "实际发布命令与会签内容不一致");
+		var normalized = normalize(req);
+		assertSignedCommand(row, normalized);
 		fresh(row, new Source(info, detail));
 		var signed = operations.selectList(opScope(factory).eq(QmsMrbOperation::getProposalId, row.getId())
 				.eq(QmsMrbOperation::getOperationType, "SIGN"));
@@ -201,7 +204,6 @@ public class QmsMrbService {
 		row.setRevision(row.getRevision() + 1);
 		require(proposals.updateById(row) == 1, "MRB发布回执保存失败");
 		detail.setMrbProposalId(row.getId());
-		var normalized = normalize(req);
 		req.setHandleResult(normalized.getHandleResult());
 		req.setHandleRemark(normalized.getHandleRemark());
 		req.setHandleFile(normalized.getHandleFile());
@@ -229,8 +231,13 @@ public class QmsMrbService {
     private void fresh(QmsMrbProposal row, Source source) {
         require(row.getExpiresTime().isAfter(LocalDateTime.now()), "会签提案已过期，须撤回/驳回后重新申请");
         var command = JSONUtil.toBean(row.getCommandJson(), QmsBadHandleReq.class);
+        assertSignedCommand(row, command);
         ready(source, command);
-        require(row.getSourceFingerprint().equals(hash(snapshot(source, command))), "分类/隔离来源或处置基线变化，旧签名不能继续使用，请重提");
+        // 已从数据库受理的旧提案可能用旧序列化生成来源签名，按原签名校验而不改写。
+        String signed = row.getSourceFingerprint();
+        require(signed.equals(hash(snapshot(source, row.getCommandJson())))
+                || signed.equals(hash(snapshot(source, JSONUtil.toJsonStr(command)))),
+                "分类/隔离来源或处置基线变化，旧签名不能继续使用，请重提");
     }
 
     private QmsMrbOperation audit(QmsMrbProposal row, String request, String fingerprint, String type, String role, String before, String reason) {
@@ -288,10 +295,16 @@ public class QmsMrbService {
         require("WAIT_MRB".equals(s.detail().getStatus()) && "SUCCESS".equals(s.info().getHoldSyncStatus()) && !"CLOSED".equals(s.info().getStatus()), "须为已隔离且待MRB的有效分类");
         require(s.detail().getJudgeNum() != null && s.detail().getJudgeNum().signum() > 0 && Objects.equals(c.getDetailId(), s.detail().getId()), "分类数量或处置目标无效");
         require(c.getExpectedCompletionTime().isAfter(LocalDateTime.now()), "计划完成时间须晚于当前时间");
+        if (s.detail().getProcedurePieceId() != null) {
+            require("REWORK".equals(c.getHandleResult()), "此分类绑定了原逐件返工实物，请选择返工");
+        }
         require(!"RETURN".equals(c.getHandleResult()) || "PURCHASE".equals(s.info().getResourceType()), "采购来源才允许退货");
         if (com.kitex.mom.mes.dto.MesInventoryQualityOrigin.isMesResource(s.info().getResourceType())) {
             require(Set.of("RELEASE", "CONCESSION", "SMASH").contains(c.getHandleResult()), "MES在途案件不借用WMS返工或退货");
             require(!"CONCESSION".equals(c.getHandleResult()) || Boolean.TRUE.equals(c.getMesConcessionUnrestricted()), "MES让步仅支持明确无客户/订单/用途范围限制的授权");
+        }
+        if (com.kitex.mom.mes.dto.MesInventoryQualityOrigin.normalDispositionOnly(s.info().getResourceType())) {
+            require(Set.of("RELEASE", "SMASH").contains(c.getHandleResult()), "当前来源支持正常放行或报废");
         }
     }
 
@@ -317,11 +330,31 @@ public class QmsMrbService {
         return List.of("QUALITY", "PROCESS", "PURCHASE".equals(info.getResourceType()) ? "SUPPLY_CHAIN" : "PRODUCTION");
     }
 
-    private String snapshot(Source s, QmsBadHandleReq c) {
+    /** 计划完成时间按工厂业务墙上时间存入提案，避免签署或发布时被当作毫秒。 */
+    private String commandJson(QmsBadHandleReq command) {
+        var document = JSONUtil.parseObj(JSONUtil.toJsonStr(command));
+        document.set("expectedCompletionTime", command.getExpectedCompletionTime().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME));
+        return document.toString();
+    }
+
+    /** 校验正式会签内容。日期接受原文本表示，计划时间必须与提案相同。 */
+    private void assertSignedCommand(QmsMrbProposal row, QmsBadHandleReq command) {
+        var signed = JSONUtil.parseObj(row.getCommandJson());
+        Object planned = signed.get("expectedCompletionTime");
+        require(planned instanceof String, "历史会签缺少已核验的本地计划时间，请撤回后按原案重新提案");
+        var original = JSONUtil.toBean(signed, QmsBadHandleReq.class);
+        require(Objects.equals(command.getExpectedCompletionTime(), original.getExpectedCompletionTime()),
+                "计划完成时间与原会签不一致");
+        var actual = JSONUtil.parseObj(commandJson(command));
+        actual.set("expectedCompletionTime", planned);
+        require(signed.toString().equals(actual.toString()), "实际发布命令与会签内容不一致");
+    }
+
+    private String snapshot(Source s, String commandJson) {
         var header = JSONUtil.parseObj(JSONUtil.toJsonStr(s.info()));
         for (String k : List.of("unJudgeNum", "judgedNum", "disposedNum", "closedNum", "status", "updateBy", "updateTime"))
             header.remove(k);
-        String json = JSONUtil.toJsonStr(Arrays.asList(POLICY, header, s.detail(), c, roles(s.info())));
+        String json = JSONUtil.toJsonStr(Arrays.asList(POLICY, header, s.detail(), JSONUtil.parseObj(commandJson), roles(s.info())));
         require(json.length() <= 200000, "MRB来源快照超限，不截断证据");
         return json;
     }

@@ -1,6 +1,7 @@
 package com.kitex.mom.mes.service.impl;
 
 import cn.hutool.core.util.StrUtil;
+import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
@@ -8,6 +9,7 @@ import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.mom.mes.dto.MesDispatchedOrderProgressDTO;
 import com.kitex.mom.mes.dto.MesPlanExecutionEvidenceDTO;
+import com.kitex.mom.mes.dto.MesPlanToolingExecution;
 import com.kitex.mom.mes.dto.MesReportInboundLedger;
 import com.kitex.mom.mes.dto.MesReportTravelerDTO;
 import com.kitex.mom.mes.dto.MesReportSourceAssignmentDTO;
@@ -17,12 +19,16 @@ import com.kitex.mom.mes.entity.MesProduceTaskEntity;
 import com.kitex.mom.mes.entity.MesTaskArrangeEntity;
 import com.kitex.mom.mes.entity.MesTaskEntity;
 import com.kitex.mom.mes.entity.MesTaskReportEntity;
+import com.kitex.mom.mes.entity.MesToolingExecutionEntity;
 import com.kitex.mom.mes.mapper.MesApsBatchAllocationMapper;
 import com.kitex.mom.mes.mapper.MesDispatchHistoryMapper;
+import com.kitex.mom.mes.mapper.MesOutsourceCustodyLedger;
+import com.kitex.mom.mes.mapper.MesOutsourceResultEvidenceReader;
 import com.kitex.mom.mes.mapper.MesProduceTaskMapper;
 import com.kitex.mom.mes.mapper.MesTaskArrangeMapper;
 import com.kitex.mom.mes.mapper.MesTaskMapper;
 import com.kitex.mom.mes.mapper.MesTaskReportMapper;
+import com.kitex.mom.mes.mapper.MesToolingExecutionMapper;
 import com.kitex.mom.mes.service.MesPlanExecutionEvidenceService;
 import com.kitex.mom.mes.service.MesReportSourceAssignmentService;
 import lombok.RequiredArgsConstructor;
@@ -59,8 +65,16 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
     private final MesDispatchHistoryMapper dispatchHistoryMapper;
     private final MesReportPackagingReader packagingReader;
     private final MesTravelerPassHistoryService travelerHistory;
+    private final MesOutsourceCustodyLedger outsourceCustody;
+    private final MesOutsourceResultEvidenceReader outsourceResults;
 
     private static final int FINAL_REPORT_PAGE_SIZE = 20;
+
+    private final MesPieceReworkTooling pieceReworkTooling;
+    private final MesToolingExecutionMapper toolingExecutions;
+    private final MesPlanToolingChangeoverReader toolingChangeover;
+
+    private static final int TOOLING_PAGE_SIZE = 6;
 
     private static final int SOURCE_ORDER_PAGE_SIZE = 20;
 
@@ -173,6 +187,108 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
                 task.getCode(), task.getSourceRequestId(), task.getApsBatchNo(), task.getStatus(),
                 proof.getLiveReportedQuantity(), decimal(task.getInStockNum()), decimal(task.getUnInStockNum()),
                 time(LocalDateTime.now()), sources, rows, gaps);
+    }
+
+    /** {@inheritDoc} 所有派工、当前领用轮次及可见的换型归属在同一 MES 快照读取。 */
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MesPlanToolingExecution.Page orderTooling(MesPlanToolingExecution.Query query) {
+        String factory = factoryAccess.require("read");
+        require(query != null && query.operationId() != null && query.operationId() > 0
+                        && StrUtil.isNotBlank(query.operationCode())
+                        && (query.afterArrangeId() == null || query.afterArrangeId() > 0),
+                "请从原工单回执选择工序和派工");
+        Long tenant = TenantContextHolder.getTenantId();
+        var task = receivedOrder(query.order(), tenant, factory);
+        require(baseMapper.selectCount(new LambdaQueryWrapper<MesTaskEntity>()
+                .eq(MesTaskEntity::getTenantId, tenant).eq(MesTaskEntity::getFactoryCode, factory)
+                .eq(MesTaskEntity::getCode, task.getCode())) == 1, "当前工单编号不唯一，请核对 MES 原单");
+        var nodes = operationMapper.selectList(orderOperations(task)
+                .eq(MesProduceTaskEntity::getCode, query.operationCode()).last("LIMIT 2"));
+        require(nodes.size() == 1, "原工序任务未找到或编号不唯一");
+        var operation = nodes.get(0);
+        var node = StrUtil.blankToDefault(operation.getSourceRouteNodeCode(), null);
+        require(query.operationId().equals(operation.getId())
+                        && Objects.equals(StrUtil.blankToDefault(query.routeNodeCode(), null), node),
+                "实际工序主键或冻结路线节点与原回执不一致");
+
+        var dispatches = arrangeMapper.selectList(new LambdaQueryWrapper<MesTaskArrangeEntity>()
+                .eq(MesTaskArrangeEntity::getTenantId, tenant)
+                .eq(MesTaskArrangeEntity::getFactoryCode, factory)
+                .eq(MesTaskArrangeEntity::getTaskCode, task.getCode())
+                .eq(MesTaskArrangeEntity::getProduceTaskCode, operation.getCode())
+                .gt(query.afterArrangeId() != null, MesTaskArrangeEntity::getId, query.afterArrangeId())
+                .orderByAsc(MesTaskArrangeEntity::getId).last("LIMIT " + (TOOLING_PAGE_SIZE + 1)));
+        var units = toolingUnits(operation.getToolingAllocationSnapshot());
+        var rows = dispatches.stream().limit(TOOLING_PAGE_SIZE).map(row -> dispatchTooling(row, units)).toList();
+        return new MesPlanToolingExecution.Page(tenant.toString(), factory, task.getId().toString(), task.getCode(),
+                task.getSourceRequestId(), operation.getId().toString(), operation.getCode(), node, LocalDateTime.now(),
+                toolingCodes(operation.getPlannedToolingCodes()), rows, dispatches.size() > TOOLING_PAGE_SIZE);
+    }
+
+    /** 分页内的单张派工沿原领用规则选择当前轮次。实扣和固定承付派工均取原执行记录。 */
+    private MesPlanToolingExecution.Dispatch dispatchTooling(MesTaskArrangeEntity row, Map<String, String> units) {
+        require(StrUtil.isNotBlank(row.getCode()) && arrangeMapper.selectCount(new LambdaQueryWrapper<MesTaskArrangeEntity>()
+                .eq(MesTaskArrangeEntity::getTenantId, row.getTenantId())
+                .eq(MesTaskArrangeEntity::getFactoryCode, row.getFactoryCode())
+                .eq(MesTaskArrangeEntity::getTaskCode, row.getTaskCode())
+                .eq(MesTaskArrangeEntity::getProduceTaskCode, row.getProduceTaskCode())
+                .eq(MesTaskArrangeEntity::getCode, row.getCode())) == 1, "派工编号缺失或不唯一，无法核对实物工装");
+        var scope = pieceReworkTooling.scope(row);
+        List<MesToolingExecutionEntity> executions = scope.installed()
+                ? toolingExecutions.attemptHistory(row.getTenantId(), row.getFactoryCode(), row.getTaskCode(),
+                            row.getProduceTaskCode(), row.getCode()).stream()
+                        .filter(execution -> Objects.equals(execution.getCompletionVersion(), scope.version())).toList()
+                : toolingExecutions.selectList(pieceReworkTooling.current(row, scope)
+                        .orderByAsc(MesToolingExecutionEntity::getToolingCode));
+        var tools = executions.stream().map(execution -> new MesPlanToolingExecution.Tooling(execution.getToolingCode(),
+                execution.getStatus(), decimal(execution.getPlannedLifeUsage()), decimal(execution.getActualLifeUsage()),
+                execution.getCheckInTime(), execution.getStartTime(), execution.getReleaseTime(),
+                StrUtil.blankToDefault(execution.getLifeConsumptionRequestId(), execution.getReusedFixedRequestId()),
+                units.get(execution.getToolingCode()),
+                StrUtil.blankToDefault(execution.getFixedChargeArrangeCode(), execution.getReusedFixedArrangeCode()))).toList();
+        return new MesPlanToolingExecution.Dispatch(row.getId().toString(), row.getCode(), row.getShiftCode(),
+                row.getStatus(), StrUtil.blankToDefault(row.getActualWorksiteCode(), row.getPlannedWorksiteCode()),
+                row.getPlannedDeviceCode(), toolingCodes(row.getPlannedToolingCodes()), scope.version(), tools,
+                toolingChangeover.read(row));
+    }
+
+    private static List<String> toolingCodes(String codes) {
+        return StrUtil.isBlank(codes) ? List.of() : StrUtil.splitTrim(codes, ',');
+    }
+
+    /** 工装用量按工序冻结的计量单位解释。缺失或同一实物出现不同单位时，保留原量并让单位待核。 */
+    private static Map<String, String> toolingUnits(String allocationSnapshot) {
+        if (StrUtil.isBlank(allocationSnapshot)) {
+            return Map.of();
+        }
+        try {
+            var allocation = JSONUtil.parseObj(allocationSnapshot);
+            var selected = allocation.getJSONArray("selected");
+            if (!Boolean.TRUE.equals(allocation.get("verified")) || selected == null) {
+                return Map.of();
+            }
+            Map<String, String> units = new HashMap<>();
+            Set<String> conflicts = new HashSet<>();
+            for (var value : selected) {
+                if (!(value instanceof JSONObject item)) {
+                    continue;
+                }
+                String code = item.getStr("toolingCode");
+                String unit = item.getStr("lifeUnit");
+                if (StrUtil.isBlank(code) || StrUtil.isBlank(unit)) {
+                    continue;
+                }
+                String previous = units.putIfAbsent(code, unit);
+                if (previous != null && !previous.equals(unit)) {
+                    conflicts.add(code);
+                }
+            }
+            conflicts.forEach(units::remove);
+            return units;
+        } catch (cn.hutool.json.JSONException malformed) {
+            return Map.of();
+        }
     }
 
     /** 实时进度、报工翻页和入库钻取均凭原接单身份定位工单，不能只凭业务编码取数。 */
@@ -507,6 +623,9 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
                 .eq(MesProduceTaskEntity::getTenantId, tenant).eq(MesProduceTaskEntity::getFactoryCode, factory)
                 .in(MesProduceTaskEntity::getTaskCode, codes).orderByAsc(MesProduceTaskEntity::getId).last("LIMIT 20001"));
         within(operations.size(), 20000, "MES工序");
+        var heldOperations = outsourceCustody.operationsWithCustody(tenant, factory,
+                operations.stream().map(MesProduceTaskEntity::getId).toList());
+        var confirmedOutsourceOperations = outsourceResults.heldQuantities(tenant, factory, operations).keySet();
         List<String> operationCodes = operations.stream().map(MesProduceTaskEntity::getCode).filter(StrUtil::isNotBlank).toList();
         List<MesTaskArrangeEntity> arrangements = operationCodes.isEmpty() ? List.of()
                 : arrangeMapper.selectList(new LambdaQueryWrapper<MesTaskArrangeEntity>()
@@ -530,7 +649,8 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
             List<MesProduceTaskEntity> taskOperations = operationsByTask.getOrDefault(task.getCode(), List.of());
             List<MesTaskArrangeEntity> taskArrangements = taskOperations.stream()
                     .flatMap(operation -> arrangementsByOperation.getOrDefault(operation.getCode(), List.of()).stream()).toList();
-            List<String> gaps = validateTask(task, taskAllocations, taskOperations);
+            boolean hasOutsourceCustody = taskOperations.stream().anyMatch(row -> heldOperations.contains(row.getId()));
+            List<String> gaps = validateTask(task, taskAllocations, taskOperations, confirmedOutsourceOperations);
             var sourceProof = reportSourceEvidence.get(task.getId());
             require(sourceProof != null, "末序报工来源证据未完整返回");
             if (candidate != null) {
@@ -548,7 +668,7 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
                 batchOrders.add(new MesPlanExecutionEvidenceDTO.BatchOrder(task.getApsBatchId().toString(),
                         task.getApsBatchNo(), task.getSourceRequestId(), task.getId().toString(), task.getCode(),
                         task.getPlanNo(), task.getMatCode(), decimal(task.getNoticeNum()), sourceProof.getFingerprint(),
-                        MesApsScheduleSyncServiceImpl.operationStates(taskOperations, taskArrangements)));
+                        MesApsScheduleSyncServiceImpl.operationStates(taskOperations, taskArrangements, heldOperations)));
             }
             gaps.addAll(sourceProof.getGaps());
             if (taskArrangements.stream().anyMatch(row -> row.getStatus() == null || !STATUSES.contains(row.getStatus())
@@ -564,7 +684,8 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
                 MesPlanExecutionEvidenceDTO.Plan plan = plans.get(task.getPlanNo());
                 if (plan != null) {
                     plan.getGaps().addAll(gaps);
-                    var sourceLink = link(task, null, taskOperations, taskArrangements, sourceProof, candidate == null || includeEvents);
+                    var sourceLink = link(task, null, taskOperations, taskArrangements, sourceProof,
+                            candidate == null || includeEvents, hasOutsourceCustody);
                     if (includeEvents) sourceLink.setProductionSnapshotStartedAt(snapshotStartedAt.toString())
                             .setProductionObservedAt(observedAt.toString());
                     if (includeEvents)
@@ -576,7 +697,8 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
                     MesPlanExecutionEvidenceDTO.Plan plan = plans.get(allocation.getIssueNo());
                     if (plan != null) {
                         plan.getGaps().addAll(gaps);
-                        var sourceLink = link(task, allocation, taskOperations, taskArrangements, sourceProof, candidate == null || includeEvents);
+                        var sourceLink = link(task, allocation, taskOperations, taskArrangements, sourceProof,
+                                candidate == null || includeEvents, hasOutsourceCustody);
                         if (includeEvents) sourceLink.setProductionSnapshotStartedAt(snapshotStartedAt.toString())
                                 .setProductionObservedAt(observedAt.toString());
                         if (includeEvents)
@@ -603,7 +725,7 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
     }
 
     private List<String> validateTask(MesTaskEntity task, List<MesApsBatchAllocationEntity> allocations,
-                                      List<MesProduceTaskEntity> operations) {
+                                      List<MesProduceTaskEntity> operations, Set<Long> confirmedOutsourceOperations) {
         List<String> gaps = new ArrayList<>();
         if (StrUtil.isBlank(task.getCode()) || StrUtil.isBlank(task.getMatCode()) || task.getStatus() == null
                 || !TASK_STATUSES.contains(task.getStatus())) {
@@ -645,10 +767,13 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
             }
         }
         for (MesProduceTaskEntity operation : operations) {
+            // 原签收确认提供实绩数，供方实际开工时刻仍为空。普通生产沿原实际时间校验。
+            boolean missingStart = operation.getStartTime() == null && !confirmedOutsourceOperations.contains(operation.getId())
+                    && (positive(operation.getCompleteNum())
+                    || Set.of("PRODUCT", "PAUSE", "FINISH").contains(StrUtil.blankToDefault(operation.getStatus(), "UNKNOWN")));
             if (operation.getStatus() == null || !STATUSES.contains(operation.getStatus())
                     || operation.getCompleteNum() == null || operation.getCompleteNum().signum() < 0
-                    || operation.getStartTime() == null && (positive(operation.getCompleteNum())
-                    || Set.of("PRODUCT", "PAUSE", "FINISH").contains(StrUtil.blankToDefault(operation.getStatus(), "UNKNOWN")))
+                    || missingStart
                     || operation.getFinishTime() != null && (operation.getStartTime() == null
                     || operation.getFinishTime().isBefore(operation.getStartTime()))) {
                 gaps.add("工序" + operation.getCode() + "状态、数量或实际时刻不可核验");
@@ -665,7 +790,8 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
 
     private MesPlanExecutionEvidenceDTO.Link link(MesTaskEntity task, MesApsBatchAllocationEntity allocation,
                                                   List<MesProduceTaskEntity> operations, List<MesTaskArrangeEntity> arrangements,
-                                                  MesReportSourceAssignmentDTO.Preview sourceProof, boolean includeFullSnapshot) {
+                                                  MesReportSourceAssignmentDTO.Preview sourceProof,
+                                                  boolean includeFullSnapshot, boolean hasOutsourceCustody) {
         boolean started = task.getStartTime() != null || task.getFinishTime() != null || positive(task.getCompleteNum())
                 || positive(task.getInStockNum())
                 || Set.of("PRODUCT", "PAUSE", "FINISH", "CLOSE").contains(StrUtil.blankToDefault(task.getStatus(), "UNKNOWN"))
@@ -675,7 +801,7 @@ public class MesPlanExecutionEvidenceServiceImpl extends ServiceImpl<MesTaskMapp
                 || arrangements.stream().anyMatch(row -> row.getStartTime() != null || row.getFinishTime() != null
                 || positive(row.getCompleteNum()) || Set.of("PRODUCT", "PAUSE", "FINISH", "CLOSE").contains(
                 StrUtil.blankToDefault(row.getStatus(), "UNKNOWN")));
-        boolean movable = !started && !operations.isEmpty()
+        boolean movable = !started && !hasOutsourceCustody && !operations.isEmpty()
                 && operations.stream().allMatch(row -> MOVABLE.contains(StrUtil.blankToDefault(row.getStatus(), "UNKNOWN")))
                 && arrangements.stream().allMatch(row -> MOVABLE.contains(StrUtil.blankToDefault(row.getStatus(), "UNKNOWN"))
                 && row.getStartTime() == null && row.getFinishTime() == null

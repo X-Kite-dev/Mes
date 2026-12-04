@@ -99,7 +99,8 @@ public class QmsNcrReworkSource {
 			hq.last("FOR UPDATE");
 		}
 		var header = headers.selectOne(hq);
-		require(header != null && !MesInventoryQualityOrigin.isMesResource(header.getResourceType())
+		require(header != null && !Boolean.TRUE.equals(header.getPieceReworkSource()) && detail.getProcedurePieceId() == null
+				&& !MesInventoryQualityOrigin.isMesResource(header.getResourceType())
 				&& Objects.equals(header.getResourceType(), detail.getResourceType()), "不是同组织的仓储NCR来源");
 		if (eligible) {
 			require("WAIT_VERIFY".equals(detail.getStatus()) && "REWORK".equals(detail.getHandleResult())

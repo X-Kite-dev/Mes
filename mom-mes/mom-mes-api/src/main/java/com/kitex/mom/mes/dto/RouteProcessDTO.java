@@ -1,5 +1,9 @@
 package com.kitex.mom.mes.dto;
 
+import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.annotation.JsonSerialize;
+import com.kitex.mom.mes.serialization.MesNativeQuantitySerializer;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 
@@ -13,6 +17,20 @@ import java.math.BigDecimal;
  */
 @Data
 public class RouteProcessDTO {
+
+    /** 原工序任务主键，传输时保留雪花 ID 精度。 */
+    @JsonFormat(shape = JsonFormat.Shape.STRING)
+    @Schema(description = "原工序任务主键")
+    private Long produceTaskId;
+
+    /** 工序任务的实际租户。 */
+    @JsonFormat(shape = JsonFormat.Shape.STRING)
+    @Schema(description = "实际租户主键")
+    private Long tenantId;
+
+    /** 工序任务的实际工厂编码。 */
+    @Schema(description = "实际工厂编码")
+    private String factoryCode;
 
     @Schema(description = "工序任务编码")
     private String produceTaskCode;
@@ -35,8 +53,17 @@ public class RouteProcessDTO {
     @Schema(description = "工作中心")
     private String worksiteNames;
 
-    @Schema(description = "完成数量")
+    /** 原工序任务累计完成量，按工序执行量口径；未记录时为空。 */
+    @JsonInclude(JsonInclude.Include.ALWAYS)
+    @JsonSerialize(using = MesNativeQuantitySerializer.class)
+    @Schema(description = "原工序完成量，缺失时为空")
     private BigDecimal finishNum;
+
+    /** 原工序任务的需求量。未知时为空，真实零值与缺量分开。 */
+    @JsonInclude(JsonInclude.Include.ALWAYS)
+    @JsonSerialize(using = MesNativeQuantitySerializer.class)
+    @Schema(description = "工序需求量，完成率使用的原分母")
+    private BigDecimal noticeNum;
 
     @Schema(description = "工序编码")
     private String processCode;
@@ -77,7 +104,10 @@ public class RouteProcessDTO {
     private Boolean overlapEnabled;
     private BigDecimal transferBatchQuantity;
 
-    @Schema(description = "百分比")
+    /** 完成量除以正需求量所得的百分比。缺原数据时为空，超额完工可大于 100。 */
+    @JsonInclude(JsonInclude.Include.ALWAYS)
+    @JsonSerialize(using = MesNativeQuantitySerializer.class)
+    @Schema(description = "实际完成率，数量不足以计算时为空")
     private BigDecimal percent;
 
 }

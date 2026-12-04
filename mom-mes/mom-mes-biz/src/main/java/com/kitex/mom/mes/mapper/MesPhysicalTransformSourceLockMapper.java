@@ -16,6 +16,19 @@ import java.util.Map;
 @Mapper
 public interface MesPhysicalTransformSourceLockMapper {
     /**
+     * 同一真实母板的已消费板位。调用方已取来源域、原报工和精确库存锁。
+     */
+    @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+    @Select("""
+            SELECT u.position_code
+            FROM unnest(mom_mes.physical_transform_consumed_panel_positions_489(
+                #{tenant}, #{factory}, #{reportId}, #{canonical})) WITH ORDINALITY AS u(position_code, sequence)
+            ORDER BY u.sequence
+            """)
+    List<String> consumedPanelPositions(@Param("tenant") Long tenant, @Param("factory") String factory,
+                                         @Param("reportId") Long reportId, @Param("canonical") String canonical);
+
+    /**
      * 真正转换观察使用独占域；普通MES写者由数据库触发器取同域共享锁。
      */
     @Select("SELECT \"mom_mes\".mom_physical_source_scope_lock(#{tenant},#{factory})")

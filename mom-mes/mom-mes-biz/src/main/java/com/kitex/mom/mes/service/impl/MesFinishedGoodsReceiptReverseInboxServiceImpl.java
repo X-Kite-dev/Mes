@@ -41,6 +41,7 @@ public class MesFinishedGoodsReceiptReverseInboxServiceImpl
     private final MesTaskInWmsReceiptDetailMapper receiptDetailMapper;
     private final MesTaskInWmsReceiptReverseDetailMapper reverseDetailMapper;
     private final MesTaskMapper taskMapper;
+    private final MesTaskCommandGuard taskCommands;
     private final MesInboundPlanRelease planRelease;
     private final MesInboundAllocationService allocationLedger;
     private final RemotePlnIssueService planService;
@@ -89,6 +90,7 @@ public class MesFinishedGoodsReceiptReverseInboxServiceImpl
                 .eq(MesTaskEntity::getFactoryCode, event.getFactoryCode()).last("FOR UPDATE"), false);
         require(task != null && Objects.equals(task.getCode(), source.getMesTaskCode()),
                 "MES成品入库回执对应生产工单不存在或归属漂移");
+        taskCommands.requireApsInboundMutationOpen(task, null);
         MesBatchInboundAllocation.mode(task).checkQuantity(event.getReverseQuantity());
         var reverseAllocations = releases(source, event.getReverseQuantity(), event.getStockLines(), true);
 
@@ -156,8 +158,11 @@ public class MesFinishedGoodsReceiptReverseInboxServiceImpl
                 .eq(MesTaskEntity::getFactoryCode, receipt.getFactoryCode())
                 .eq(MesTaskEntity::getCode, receipt.getMesTaskCode()));
         require(task != null, "红冲未能核对原工单的入库分摊方式");
+        taskCommands.requireApsInboundMutationOpen(task, null);
         MesBatchInboundAllocation.mode(task).checkQuantity(check.getQuantity());
         releases(receipt, check.getQuantity(), check.getStockLines(), false);
+        require(zero(task.getInStockNum()).compareTo(check.getQuantity()) >= 0, "生产工单当前已入库量不足以红冲");
+        planRelease.requireApsSharesAvailable(task, receipt, check.getQuantity());
     }
 
     /** 提交前只读检查与收件事务使用相同分配规则；正式收件在原工单锁内重查净余额。 */

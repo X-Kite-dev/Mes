@@ -4,11 +4,14 @@ import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.kitex.common.core.util.R;
 import com.kitex.common.log.annotation.SysLog;
+import com.kitex.mom.mdm.dto.MdmPhysicalTransformStandardDTO;
 import com.kitex.mom.mes.dto.*;
 import com.kitex.mom.mes.entity.MesExecutionTemplateEntity;
 import com.kitex.mom.mes.enums.MesReportChannelEnum;
 import com.kitex.mom.mes.service.MesExecutionTemplateService;
+import com.kitex.mom.mes.service.impl.MesAssemblySlotEngineering;
 import com.kitex.mom.mes.service.impl.MesIndustryExecutionPresetCatalog;
+import com.kitex.mom.mes.service.impl.MesPhysicalTransformEngineeringFreezeService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
@@ -28,6 +31,8 @@ public class MesExecutionTemplateController {
 
     private final MesExecutionTemplateService service;
     private final MesIndustryExecutionPresetCatalog presetCatalog;
+    private final MesPhysicalTransformEngineeringFreezeService physicalEngineering;
+    private final MesAssemblySlotEngineering assemblySlotEngineering;
 
     @GetMapping("/node-readiness")
     @Operation(summary = "查询动态节点实时部署或精确入口诊断", description = "只读；不执行SQL、不写派工、不替代现场验收或实际生产门")
@@ -58,6 +63,27 @@ public class MesExecutionTemplateController {
     public R<IPage<MesExecutionTemplateEntity>> page(Page<MesExecutionTemplateEntity> page,
                                                      MesExecutionTemplateEntity query) {
         return R.ok(service.queryPage(page, query));
+    }
+
+    /** 只读查询当前工厂模板可用的正式工程版本，规则正文通过请求体传输。 */
+    @PostMapping("/physical-transform-standards")
+    @Operation(summary = "选择执行模板的正式转换工程版本")
+    @PreAuthorize("@pms.hasPermission('mesExecutionTemplate:show') and @pms.hasPermission('mesExecutionTemplate:edit')")
+    public R<MdmPhysicalTransformStandardDTO.TemplateOptions> physicalTransformStandards(
+            @RequestBody MdmPhysicalTransformStandardDTO.TemplateOptionsQuery query) {
+        return R.ok(physicalEngineering.templateOptions(query));
+    }
+
+    /** 仅编辑岗位可按当前工厂和精确节点选择正式发布的装配BOM组件。 */
+    @GetMapping("/assembly-slot-options")
+    @Operation(summary = "选择装配槽位的已发布工程和整件投料组件")
+    @PreAuthorize("@pms.hasPermission('mesExecutionTemplate:show') and @pms.hasPermission('mesExecutionTemplate:edit')")
+    public R<MesAssemblySlotDTO.Options> assemblySlotOptions(@RequestParam String expectedTenantId,
+            @RequestParam String expectedFactoryCode, @RequestParam String materialCode, @RequestParam String processRouteCode,
+            @RequestParam String routeNodeCode, @RequestParam String processCode,
+            @RequestParam(required = false) Long engineeringReleaseId) {
+        return R.ok(assemblySlotEngineering.options(expectedTenantId, expectedFactoryCode, materialCode,
+                processRouteCode, routeNodeCode, processCode, engineeringReleaseId));
     }
 
     @PostMapping("/draft")

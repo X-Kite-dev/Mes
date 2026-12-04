@@ -18,6 +18,7 @@ import com.kitex.mom.mdm.feign.RemoteMdmRouteEngineeringService;
 import com.kitex.mom.mes.api.feign.RemoteMesTaskService;
 import com.kitex.mom.mes.entity.MesTaskEntity;
 import com.kitex.mom.oms.dto.OmsOrderLifeCycleDTO;
+import com.kitex.mom.oms.enums.OrderLongStateEnum;
 import com.kitex.mom.plan.agent.service.PlanAgentActualScopeAccess;
 import com.kitex.mom.plan.constant.IssueStatusEnum;
 import com.kitex.mom.plan.constant.ModuleEnum;
@@ -48,6 +49,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.temporal.TemporalAdjusters;
 import java.util.*;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -59,6 +61,9 @@ import java.util.stream.Collectors;
 @Service
 @AllArgsConstructor
 public class PlnIssueServiceImpl extends ServiceImpl<PlnIssueMapper, PlnIssueEntity> implements PlnIssueService {
+    /** 只识别正式 V2 成品入库的原命令，来源号仍由既有逐计划幂等核对。 */
+    private static final Pattern INBOUND_SOURCE_REQUEST = Pattern.compile(
+            "^(MES:.+:IN_WMS:IW2:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:).+$");
 
     private final RemoteSeqConfigService remoteSeqConfigService;
 
@@ -699,7 +704,7 @@ public class PlnIssueServiceImpl extends ServiceImpl<PlnIssueMapper, PlnIssueEnt
      * @return R
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public Boolean edit(List<OmsOrderLifeCycleDTO> omsOrderLifeCycleDtoList) {
         if (omsOrderLifeCycleDtoList == null || omsOrderLifeCycleDtoList.isEmpty()) {
             return true;
@@ -716,6 +721,7 @@ public class PlnIssueServiceImpl extends ServiceImpl<PlnIssueMapper, PlnIssueEnt
                 throw new CheckedException("生产执行回传必须包含计划号和产品编码");
             }
         }
+        requireOriginalInboundSources(tenant, factory, omsOrderLifeCycleDtoList);
         // 正向按分配顺序发回、红冲可能按相反顺序发回。先按同一主键顺序锁定原单，再在锁内核回执和余额。
         var candidates = this.list(new LambdaQueryWrapper<PlnIssueEntity>()
                 .eq(PlnIssueEntity::getTenantId, tenant).eq(PlnIssueEntity::getFactoryCode, factory)
@@ -818,6 +824,8 @@ public class PlnIssueServiceImpl extends ServiceImpl<PlnIssueMapper, PlnIssueEnt
             throw new CheckedException("原生产计划数量未登记，回传已回滚");
         }
         for (PlnIssueCallbackReceiptEntity receipt : receipts) {
+            // 后台投递也用实际租户回读幂等号。随原计划明确写入，响应丢失后才能命中首次回执。
+            receipt.setTenantId(tenant);
             if (plnIssueCallbackReceiptMapper.insert(receipt) != 1) {
                 throw new CheckedException("生产执行回传回执保存失败：" + receipt.getRequestId());
             }
@@ -826,6 +834,31 @@ public class PlnIssueServiceImpl extends ServiceImpl<PlnIssueMapper, PlnIssueEnt
             plnAutomationEventService.receiveQualityCallback(receipt, issue);
         }
         return true;
+    }
+
+    /**
+     * 一次入库申请的全部正向回传在 PLAN 同事务受理。回包丢失后只接受首次的完整来源集合，
+     * 防止按后来余额重算时另一个来源用新回传号重复入账。原命令锁统一先于计划行锁取得。
+     */
+    private void requireOriginalInboundSources(Long tenant, String factory, List<OmsOrderLifeCycleDTO> callbacks) {
+        Map<String, Set<String>> requests = new TreeMap<>();
+        for (var callback : callbacks) {
+            String request = StrUtil.trim(callback.getRequestId());
+            if (request == null || !"mes".equals(callback.getType()) || !OrderLongStateEnum.WAREHOUSE.getCode().equals(callback.getStatus())) {
+                continue;
+            }
+            var match = INBOUND_SOURCE_REQUEST.matcher(request);
+            if (match.matches()) {
+                requests.computeIfAbsent(match.group(1), ignored -> new HashSet<>()).add(request);
+            }
+        }
+        for (var original : requests.entrySet()) {
+            plnIssueCallbackReceiptMapper.lockRequest("INBOUND_ORIGIN:" + tenant + ":" + factory + ":" + original.getKey());
+            var accepted = plnIssueCallbackReceiptMapper.inboundSourceRequests(tenant, factory, original.getKey());
+            if (!accepted.isEmpty() && (accepted.size() != original.getValue().size() || !original.getValue().containsAll(accepted))) {
+                throw new CheckedException("同一成品入库原号的来源与 PLAN 已受理的集合不一致，请核对原回执");
+            }
+        }
     }
 
     /** 当前组织内回传单号与产品共同标识的来源计划。 */

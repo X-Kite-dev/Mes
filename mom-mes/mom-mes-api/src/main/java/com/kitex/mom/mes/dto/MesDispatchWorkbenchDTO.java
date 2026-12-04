@@ -16,11 +16,23 @@ import java.time.LocalDateTime;
 @Schema(description = "工单派工工作台行")
 public class MesDispatchWorkbenchDTO {
 
+	/** 生产工单实际主键文本，保留雪花编号精度。 */
+	@Schema(description = "生产工单实际主键文本")
+	private String taskId;
+
     @Schema(description = "生产工单编码")
     private String taskCode;
 
     @Schema(description = "生产工单状态")
     private String status;
+
+	/** 工单沿正式质量批准及判退实物创建，首次只允许整批派工。 */
+	@Schema(description = "是否为原件受控的批返工工单")
+	private boolean nativeBatchRework;
+
+	/** 当前批返工尚无可派工序或已完成首次派工。 */
+	@Schema(description = "当前批返工是否无法新派工")
+	private boolean dispatchBlocked;
 
     @Schema(description = "物料编码")
     private String matCode;

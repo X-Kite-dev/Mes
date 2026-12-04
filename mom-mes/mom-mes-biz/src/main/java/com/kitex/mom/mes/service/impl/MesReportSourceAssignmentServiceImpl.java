@@ -15,6 +15,7 @@ import com.kitex.mom.mes.exception.MesReportSourceRejectedException;
 import com.kitex.mom.mes.mapper.*;
 import com.kitex.mom.mes.service.MesReportSourceAssignmentService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -22,13 +23,14 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.sql.SQLException;
 import java.util.*;
 import java.util.stream.Collectors;
 
 /**
  * 末序报工来源核定的完整数量闭环。
  *
- * <p>报工量取唯一末序的有效报工，并与末序计数核对，不把完工结算字段当在制报工。
+ * <p>报工量取唯一末序的有效报工，按末序计数扣除已核实仍在原工序保管的委外实绩后核对。
  * 多来源由实名人员提供实际凭证与份额；反向冲销整份排除，部分纠正使旧核定失效，必须新版本重核。
  * 核定不写原报工、源分配完成字段、库存或PLAN，入库/质量口径始终独立。</p>
  */
@@ -42,6 +44,7 @@ public class MesReportSourceAssignmentServiceImpl
     private final MesProduceTaskMapper operationMapper;
     private final MesTaskReportMapper reportMapper;
     private final MesApsBatchAllocationMapper allocationMapper;
+    private final MesOutsourceResultEvidenceReader outsourceResults;
 
     @Override
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -102,11 +105,12 @@ public class MesReportSourceAssignmentServiceImpl
         var sourcesByTask = allocations.stream().collect(Collectors.groupingBy(MesApsBatchAllocationEntity::getMesTaskId));
         var reportsByTask = reports.stream().collect(Collectors.groupingBy(MesTaskReportEntity::getTaskCode));
         var versionsByTask = versions.stream().collect(Collectors.groupingBy(MesReportSourceAssignmentEntity::getTaskId));
+        var heldOutsource = outsourceResults.heldQuantities(tenant(), factory, terminals);
         Map<Long, MesReportSourceAssignmentDTO.Preview> result = new LinkedHashMap<>();
         for (var task : tasks) {
             result.put(task.getId(), facts(task, null, factory, terminalsByTask.getOrDefault(task.getCode(), List.of()),
                     sourcesByTask.getOrDefault(task.getId(), List.of()), reportsByTask.getOrDefault(task.getCode(), List.of()),
-                    versionsByTask.getOrDefault(task.getId(), List.of())).view());
+                    versionsByTask.getOrDefault(task.getId(), List.of()), heldOutsource).view());
         }
         return result;
     }
@@ -137,8 +141,15 @@ public class MesReportSourceAssignmentServiceImpl
         } catch (CheckedException exception) {
             throw new MesReportSourceRejectedException(command, exception.getMessage());
         }
-        // 持久化及提交失败一律保持未知，不发回ROLLBACK_CONFIRMED。
-        require(save(entity), "来源核定保存失败");
+        // 接件与改归计划共用原报工的行锁。只有数据库明确拒绝保管件时才能确认本次未写入。
+        try {
+            require(save(entity), "来源核定保存失败");
+        } catch (DataAccessException failure) {
+            if (failure.getMostSpecificCause() instanceof SQLException sql && "P0454".equals(sql.getSQLState())) {
+                throw new MesReportSourceRejectedException(command, "该件仍由车间保管，请先核对原交接单");
+            }
+            throw failure;
+        }
         return entity;
     }
 
@@ -256,7 +267,8 @@ public class MesReportSourceAssignmentServiceImpl
                 .orderByDesc(MesReportSourceAssignmentEntity::getAssignmentVersion)
                 .orderByDesc(MesReportSourceAssignmentEntity::getId).last("LIMIT 20001"));
         require(versions.size() <= 20000, "来源核定超过20000版，禁止截断");
-        return facts(task, targetReportId, factory, terminals, allocations, reports, versions);
+        var heldOutsource = outsourceResults.heldQuantities(tenant(), factory, terminals);
+        return facts(task, targetReportId, factory, terminals, allocations, reports, versions, heldOutsource);
     }
 
     /**
@@ -264,7 +276,7 @@ public class MesReportSourceAssignmentServiceImpl
      */
     private Facts facts(MesTaskEntity task, Long targetReportId, String factory, List<MesProduceTaskEntity> terminals,
                         List<MesApsBatchAllocationEntity> allocations, List<MesTaskReportEntity> reports,
-                        List<MesReportSourceAssignmentEntity> versions) {
+                        List<MesReportSourceAssignmentEntity> versions, Map<Long, BigDecimal> heldOutsource) {
         var view = new MesReportSourceAssignmentDTO.Preview().setTenantId(tenant().toString()).setFactoryCode(factory).setTaskId(task.getId().toString())
                 .setTaskCode(task.getCode()).setTargetReportId(targetReportId == null ? null : targetReportId.toString())
                 .setPlannedQuantity(decimal(task.getNoticeNum())).setSettledQuantity(decimal(task.getCompleteNum()))
@@ -414,7 +426,10 @@ public class MesReportSourceAssignmentServiceImpl
                 }
             }
         }
-        if (terminal.getCompleteNum() == null || live.compareTo(terminal.getCompleteNum()) != 0
+        // 尚在原工位的实际委外产出只用于解释末序计数，来源核定仍只由正式有效报工分摊。
+        BigDecimal heldQuantity = heldOutsource.get(terminal.getId());
+        BigDecimal reconciled = heldQuantity == null ? live : live.add(heldQuantity);
+        if (terminal.getCompleteNum() == null || reconciled.compareTo(terminal.getCompleteNum()) != 0
                 || task.getNoticeNum() != null && live.compareTo(task.getNoticeNum()) > 0
                 || "FINISH".equals(task.getStatus()) && (task.getCompleteNum() == null || live.compareTo(task.getCompleteNum()) != 0)) {
             view.getGaps().add("当前有效末序报工与末序计数不守恒，不能拿工单结算量替代或填零");
@@ -447,8 +462,12 @@ public class MesReportSourceAssignmentServiceImpl
                 }
             }
         }
-        String snapshot = JSONUtil.toJsonStr(Arrays.asList("MES_REPORT_SOURCE_V1", sourceFingerprint, view,
+        List<Object> snapshotParts = new ArrayList<>(Arrays.asList("MES_REPORT_SOURCE_V1", sourceFingerprint, view,
                 reports.stream().map(this::reportFingerprint).toList(), latest.values().stream().map(row -> row.getId().toString()).toList()));
+        if (heldQuantity != null) {
+            snapshotParts.add(List.of("OUTSOURCE_RESULT_519", decimal(heldQuantity)));
+        }
+        String snapshot = JSONUtil.toJsonStr(snapshotParts);
         require(snapshot.getBytes(StandardCharsets.UTF_8).length <= 8 * 1024 * 1024,
                 "来源证据超过8MiB完整取证上限，须专项对账，不截断证据");
         view.setFingerprint(hash(snapshot));

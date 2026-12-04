@@ -32,6 +32,13 @@ public class MesWorkpieceTimeSessionEntity extends BaseEntity<MesWorkpieceTimeSe
     private Long versionNo;
     private String captureBasis;
 
+    /** 此次工件会话的完工轮次。旧库为空，供读端按首轮处理。 */
+    private Integer completionVersion;
+
+    /** 新轮收集前，派工实际复工生成的运行区间主键。 */
+    @JsonSerialize(using = ToStringSerializer.class)
+    private Long attemptEntrySegmentId;
+
     @Override
     @JsonSerialize(using = ToStringSerializer.class)
     public Long getId() {

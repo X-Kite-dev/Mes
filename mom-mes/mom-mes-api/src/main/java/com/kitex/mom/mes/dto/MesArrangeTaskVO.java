@@ -137,8 +137,8 @@ public class MesArrangeTaskVO {
 	@Schema(description = "派工时间")
 	private Date dispatcherTime;
 
-	/** 全部直接前序的累计完成数量取最小值，包含仍待质量放行的产出。 */
-	@Schema(description = "前序累计完成数量")
+	/** 全部直接前序的原累计完成量取最小值，任一前序缺量或无前序时为空。可含待检产出。 */
+	@Schema(description = "前序累计完成量，缺量时为空")
 	private BigDecimal lastPassNum;
 
 	/** 当前数量报工可用的前序交接余额，产品基本单位精确十进制文本；首序无此上限。 */

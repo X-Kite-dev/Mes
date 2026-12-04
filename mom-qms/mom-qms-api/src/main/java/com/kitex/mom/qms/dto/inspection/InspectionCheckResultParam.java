@@ -21,4 +21,11 @@ public class InspectionCheckResultParam {
     @Schema(description = "检测结果")
     private InspectionItemResultRecord record;
 
+	/**
+	 * 填报本个样本前所观察的已实测样本数。正式委外实收必填，用于拒绝重试或并行产生的过时输入。
+	 * 同批同项有多笔测量时，期望数沿该项顺序递增。
+	 */
+	@Schema(description = "填报本样本前的该检验项已实测数量，正式委外实收必填")
+	private Integer expectedFinishNum;
+
 }

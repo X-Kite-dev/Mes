@@ -15,10 +15,11 @@ import java.util.Objects;
  * 一次采购来件影响的一组互斥方案的办理结论，按原选案任务和正式发布/回退记录生成。
  * @param scenarioNo 原重排情景编号
  * @param issueNo 来源生产计划号
- * @param stage 待选、已选、已发布、已回退、已取消、已过期或待核对
+ * @param stage 办理状态，已选记录按原候选有效期区分待发布、已过期和有效期待核
  * @param caseNo 已核对的最终候选号
  * @param strategy 选案任务上的策略名称
  * @param selectedAt 原情景选案时刻
+ * @param validUntil 本次所选候选允许发布的截止时刻，历史缺失时为空
  * @param publishedAt 正式排程发布时刻，回退后保留
  * @param rolledBackAt 正式回退时刻
  * @param originalFinish 改期前的生产预计完工时间
@@ -26,7 +27,7 @@ import java.util.Objects;
  * @param changeMinutes 从原预计完工到所选方案的有符号分钟差，负数表示提前，缺时间为空
  */
 public record PurchaseReplanDecision(String scenarioNo, String issueNo, String stage, String caseNo, String strategy,
-                                     LocalDateTime selectedAt, LocalDateTime publishedAt, LocalDateTime rolledBackAt,
+                                     LocalDateTime selectedAt, LocalDateTime validUntil, LocalDateTime publishedAt, LocalDateTime rolledBackAt,
                                      LocalDateTime originalFinish, LocalDateTime selectedFinish, Long changeMinutes) {
 
     /** 调用方已按收件、工厂及 MRP 核过全部成员。选案、发布与回退应分别核实，不能用案件入口推定。 */
@@ -58,7 +59,7 @@ public record PurchaseReplanDecision(String scenarioNo, String issueNo, String s
             return empty(header, issue, "UNVERIFIED");
         }
         var row = marked.get(0);
-        String stage = stage(header, row);
+        String stage = stage(header, row, now);
         if ("UNVERIFIED".equals(stage)) {
             return empty(header, issue, stage);
         }
@@ -67,8 +68,23 @@ public record PurchaseReplanDecision(String scenarioNo, String issueNo, String s
                 : Duration.between(row.getOriginalCompletionTime().truncatedTo(ChronoUnit.MINUTES),
                         row.getProposedCompletionTime().truncatedTo(ChronoUnit.MINUTES)).toMinutes();
         return new PurchaseReplanDecision(header.getScenarioNo(), issue, stage, row.getCaseNo(),
-                tasks.get(row.getProposalTaskId()).getCandidateName(), header.getSelectedTime(), row.getPublishedTime(),
+                tasks.get(row.getProposalTaskId()).getCandidateName(), header.getSelectedTime(), row.getExpiresTime(), row.getPublishedTime(),
                 row.getRolledBackTime(), row.getOriginalCompletionTime(), row.getProposedCompletionTime(), minutes);
+    }
+
+    /** 与原发布资格共用候选有效期。只转换读回状态，保留正式选案、发布和回退履历。 */
+    static String effectiveCandidateStatus(PlnShortageReplanCaseEntity row, LocalDateTime now) {
+        var deadline = row.getExpiresTime();
+        if ("SELECTED".equals(row.getStatus())) {
+            if (deadline == null) {
+                return "SELECTED_VALIDITY_UNVERIFIED";
+            }
+            return deadline.isAfter(now) ? "SELECTED" : "SELECTED_EXPIRED";
+        }
+        if ("PROPOSED".equals(row.getStatus()) && deadline != null && !deadline.isAfter(now)) {
+            return "EXPIRED";
+        }
+        return row.getStatus();
     }
 
     private static boolean hasDecisionRecord(PlnShortageReplanCaseEntity row) {
@@ -90,13 +106,13 @@ public record PurchaseReplanDecision(String scenarioNo, String issueNo, String s
     }
 
     /** 局部重排回退仅更新原候选，情景头仍保留 PUBLISHED，需要同时查两者。 */
-    private static String stage(PlnSchedulingScenarioEntity header, PlnShortageReplanCaseEntity row) {
+    private static String stage(PlnSchedulingScenarioEntity header, PlnShortageReplanCaseEntity row, LocalDateTime now) {
         boolean publishProof = text(row.getPublishRequestId()) && row.getPublishedTime() != null && text(row.getMesPublishedFingerprint());
         boolean rollbackProof = text(row.getRollbackRequestId()) && row.getRolledBackTime() != null && text(row.getMesRollbackFingerprint());
         boolean rollbackStarted = text(row.getRollbackRequestId()) || row.getRolledBackTime() != null || text(row.getMesRollbackFingerprint());
         if ("SELECTED".equals(header.getScenarioStatus()) && "SELECTED".equals(row.getStatus()) && !text(row.getPublishRequestId())
                 && row.getPublishedTime() == null && !text(row.getMesPublishedFingerprint()) && !rollbackStarted) {
-            return "SELECTED";
+            return effectiveCandidateStatus(row, now);
         }
         if ("PUBLISHED".equals(header.getScenarioStatus()) && publishProof) {
             if ("ROLLED_BACK".equals(row.getStatus()) && rollbackProof) {
@@ -114,6 +130,7 @@ public record PurchaseReplanDecision(String scenarioNo, String issueNo, String s
     }
 
     private static PurchaseReplanDecision empty(PlnSchedulingScenarioEntity header, String issue, String stage) {
-        return new PurchaseReplanDecision(header.getScenarioNo(), issue, stage, null, null, null, null, null, null, null, null);
+        return new PurchaseReplanDecision(header.getScenarioNo(), issue, stage, null, null, null, null, null,
+                null, null, null, null);
     }
 }

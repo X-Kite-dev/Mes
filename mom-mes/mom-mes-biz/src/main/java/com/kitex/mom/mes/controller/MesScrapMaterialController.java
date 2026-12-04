@@ -5,8 +5,11 @@ import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.kitex.common.core.util.R;
 import com.kitex.common.log.annotation.SysLog;
+import com.kitex.mom.mes.dto.MesScrapAuditHistoryDTO;
+import com.kitex.mom.mes.dto.MesScrapPhysicalReceiptDTO;
 import com.kitex.mom.mes.entity.MesScrapMaterialEntity;
 import com.kitex.mom.mes.service.MesScrapMaterialService;
+import com.kitex.mom.mes.service.impl.MesScrapPhysicalReceiptService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -33,6 +36,7 @@ import java.util.List;
 public class MesScrapMaterialController {
 
     private final MesScrapMaterialService service;
+    private final MesScrapPhysicalReceiptService physical;
 
     /**
      * 分页查询
@@ -44,7 +48,7 @@ public class MesScrapMaterialController {
 
     @Operation(summary = "分页查询", description = "分页查询报废品管理信息")
     @GetMapping("/page")
-//    @PreAuthorize("@pms.hasPermission('mesScrapMaterial:show')")
+    @PreAuthorize("@pms.hasPermission('mesScrapMaterial:show') or @pms.hasPermission('mesScrapMaterial:audit')")
     public R<IPage<MesScrapMaterialEntity>> page(Page<MesScrapMaterialEntity> pageParam, MesScrapMaterialEntity query) {
         return R.ok(service.queryPage(pageParam, query));
     }
@@ -57,9 +61,40 @@ public class MesScrapMaterialController {
      */
     @Operation(summary = "通过id查询", description = "通过id查询报废品管理信息")
     @GetMapping("/{id}")
-//    @PreAuthorize("@pms.hasPermission('mesScrapMaterial:show')")
+    @PreAuthorize("@pms.hasPermission('mesScrapMaterial:show') or @pms.hasPermission('mesScrapMaterial:audit')")
     public R<MesScrapMaterialEntity> getById(@PathVariable("id") Long id) {
-        return R.ok(service.getById(id));
+        return R.ok(service.read(id));
+    }
+
+    /** 查看本厂当前原单的审核轮次及对应永久原件。 */
+    @GetMapping("/{id}/audit-history")
+    @PreAuthorize("@pms.hasPermission('mesScrapMaterial:show') or @pms.hasPermission('mesScrapMaterial:audit')")
+    public R<MesScrapAuditHistoryDTO.View> auditHistory(@PathVariable Long id) {
+        return R.ok(service.auditHistory(id));
+    }
+
+    /** 查看报废单当前审核量、已关联量及各实物执行原件。 */
+    @GetMapping("/{id}/physical-receipts")
+    @PreAuthorize("@pms.hasPermission('mesScrapMaterial:show') or @pms.hasPermission('mesScrapMaterial:audit')")
+    public R<MesScrapPhysicalReceiptDTO.View> physicalReceipts(@PathVariable Long id) {
+        return R.ok(physical.view(id));
+    }
+
+    /** 按原执行号或请求号核对可关联的同厂、同单实物报废。 */
+    @GetMapping("/{id}/physical-receipts/preview")
+    @PreAuthorize("@pms.hasPermission('mesScrapMaterial:audit') and @pms.hasPermission('bad:show')")
+    public R<MesScrapPhysicalReceiptDTO.Receipt> previewReceipt(@PathVariable Long id, @RequestParam String reference,
+            @RequestParam Integer expectedVersion) {
+        return R.ok(physical.preview(id, reference, expectedVersion));
+    }
+
+    /** 保存经操作员确认的永久关联。实际处置及库存流水已经由原现场入口完成。 */
+    @PostMapping("/{id}/physical-receipts")
+    @PreAuthorize("@pms.hasPermission('mesScrapMaterial:audit') and @pms.hasPermission('bad:show')")
+    @SysLog("关联制程报废实物回执")
+    public R<MesScrapPhysicalReceiptDTO.View> attachReceipt(@PathVariable Long id,
+            @RequestBody MesScrapPhysicalReceiptDTO.Command command) {
+        return R.ok(physical.attach(id, command));
     }
 
     /**
@@ -71,7 +106,7 @@ public class MesScrapMaterialController {
     @Operation(summary = "新增报废品管理", description = "新增报废品管理")
     @SysLog("新增报废品管理")
     @PostMapping
-//    @PreAuthorize("@pms.hasPermission('mesScrapMaterial:add')")
+    @PreAuthorize("@pms.hasPermission('mesScrapMaterial:add')")
     public R<Void> save(@RequestBody MesScrapMaterialEntity mesScrapMaterial) {
         service.create(mesScrapMaterial);
         return R.ok();
@@ -86,7 +121,7 @@ public class MesScrapMaterialController {
     @Operation(summary = "修改报废品管理", description = "修改报废品管理")
     @SysLog("修改报废品管理")
     @PutMapping
-//    @PreAuthorize("@pms.hasPermission('mesScrapMaterial:edit')")
+    @PreAuthorize("@pms.hasPermission('mesScrapMaterial:edit')")
     public R<Void> updateById(@RequestBody MesScrapMaterialEntity mesScrapMaterial) {
         service.edit(mesScrapMaterial);
         return R.ok();
@@ -101,7 +136,7 @@ public class MesScrapMaterialController {
     @Operation(summary = "通过id删除", description = "通过id删除报废品管理")
     @SysLog("通过id删除报废品管理")
     @DeleteMapping
-//    @PreAuthorize("@pms.hasPermission('mesScrapMaterial:del')")
+    @PreAuthorize("@pms.hasPermission('mesScrapMaterial:del')")
     public R<Void> removeById(@RequestBody List<Long> ids) {
         service.deletePending(ids);
         return R.ok();
@@ -157,8 +192,8 @@ public class MesScrapMaterialController {
     @SysLog("审核报废品")
     @PostMapping("/audit/{id}")
     @PreAuthorize("@pms.hasPermission('mesScrapMaterial:audit')")
-    public R<Void> audit(@PathVariable("id") Long id) {
-        service.audit(id);
+    public R<Void> audit(@PathVariable("id") Long id, @RequestParam(required = false) Integer expectedVersion) {
+        service.audit(id, expectedVersion);
         return R.ok();
     }
 
@@ -172,8 +207,8 @@ public class MesScrapMaterialController {
     @SysLog("取消审核报废品")
     @PostMapping("/cancelAudit/{id}")
     @PreAuthorize("@pms.hasPermission('mesScrapMaterial:audit')")
-    public R<Void> cancelAudit(@PathVariable("id") Long id) {
-        service.cancelAudit(id);
+    public R<Void> cancelAudit(@PathVariable("id") Long id, @RequestParam(required = false) Integer expectedVersion) {
+        service.cancelAudit(id, expectedVersion);
         return R.ok();
     }
 }

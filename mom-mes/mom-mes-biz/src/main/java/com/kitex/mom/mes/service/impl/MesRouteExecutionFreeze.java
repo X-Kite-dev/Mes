@@ -1,11 +1,17 @@
 package com.kitex.mom.mes.service.impl;
 
 import cn.hutool.json.JSONUtil;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.StreamReadFeature;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.mom.mdm.support.MdmProcessTimingPolicy;
 import com.kitex.mom.mdm.support.MdmRouteNodeTimingPolicy;
 import com.kitex.mom.mes.dto.MdmProcessRouteWorkingDTO;
 import com.kitex.mom.mes.entity.MesProduceTaskEntity;
+import com.kitex.mom.mes.entity.MesTaskEntity;
 
 import java.util.*;
 
@@ -14,8 +20,43 @@ import java.util.*;
  */
 final class MesRouteExecutionFreeze {
     static final String VERSION = "NODE_EXECUTION_V1";
+    private static final JsonMapper APPROVED_GRAPH_JSON = JsonMapper.builder()
+            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .build();
 
     private MesRouteExecutionFreeze() {
+    }
+
+    /**
+     * 批返工只恢复批准的真实单节点，保留原图、SOP和物料清单字节供数据库复核。
+     */
+    static void verifyApprovedBatch(MesTaskEntity task, List<MdmProcessRouteWorkingDTO> routes) {
+        String message = "批返工工艺须使用已批准的唯一原执行节点，请核对原工艺和执行方案";
+        try {
+            JsonNode graph = APPROVED_GRAPH_JSON.readTree(task.getProcessRouteSnapshot());
+            require(graph.isArray() && graph.size() == 1 && routes.size() == 1, message);
+            JsonNode node = graph.get(0);
+            MdmProcessRouteWorkingDTO route = routes.get(0);
+            require(VERSION.equals(node.path("routeExecutionSchemaVersion").textValue())
+                            && Objects.equals(task.getReworkRouteNodeCode(), node.path("routeNodeCode").textValue())
+                            && Objects.equals(task.getReworkRouteNodeCode(), route.getRouteNodeCode())
+                            && Objects.equals(task.getReworkProcessCode(), process(route))
+                            && "0".equals(route.getIsInspection())
+                            && node.path("orderNum").isIntegralNumber() && node.path("orderNum").asInt() == 1
+                            && node.path("routeOrder").isIntegralNumber() && node.path("routeOrder").asInt() == 1
+                            && node.path("lastRoute").isBoolean() && node.path("lastRoute").asBoolean()
+                            && "0".equals(node.path("isInspection").textValue()), message);
+            for (String field : List.of("preRouteNodeCodes", "nextRouteNodeCodes", "preRouteCode", "nextRouteCode")) {
+                require(node.path(field).isArray() && node.path(field).isEmpty(), message);
+            }
+            // 原批返工的跨单等待由批准的时间策略控制。节点本身不应引用原路线的其他工序。
+            require(node.path("nodeTimingRulesJson").isMissingNode() || node.path("nodeTimingRulesJson").isNull(), message);
+            require(node.path("timingRulesJson").isMissingNode() || node.path("timingRulesJson").isNull(), message);
+            prepare(task.getProcessRouteSnapshot(), routes);
+        } catch (JsonProcessingException invalid) {
+            throw new CheckedException(message, invalid);
+        }
     }
 
     /**

@@ -35,6 +35,70 @@ public interface MesPhysicalTransformExecutionMapper extends BaseMapper<MesPhysi
     Boolean ready();
 
     /**
+     * NG 隔离能力可与服务滚动部署。旧库缺函数时只关闭新增 NG 入口。
+     */
+    @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+    @Select("SELECT to_regprocedure('\"mom_mes\".mom_physical_transform_ng_ready_484()') IS NOT NULL")
+    Boolean ngModuleInstalled();
+
+    /**
+     * 检查新增 NG 真实库存、案及流水保护的数据库目录。
+     */
+    @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+    @Select("SELECT \"mom_mes\".mom_physical_transform_ng_ready_484()")
+    Boolean ngReady();
+
+    /** 兼容尚未部署 NG 的节点，避免调用旧库中不存在的目录函数。 */
+    default boolean supportsNgOutput() {
+        return Boolean.TRUE.equals(ngModuleInstalled()) && Boolean.TRUE.equals(ngReady());
+    }
+
+	/** 旧库可照常接收旧命令，部署后才调用正式联产的目录核验。 */
+	@InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+	@Select("SELECT to_regprocedure('mom_mes.physical_transform_coproduct_ready_487()') IS NOT NULL")
+	Boolean coproductModuleInstalled();
+
+	/** 核正式联产的原命令、库存、质量与永久账守卫。 */
+	@InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+	@Select("SELECT mom_mes.physical_transform_coproduct_ready_487()")
+	Boolean coproductReady();
+
+	/** 部分部署保持关闭，实际写入在锁内再次检查。 */
+	default boolean supportsJointOutput() {
+		return Boolean.TRUE.equals(coproductModuleInstalled()) && Boolean.TRUE.equals(coproductReady());
+	}
+
+	/** 较早版本可以继续办理原转换，新联产拆板只有完整部署时才能登记。 */
+	@InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+	@Select("SELECT to_regprocedure('mom_mes.physical_transform_coproduct_depanel_ready_489()') IS NOT NULL")
+	Boolean jointDepanelInstalled();
+
+	/** 同时核对板位原账、永久消费与各物料的过账守卫。 */
+	@InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+	@Select("SELECT mom_mes.physical_transform_coproduct_depanel_ready_489()")
+	Boolean jointDepanelReady();
+
+	/** 旧库缺函数时关闭新增拆板入口，保留原号查询。 */
+	default boolean supportsJointDepanel() {
+		return Boolean.TRUE.equals(jointDepanelInstalled()) && Boolean.TRUE.equals(jointDepanelReady());
+	}
+
+	/** 放行再次转换需独立来源账，旧库仍能使用原有业务原号。 */
+	@InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+	@Select("SELECT to_regprocedure('mom_mes.physical_transform_release_reconversion_ready_490()') IS NOT NULL")
+	Boolean releasedSourceTransformInstalled();
+
+	/** 核对放行来源、锁和新产出过账保护。 */
+	@InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+	@Select("SELECT mom_mes.physical_transform_release_reconversion_ready_490()")
+	Boolean releasedSourceTransformReady();
+
+	/** 滚动部署时只有数据库和应用俱备才开放新入口。 */
+	default boolean supportsReleasedSourceTransform() {
+		return Boolean.TRUE.equals(releasedSourceTransformInstalled()) && Boolean.TRUE.equals(releasedSourceTransformReady());
+	}
+
+    /**
      * 与动态标识共用同一规范码锁；false时不等待、不改用另一标识。
      */
     @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
@@ -89,7 +153,31 @@ public interface MesPhysicalTransformExecutionMapper extends BaseMapper<MesPhysi
     int insertOutputStocks(@Param("rowsJson") String rowsJson);
 
     /**
-     * 输入OUT与GOOD输出IN流水一次写入，SCRAP/MISSING只在输出事实中保存。
+     * 写入初始 NG 隔离实物。保留转换新输出、实际线边位置及已分配质量案，不沿用任一来源报工。
+     *
+     * @param rowsJson 同一次转换已冻结的 NG 库存行
+     * @return 实际新增行数，须与 NG 输出数量一致
+     */
+    @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+    @Insert("INSERT INTO \"mom_mes\".mes_warehouse_live_stock "
+            + "(id,tenant_id,factory_code,physical_transform_output_id,quality_case_id,bill_no,produce_task_code,route_code,route_name,"
+            + "mat_code,mat_name,mat_spec,mat_batch,mat_unit,mat_barcode,warehouse_code,warehouse_name,site_code,site_name,"
+            + "physical_location_code,physical_location_name,physical_confirmed_time,"
+            + "in_time,num,status,inspection_status,mat_detail_type,create_by,create_time,del_flag) "
+            + "SELECT x.id::bigint,x.tenant_id::bigint,x.factory_code,x.output_id::bigint,x.case_id::bigint,"
+            + "x.bill_no,x.produce_task_code,x.route_code,x.route_name,x.mat_code,x.mat_name,x.mat_spec,"
+            + "NULLIF(x.mat_batch,''),x.mat_unit,x.mat_barcode,NULLIF(x.warehouse_code,''),NULLIF(x.warehouse_name,''),"
+            + "NULLIF(x.site_code,''),NULLIF(x.site_name,''),x.physical_location_code,NULLIF(x.physical_location_name,''),"
+            + "x.in_time::timestamp,x.in_time::timestamp,x.quantity::numeric,'1','PENDING','WIP',"
+            + "x.create_by,x.create_time::timestamp,'0' "
+            + "FROM jsonb_to_recordset(CAST(#{rowsJson} AS jsonb)) AS x(id text,tenant_id text,factory_code text,output_id text,"
+            + "case_id text,bill_no text,produce_task_code text,route_code text,route_name text,mat_code text,mat_name text,mat_spec text,"
+            + "mat_batch text,mat_unit text,mat_barcode text,warehouse_code text,warehouse_name text,site_code text,site_name text,"
+            + "physical_location_code text,physical_location_name text,in_time text,quantity text,create_by text,create_time text)")
+    int insertNgOutputStocks(@Param("rowsJson") String rowsJson);
+
+    /**
+     * 投入 OUT、合格 IN 和 NG 隔离 IN 一次写入。报废、缺位只保留永久输出事实。
      */
     @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
     @Insert("INSERT INTO \"mom_mes\".mes_warehouse_inout "

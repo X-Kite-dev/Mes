@@ -78,6 +78,9 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 	private final MesPhysicalTransformSourceScopeLock executionLocks;
 	private final MesTerminalExecutionGuard terminalGuard;
 	private final MesPieceMaterialSelectionService pieceMaterials;
+
+	private final MesComponentAssemblyMapper componentAssembly;
+	private final MesAssemblyReworkSwapMapper reworkSwaps;
 	private final MesMaterialExecutionGuard materialExecution;
 
 	/** {@inheritDoc} */
@@ -133,6 +136,45 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 	@Override
 	@Transactional(rollbackFor = Exception.class)
 	public Boolean saveFeed(MesWarehouseFeedEntity feed) {
+		saveAuthorizedFeed(feed, null);
+		return Boolean.TRUE;
+	}
+
+	@Override
+	@Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
+	public MesWarehouseFeedEntity saveTransformReleaseFeed(MesWarehouseFeedEntity feed, long stockId,
+			long releaseReceiptId, BigDecimal expectedBalance, String receivingWorksite) {
+		return saveAuthorizedFeed(feed, new PinnedFeedSource(stockId, releaseReceiptId, null,
+				expectedBalance, receivingWorksite, false));
+	}
+
+	/** {@inheritDoc} */
+	@Override
+	@Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
+	public MesWarehouseFeedEntity saveAssemblySubassemblyFeed(MesWarehouseFeedEntity feed, long stockId,
+			long sourceReportId, String receivingWorksite) {
+		require(stockId > 0 && sourceReportId > 0 && feed != null && feed.getFeedNum() != null
+						&& BigDecimal.ONE.compareTo(feed.getFeedNum()) == 0 && StrUtil.isNotBlank(feed.getMatBarcode())
+						&& StrUtil.isNotBlank(receivingWorksite),
+				"装配交接须指定原合格报工、实际工位及所扫半成品整件");
+		return saveAuthorizedFeed(feed, new PinnedFeedSource(stockId, null, sourceReportId,
+				BigDecimal.ONE, receivingWorksite, false));
+	}
+
+	/** {@inheritDoc} */
+	@Override
+	@Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
+	public MesWarehouseFeedEntity saveAssemblyRecoveredComponentFeed(MesWarehouseFeedEntity feed, long stockId,
+			long releaseReceiptId, String receivingWorksite) {
+		require(stockId > 0 && releaseReceiptId > 0 && feed != null && feed.getFeedNum() != null
+						&& BigDecimal.ONE.compareTo(feed.getFeedNum()) == 0 && StrUtil.isNotBlank(feed.getMatBarcode())
+						&& StrUtil.isNotBlank(receivingWorksite),
+				"旧件交接须提供实际工位、原件码和独立质量放行回执");
+		return saveAuthorizedFeed(feed, new PinnedFeedSource(stockId, releaseReceiptId, null,
+				BigDecimal.ONE, receivingWorksite, true));
+	}
+
+	private MesWarehouseFeedEntity saveAuthorizedFeed(MesWarehouseFeedEntity feed, PinnedFeedSource pinned) {
 		String factory = factoryAccess.require("write");
 		feedBirths.assertReady();
 		Long tenant = TenantContextHolder.getTenantId();
@@ -172,6 +214,18 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 		require(Objects.equals(ownership.get(0).getId(), arrange.getId())
 						&& Objects.equals(ownership.get(0).getProduceTaskCode(), arrange.getProduceTaskCode()),
 				"投料派工归属已变化，请重新核对");
+		if (pinned != null) {
+			require(StrUtil.isNotBlank(pinned.receivingWorksite())
+					&& Objects.equals(arrange.getActualWorksiteCode(), pinned.receivingWorksite()),
+					"目标派工尚未接收，或当前实际接收工位已变化");
+			if (pinned.assemblyComponent()) {
+				// 严格齐套需要先实际投料再开工；已有开工的派工仍按已冻结工位正常补给。
+				boolean beforeStart = "RECEIVE".equals(arrange.getStatus()) && arrange.getStartTime() == null;
+				boolean running = "PRODUCT".equals(arrange.getStatus()) && arrange.getStartTime() != null;
+				require((beforeStart || running) && MesAssemblySlotEngineering.configured(arrange),
+						"装配件须领入已接收待开工或正在生产的冻结装配派工");
+			}
+		}
 		var consumptionMode = consumptionModes.resolve(arrange);
 		require(consumptionMode != MesMaterialConsumptionModeResolver.Mode.BACKFLUSH,
 				"原派工固定为倒冲模式，不能再次手工投料扣库");
@@ -188,7 +242,7 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 		feed.setProduceTaskCode(arrange.getProduceTaskCode());
 		feed.setFactoryCode(factory);
 		feed.setTenantId(tenant);
-		reworkMaterialPlans.assertReady(mesTask);
+		reworkMaterialPlans.assertMaterialPreparationReady(mesTask);
 		var bindings = MesMaterialConsumptionModeResolver.manualFeedBindings(mesTask, arrange, consumptionMode,
 				feed.getMatCode(), feed.getRequirementMatCode());
 		require(bindings.size() == 1, "当前工序有多个可用需求，请选择本次投料对应的需求物料");
@@ -200,7 +254,8 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 		if (mesTask.getReworkMaterialPlanId() != null) {
 			assertReworkFeedBudget(mesTask, feed, binding);
 		}
-		var lineage = bindLineStockLineage(mesTask, feed);
+		var lineage = pinned == null ? bindLineStockLineage(mesTask, feed)
+				: bindPinnedStock(mesTask, arrange, feed, pinned);
 		// 2.每次实际领料保存独立新记录，不按相同批次合并来源。
 		feed.setFeedTime(LocalDateTime.now());
 		MomUser user = SecurityUtils.getUser();
@@ -217,6 +272,11 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 			throw new CheckedException("投料物料未启用或当前租户工厂原计量不可核验");
 		}
 		proofCodec.code(material.getBasicUnit(), "投料原单位", 100);
+		require(pinned == null || Objects.equals(feed.getMatUnit(), material.getBasicUnit()),
+				"正式来源原单位与目标基本单位不一致，不允许按当前物料换算");
+		if (pinned != null && pinned.assemblyComponent()) {
+			require(Boolean.TRUE.equals(material.getSerialManaged()), "交接原件物料必须处于逐件序列号管理");
+		}
 		feed.setMatUnit(material.getBasicUnit());
 		feed.setMatSpec(material.getSpecificationModel());
 		feed.setMatName(material.getMaterialName());
@@ -224,11 +284,13 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 		feed.setIsLock(Boolean.FALSE);
 
 		// 查询质量 得到质检结果
-		QmsInspectionPurchaseTaskEntity inspectionPurchaseTask = remotePurchaseService.getTaskByMatCodeAndSupplierCodeAndBatchNo(
-				feed.getMatCode(), feed.getSupplierCode(), feed.getMatBatch()).getData();
-		if (Objects.nonNull(inspectionPurchaseTask)) {
-			feed.setInspectionTaskId(inspectionPurchaseTask.getId());
-			feed.setInspectionResult(inspectionPurchaseTask.getResult());
+		if (pinned == null) {
+			QmsInspectionPurchaseTaskEntity inspectionPurchaseTask = remotePurchaseService.getTaskByMatCodeAndSupplierCodeAndBatchNo(
+					feed.getMatCode(), feed.getSupplierCode(), feed.getMatBatch()).getData();
+			if (Objects.nonNull(inspectionPurchaseTask)) {
+				feed.setInspectionTaskId(inspectionPurchaseTask.getId());
+				feed.setInspectionResult(inspectionPurchaseTask.getResult());
+			}
 		}
 		feed.setFactoryCode(mesTask.getFactoryCode());
 		feed.setTenantId(mesTask.getTenantId());
@@ -252,8 +314,21 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 		inoutDTO.setNum(feed.getFeedNum());
 		inoutDTO.setProduceTaskCode(null);
 		inoutDTO.setBizType(WarehouseOutBizTypeEnum.FEEDING.getCode());
+		if (lineage.assemblySource() != null) {
+			// 实际出流保留库存原归属，投料主账记录目标派工及接收工位。
+			inoutDTO.setSourceReportId(lineage.assemblySource().sourceReportId());
+			inoutDTO.setMatDetailType(pinned.recoveredComponent() ? "WIP" : "SEMI_FINISHED");
+		}
 		var receipt = liveStockService.outStockWithReceipt(inoutDTO, lineage);
 		verifyFeedOut(feed, receipt);
+		if (pinned != null && pinned.assemblyComponent()) {
+			require(receipt.lines().size() == 1, "原件交接须有且只有一笔实际整件领出");
+			var issued = receipt.lines().get(0);
+			require(Objects.equals(issued.stockId(), lineage.stockId())
+							&& Objects.equals(issued.sourceReportId(), pinned.assemblyReportId())
+							&& BigDecimal.ONE.compareTo(issued.beforeQuantity()) == 0 && issued.afterQuantity().signum() == 0,
+					"实际领出与原库存、报工归属或整件数量不一致");
+		}
 		feedBirths.record(feed, mesTask, arrange, receipt);
 		// 4.保存操作记录
 		MesTaskReportFeedVO params = new MesTaskReportFeedVO();
@@ -264,7 +339,72 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 		params.setTransferCode(feed.getMatBarcode());
 		params.setFactoryCode(mesTask.getFactoryCode());
 		applicationEventPublisher.publishEvent(new FeedRecordSaveEvent(this, params));
-		return Boolean.TRUE;
+		return feed;
+	}
+
+	/** 父工单和接收派工锁内取唯一库存，保留正式来料的原库位、效期及同件标识。 */
+	private MesWarehouseStockOutReceiptDTO.Lineage bindPinnedStock(MesTaskEntity task, MesTaskArrangeEntity arrange,
+			MesWarehouseFeedEntity feed, PinnedFeedSource pinned) {
+		var source = liveStockService.getOne(new LambdaQueryWrapper<MesWarehouseLiveStockEntity>()
+				.eq(MesWarehouseLiveStockEntity::getId, pinned.stockId())
+				.eq(MesWarehouseLiveStockEntity::getTenantId, task.getTenantId())
+				.eq(MesWarehouseLiveStockEntity::getFactoryCode, task.getFactoryCode())
+				.last("FOR UPDATE NOWAIT"));
+		require(source != null && source.getNum() != null
+				&& pinned.expectedBalance().compareTo(source.getNum()) == 0
+				&& feed.getFeedNum().compareTo(source.getNum()) <= 0
+				&& Objects.equals(source.getMatCode(), feed.getMatCode())
+				&& Objects.equals(source.getMatUnit(), feed.getMatUnit())
+				&& "0".equals(source.getStatus()) && StrUtil.isBlank(source.getJudgeStatus())
+				&& (source.getMatValidEndDate() == null || !source.getMatValidEndDate().isBefore(LocalDate.now())),
+				"精确来源库存数量、位置或质量已变化，请核实物后重试");
+		MesWarehouseStockOutReceiptDTO.AssemblySource assemblySource = null;
+		if (pinned.assemblyReportId() == null) {
+			require(Objects.equals(source.getQualityReleaseReceiptId(), pinned.releaseReceiptId())
+							&& "RELEASED".equals(source.getInspectionStatus()),
+					"原质量放行回执与实际库存不一致");
+			if (pinned.recoveredComponent()) {
+				// 放行库存沿独立质量回执追溯，不登记为原总成报工的良品产出。
+				require(source.getQualityOriginCaseId() != null && source.getSourceReportId() == null
+								&& source.getMaterialReceiptId() == null && "WIP".equals(source.getMatDetailType())
+								&& Objects.equals(source.getMatBarcode(), feed.getMatBarcode()),
+						"所扫旧件与原隔离案独立放行的整件库存不一致");
+				assemblySource = new MesWarehouseStockOutReceiptDTO.AssemblySource(null, arrange.getId(),
+						pinned.releaseReceiptId());
+			}
+		} else {
+			require(Objects.equals(source.getSourceReportId(), pinned.assemblyReportId())
+							&& Objects.equals(source.getMatBarcode(), feed.getMatBarcode())
+							&& "SEMI_FINISHED".equals(source.getMatDetailType()) && source.getMaterialReceiptId() == null
+							&& Set.of("RELEASED", "NOT_REQUIRED").contains(Objects.toString(source.getInspectionStatus(), "")),
+					"所扫子总成不是该子工单已放行的原半成品整件");
+			assemblySource = new MesWarehouseStockOutReceiptDTO.AssemblySource(pinned.assemblyReportId(), arrange.getId());
+		}
+		sourceEligibility.assertEligible(task, source, feed.getRequirementMatCode(), feed.getSubstituteRatio());
+		feed.setReservationNo(source.getReservationNo());
+		feed.setMatBatch(source.getMatBatch());
+		feed.setMatBarcode(source.getMatBarcode());
+		feed.setWarehouseCode(source.getWarehouseCode());
+		feed.setWarehouseName(source.getWarehouseName());
+		feed.setSiteCode(source.getSiteCode());
+		feed.setSiteName(source.getSiteName());
+		feed.setContainerCode(source.getContainerCode());
+		feed.setContainerName(source.getContainerName());
+		feed.setMatProduceDate(source.getMatProduceDate());
+		feed.setMatValidPeriod(source.getMatValidPeriod());
+		feed.setMatValidEndDate(source.getMatValidEndDate());
+		return new MesWarehouseStockOutReceiptDTO.Lineage(source.getReservationNo(), source.getRequirementMatCode(),
+				source.getId(), pinned.recoveredComponent() ? null : pinned.releaseReceiptId(), assemblySource);
+	}
+
+	/** 转换放行与装配交接分别携带独立原件，均不得转入自动库存匹配。 */
+	/** 受控直接出库的同事务证据。返工旧件和末序子总成使用不同来源凭证。 */
+	private record PinnedFeedSource(long stockId, Long releaseReceiptId, Long assemblyReportId,
+			BigDecimal expectedBalance, String receivingWorksite, boolean recoveredComponent) {
+
+		private boolean assemblyComponent() {
+			return assemblyReportId != null || recoveredComponent;
+		}
 	}
 
 	/**
@@ -400,6 +540,11 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 						.isNull(MesWarehouseLiveStockEntity::getQualityCaseId)
 						.isNull(MesWarehouseLiveStockEntity::getSourceUnqualifiedReportId)
 						.isNull(MesWarehouseLiveStockEntity::getProductionNgCaptureId)
+						.apply("""
+								NOT EXISTS (SELECT 1 FROM mom_mes.mes_inventory_quality_case qc
+									WHERE qc.id=mes_warehouse_live_stock.quality_origin_case_id
+									  AND qc.origin_type IN ('TRANSFORM_NG','REWORK_COMPONENT'))
+								""")
 						.eq(StrUtil.isNotBlank(feed.getMatBatch()), MesWarehouseLiveStockEntity::getMatBatch,
 								feed.getMatBatch())
 						.eq(StrUtil.isNotBlank(feed.getSiteCode()), MesWarehouseLiveStockEntity::getSiteCode,
@@ -558,16 +703,32 @@ public class MesWarehouseFeedServiceImpl extends ServiceImpl<MesWarehouseFeedMap
 							&& report.getIdentifierBindingId() == null,
 					"指定用料须对应当前普通单件原报告");
 		}
-		var plan = useDTO.getMaterialSelectionJson() != null
-				? pieceMaterials.plan(arrange, task, locked, useDTO.getMaterialSelectionJson(), outputKey,
-				report.getReportUnit())
-				: feedAllocationPlanner.plan(
-				new MesProductionFeedAllocationPlanner.Scope(tenant, factory, task.getCode(),
-						arrange.getProduceTaskCode(), arrange.getCode(), report.getReportUnit()),
-				List.of(new MesProductionFeedAllocationPlanner.OutputDemand(outputKey,
-						MesProductionFeedAllocationPlanner.OutputKind.GOOD,
-						report.getReportNum(), report.getReportUnit())),
-				requirements, task.getBomSnapshot(), locked, this::readConsumptionMeasure);
+		var scope = new MesProductionFeedAllocationPlanner.Scope(tenant, factory, task.getCode(),
+				arrange.getProduceTaskCode(), arrange.getCode(), report.getReportUnit());
+		var outputs = List.of(new MesProductionFeedAllocationPlanner.OutputDemand(outputKey,
+				MesProductionFeedAllocationPlanner.OutputKind.GOOD, report.getReportNum(), report.getReportUnit()));
+		MesProductionFeedAllocationPlanner.Plan plan;
+		boolean assemblyConfigured = MesAssemblySlotEngineering.configured(arrange);
+		Set<Long> installed = assemblyConfigured || ("REWORK".equals(task.getResourceType()) && reworkSwaps.installed())
+				? Set.copyOf(componentAssembly.reportFeeds(tenant, factory, report.getId())) : Set.of();
+		if (assemblyConfigured || !installed.isEmpty()) {
+			require(useDTO.getMaterialSelectionJson() == null, "总成耗料必须沿本件已安装组件的原凭证");
+			var reserved = Set.copyOf(componentAssembly.reservedFeeds(tenant, factory, arrange.getId()));
+			require(!installed.isEmpty() && reserved.containsAll(installed), "本件装配组件占用未完整绑定原报工");
+			// 其他总成正在使用的组件不能被本件补料取走；本件已装的实物先于普通投料分配。
+			var available = locked.stream().filter(feed -> installed.contains(feed.getId())
+					|| !reserved.contains(feed.getId())).toList();
+			plan = feedAllocationPlanner.planWithAssembly(scope, outputs, requirements, task.getBomSnapshot(),
+					available, this::readConsumptionMeasure, installed);
+		}
+		else if (useDTO.getMaterialSelectionJson() != null) {
+			plan = pieceMaterials.plan(arrange, task, locked, useDTO.getMaterialSelectionJson(), outputKey,
+					report.getReportUnit());
+		}
+		else {
+			plan = feedAllocationPlanner.plan(scope, outputs, requirements, task.getBomSnapshot(),
+					locked, this::readConsumptionMeasure);
+		}
 		require(sameAmount(plan.processedQuantity(), report.getReportNum())
 						&& plan.attributions().size() == plan.consumptions().size()
 						&& plan.attributions().stream().allMatch(edge -> outputKey.equals(edge.outputKey())

@@ -20,6 +20,8 @@ import static com.kitex.mom.mes.service.impl.MesPhysicalTransformCodec.require;
 public class MesPhysicalPositionSurveyCodec {
     public static final String VERSION = "MES_PHYSICAL_POSITION_SURVEY_V1";
     public static final String EVIDENCE_VERSION = "MES_PHYSICAL_POSITION_SURVEY_EVIDENCE_V1";
+    public static final String JOINT_VERSION = "MES_PHYSICAL_POSITION_SURVEY_V2";
+    public static final String JOINT_EVIDENCE_VERSION = "MES_PHYSICAL_POSITION_SURVEY_EVIDENCE_V2";
     public static final String DECISION_VERSION = "MES_PHYSICAL_POSITION_DECISION_V1";
     public static final int MAX_DOCUMENT = 16 * 1024 * 1024;
     public static final int MAX_EVIDENCE = 64 * 1024 * 1024;
@@ -32,11 +34,12 @@ public class MesPhysicalPositionSurveyCodec {
         var root = codec.objectDocument(raw, MAX_DOCUMENT);
         fields(root, Set.of("version", "expectedTenantId", "expectedFactoryCode", "expectedActorUserId",
                 "expectedSourceVersion", "sources", "positions", "reason"));
-        require(VERSION.equals(text(root, "version")), "位置采集原版本未知，不能回落旧转换命令");
+        String version = text(root, "version");
+        require(VERSION.equals(version) || JOINT_VERSION.equals(version), "位置采集原版本未知，不能回落旧转换命令");
         require(MesPhysicalTransformSourceFreezeService.SOURCE_VERSION.equals(text(root, "expectedSourceVersion")),
                 "位置采集须明确完整V2来源版本");
         var result = new MesPhysicalPositionSurveyDTO.Body();
-        result.setVersion(VERSION);
+        result.setVersion(version);
         result.setExpectedSourceVersion(text(root, "expectedSourceVersion"));
         result.setExpectedTenantId(text(root, "expectedTenantId"));
         result.setExpectedFactoryCode(text(root, "expectedFactoryCode"));
@@ -84,7 +87,10 @@ public class MesPhysicalPositionSurveyCodec {
                 edge.setQuantity(text(edgeNode, "quantity"));
                 codec.id(edge.getStockId());
                 require(sourceIds.contains(edge.getStockId()) && allocatedStocks.add(edge.getStockId()), "位置分配引用范围外或重复库存");
-                codec.quantity(edge.getQuantity(), false, "位置来源当量");
+                var quantity = codec.quantity(edge.getQuantity(), false, "位置来源当量");
+                if (JOINT_VERSION.equals(version)) {
+                    jointAmount(quantity);
+                }
                 edges.add(edge);
             }
             edgeCount += edges.size();
@@ -96,6 +102,24 @@ public class MesPhysicalPositionSurveyCodec {
         }
         result.setPositions(slots);
         return result;
+    }
+
+    /**
+     * 永久板位源及分配均保留既有 numeric(28,8)；V2 出界时拒绝，避免批量 SQL 隐式舍入。
+     */
+    String jointAmount(java.math.BigDecimal value) {
+        String amount = codec.amount(value);
+        int separator = amount.indexOf('.');
+        int integerDigits = separator < 0 ? amount.length() : separator;
+        require(integerDigits <= 20, "联产位置记录的共同当量超出实际列精度");
+        return amount;
+    }
+
+    /**
+     * 采集与证据采用相同代际但不同 SHA 域，保留所有旧原字节。
+     */
+    String evidenceVersion(String surveyVersion) {
+        return JOINT_VERSION.equals(surveyVersion) ? JOINT_EVIDENCE_VERSION : EVIDENCE_VERSION;
     }
 
     /**

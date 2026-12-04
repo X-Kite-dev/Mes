@@ -30,12 +30,31 @@ public class QmsReworkResultDispatcher {
                 "复检跨租户扫描仅允许独立后台调度");
         require(java.util.Objects.equals(outbox.schemaVersion(), 1), "复检发送队列结构未就绪");
         int delivered = 0;
-        for (var row : outbox.due())
-            if (dispatch(row.getTenantId(), row.getFactoryCode(), row.getId())) delivered++;
+        for (var row : outbox.due()) {
+            if (dispatch(row.getTenantId(), row.getFactoryCode(), row.getId())) {
+                delivered++;
+            }
+        }
+        if (outbox.epochInstalled()) {
+            for (var row : outbox.dueEpoch()) {
+                if (dispatchEpoch(row.getTenantId(), row.getFactoryCode(), row.getId())) {
+                    delivered++;
+                }
+            }
+        }
         return delivered;
     }
 
     boolean dispatch(Long tenant, String factory, Long id) {
+        return dispatch(tenant, factory, id, false);
+    }
+
+    /** 复用当前返工结果出站的组织恢复与补偿调度，只切换投递合同。 */
+    boolean dispatchEpoch(Long tenant, String factory, Long id) {
+        return dispatch(tenant, factory, id, true);
+    }
+
+    private boolean dispatch(Long tenant, String factory, Long id, boolean epoch) {
         Long oldTenant = TenantContextHolder.getTenantId();
         boolean oldSkip = TenantContextHolder.getTenantSkip();
         String oldFactory = FactoryContextHolder.getFactoryCode();
@@ -48,7 +67,7 @@ public class QmsReworkResultDispatcher {
             FactoryContextHolder.clear();
             TenantContextHolder.setTenantId(tenant);
             FactoryContextHolder.setFactoryCode(factory);
-            return worker.deliver(id);
+            return epoch ? worker.deliverEpoch(id) : worker.deliver(id);
         } catch (RuntimeException e) {
             log.warn("复检发送未确认，保留队列，id={}，异常类型={}", id, e.getClass().getSimpleName());
             return false;

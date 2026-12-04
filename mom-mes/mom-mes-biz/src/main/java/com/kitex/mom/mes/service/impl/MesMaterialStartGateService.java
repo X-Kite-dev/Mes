@@ -10,6 +10,7 @@ import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.mdm.feign.RemoteMaterialService;
 import com.kitex.mom.mes.dto.MesWarehouseLiveStockInoutDTO;
 import com.kitex.mom.mes.entity.*;
+import com.kitex.mom.mes.enums.MesPickingBillStateEnum;
 import com.kitex.mom.mes.enums.WarehouseInBizTypeEnum;
 import com.kitex.mom.mes.mapper.*;
 import com.kitex.mom.mes.service.MesWarehouseLiveStockService;
@@ -38,6 +39,7 @@ public class MesMaterialStartGateService {
 	private final MesProduceTaskMapper processes;
 	private final MesTaskReportMapper reports;
 	private final MesWarehouseFeedMapper feeds;
+	private final MesWarehousePickingBillMapper pickingBills;
 	private final MesWarehouseFeedBirthObservationMapper feedBirthObservations;
 	private final MesProductionFeedBatchMapper feedBirthChecks;
 	private final MesWarehouseLiveStockService stocks;
@@ -106,9 +108,33 @@ public class MesMaterialStartGateService {
 	@Transactional(propagation = Propagation.MANDATORY)
 	public void assertStart(MesTaskArrangeEntity a, List<Long> selectedFeedIds) {
 		require(access.require("write").equals(a.getFactoryCode()), "开工物料核验工厂不一致");
-		var check = evaluate(a, "START_CHECK", selectedFeedIds);
+		persistStart(a, evaluate(a, "START_CHECK", selectedFeedIds, null), false);
+	}
+
+	/**
+	 * 沿永久点交原件核批准补料真实齐套，并保存同事务开工核验原文。
+	 * 批返工要求实际齐套通过，即使工厂对普通工单配置为观察模式。
+	 * @param arrange 已锁原派工和父工单的实际批返工任务
+	 * @param stationActionId 同事务数据库开工准备核实的真实工位点交动作 UUID
+	 */
+	@Transactional(propagation = Propagation.MANDATORY)
+	public void assertBatchStart(MesTaskArrangeEntity arrange, String stationActionId) {
+		require(access.require("write").equals(arrange.getFactoryCode()) && StrUtil.isNotBlank(stationActionId),
+				"批返工开工须使用本厂实际工位点交原号");
+		// 未完结的补领或收料需要在准备窗口内完成，开工不能截断原领料回执。
+		require(!pickingBills.exists(new LambdaQueryWrapper<MesWarehousePickingBillEntity>()
+				.eq(MesWarehousePickingBillEntity::getTenantId, arrange.getTenantId())
+				.eq(MesWarehousePickingBillEntity::getFactoryCode, arrange.getFactoryCode())
+				.eq(MesWarehousePickingBillEntity::getTaskCode, arrange.getTaskCode())
+				.and(state -> state.isNull(MesWarehousePickingBillEntity::getStatus)
+						.or().ne(MesWarehousePickingBillEntity::getStatus, MesPickingBillStateEnum.FINISHED.getCode()))),
+				"批返工有未完结的补料领料单，请先核对原领料和接收回执");
+		persistStart(arrange, evaluate(arrange, "START_CHECK", null, stationActionId), true);
+	}
+
+	private void persistStart(MesTaskArrangeEntity a, MesMaterialStartCheckEntity check, boolean batchRework) {
 		if (!"READY".equals(check.getResult()) &&
-				(!"OBSERVE_REMAINING".equals(check.getMode()) || "UNKNOWN".equals(check.getResult()))) {
+				(batchRework || !"OBSERVE_REMAINING".equals(check.getMode()) || "UNKNOWN".equals(check.getResult()))) {
 			check.setStage("START_BLOCKED");
 			writer.rejected(check);
 			throw new CheckedException(
@@ -120,10 +146,11 @@ public class MesMaterialStartGateService {
 	}
 
 	private MesMaterialStartCheckEntity evaluate(MesTaskArrangeEntity a, String stage) {
-		return evaluate(a, stage, null);
+		return evaluate(a, stage, null, null);
 	}
 
-	private MesMaterialStartCheckEntity evaluate(MesTaskArrangeEntity a, String stage, List<Long> selectedFeedIds) {
+	private MesMaterialStartCheckEntity evaluate(MesTaskArrangeEntity a, String stage, List<Long> selectedFeedIds,
+			String stationActionId) {
 		require(Set.of("STRICT_REMAINING", "OBSERVE_REMAINING").contains(mode),
 				"开工物料策略无效，仅允许严格或明确观察模式");
 		var manifest = new LinkedHashMap<String, Object>();
@@ -133,6 +160,9 @@ public class MesMaterialStartGateService {
 		manifest.put("noticeQuantity", decimal(a.getNoticeNum()));
 		manifest.put("completedQuantity", decimal(a.getCompleteNum()));
 		manifest.put("asOf", java.time.LocalDateTime.now().toString());
+		if (stationActionId != null) {
+			manifest.put("batchReworkStationActionId", stationActionId);
+		}
 		String result;
 		try {
 			result = assess(a, manifest, selectedFeedIds);
@@ -174,7 +204,7 @@ public class MesMaterialStartGateService {
 						Objects.equals(p.getProcessRouteSnapshot(), t.getProcessRouteSnapshot()),
 				"工单/工序/派工来源或冻结工艺不一致");
 		com.kitex.mom.mes.util.MesFrozenExecutionGraph.assertArrangement(p, a);
-		rework.assertReady(t);
+		rework.assertMaterialPreparationReady(t);
 		manifest.put("bomFingerprint", hash(Objects.toString(t.getBomSnapshot(), "")));
 		manifest.put("routeFingerprint", hash(Objects.toString(t.getProcessRouteSnapshot(), "")));
 		require(a.getNoticeNum() != null && a.getNoticeNum().signum() > 0, "派工需求数量未知或非正数");

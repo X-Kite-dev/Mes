@@ -15,13 +15,16 @@ import com.kitex.mom.mes.entity.MesInventoryQualityCaseEntity;
 import com.kitex.mom.mes.entity.MesWarehouseLiveStockEntity;
 import com.kitex.mom.mes.mapper.MesCaseDispositionReceiptMapper;
 import com.kitex.mom.mes.mapper.MesInventoryQualityCaseMapper;
+import com.kitex.mom.mes.mapper.MesOutsourceNgReverseStore;
 import com.kitex.mom.mes.mapper.MesWarehouseLiveStockMapper;
 import com.kitex.mom.mes.mapper.MesWipTransferMapper;
 import com.kitex.mom.mes.service.MesProductionNgCaptureService;
 import com.kitex.mom.qms.api.feign.RemoteQmsMesCaseDecisionService;
+import com.kitex.mom.qms.dto.QmsMesCaseDecisionSnapshot;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -41,6 +44,9 @@ public class MesCaseDispositionService {
     private final MesWipTransferMapper transfers;
     private final RemoteQmsMesCaseDecisionService decisions;
     private final MesProductionNgCaptureService productionNg;
+    private final MesOutsourceNgReverseStore ngReversals;
+    private final MesPhysicalTransformNgQualityService transformNg;
+    private final MesRemovedComponentReceiptService removedComponents;
     @org.springframework.beans.factory.annotation.Value("${mom.quality-receipt-reconcile.read-secret:${MOM_MES_RECEIPT_READ_SECRET:}}")
     private String receiptReadSecret;
 
@@ -76,11 +82,26 @@ public class MesCaseDispositionService {
         return result;
     }
 
+    /** 读取原案及现行可处置量。已纠正的整件保留原量和原来历供回查。 */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public MesInventoryQualityCaseEntity source(Long id) {
         String factory = access.require("write");
         var c = cases.selectOne(caseScope(factory).eq(MesInventoryQualityCaseEntity::getId, id));
         require(c != null, "当前工厂质量案件不存在");
-        reconcile(c, history(c));
+        if (MesInventoryQualityOrigin.PRODUCTION_RESOURCE.equals(MesInventoryQualityOrigin.resourceType(c))
+                && ngReversals.posted(c.getTenantId(), factory, c.getId())) {
+            var root = receipts.rootStock(c.getStockId(), c.getTenantId(), factory);
+            require(root != null && root.getNum() != null && root.getNum().signum() == 0
+                    && "1".equals(root.getDelFlag()) && history(c).isEmpty(), "原隔离纠正后的实物账异常");
+            c.setIndivisible(productionNg.validateOrigin(c, root));
+            c.setIsolationReversed(true);
+            c.setRemainingQuantity(BigDecimal.ZERO);
+            c.setReservedQuantity(BigDecimal.ZERO);
+            c.setClosedQuantity(BigDecimal.ZERO);
+        }
+        else {
+            reconcile(c, history(c));
+        }
         return c;
     }
 
@@ -129,22 +150,33 @@ public class MesCaseDispositionService {
                 && Objects.equals(command.getDecisionKey(), d.getMesDecisionKey()) && factory.equals(n.getFactoryCode()) && factory.equals(d.getFactoryCode())
                 && Objects.equals(n.getTenantId(), TenantContextHolder.getTenantId()) && Objects.equals(d.getTenantId(), TenantContextHolder.getTenantId()), "QMS决策来源、版本或归属不一致");
         require(Set.of("RELEASE", "CONCESSION", "SMASH").contains(Objects.toString(d.getHandleResult(), "")), "当前MES处置支持放行、让步接收和报废；返工/退货须独立业务链");
+        require(!MesInventoryQualityOrigin.normalDispositionOnly(n.getResourceType())
+                || Set.of("RELEASE", "SMASH").contains(d.getHandleResult()), "当前来源支持正常放行或报废");
         require(!"CONCESSION".equals(d.getHandleResult()) || Boolean.TRUE.equals(d.getMesConcessionUnrestricted()) && StrUtil.isNotBlank(d.getHandleFile()), "让步授权不完整或有客户/订单范围限制，不得恢复通用可用库存");
         var c = cases.selectOne(caseScope(factory).eq(MesInventoryQualityCaseEntity::getId, n.getResourceTaskId()).last("FOR UPDATE"));
-        require(c != null && Objects.equals(MesInventoryQualityOrigin.resourceType(c), n.getResourceType())
-                && c.getQuantity().compareTo(n.getNum()) == 0 && Objects.equals(c.getMatCode(), n.getMatCode())
+        require(c != null && c.getQuantity().compareTo(n.getNum()) == 0 && Objects.equals(c.getMatCode(), n.getMatCode())
                 && Objects.equals(c.getMatBatch(), n.getBatchNo()) && Objects.equals(c.getMatUnit(), n.getQuantityUnit())
                 && Objects.equals(c.getMatCode(), d.getMatCode()) && Objects.equals(c.getMatBatch(), d.getBatchNo()) && Objects.equals(c.getMatUnit(), d.getQuantityUnit())
                 && Objects.equals(c.getLocationCode(), n.getLocationCode()), "QMS决策与MES原始实物事实不一致");
         var history = history(c);
         var root = reconcile(c, history);
+        require(Objects.equals(MesInventoryQualityOrigin.resourceType(c), n.getResourceType()),
+                "QMS决策来源和原MES案件类型不一致");
         boolean executing = "EXECUTE".equals(command.getStage());
         var previous = history.stream().filter(r -> command.getDecisionKey().equals(r.getDecisionKey()) && (executing ? "EXECUTE".equals(r.getStage()) : !"EXECUTE".equals(r.getStage()))).findFirst().orElse(null);
         if (previous != null) {
             require(fingerprint.equals(previous.getFingerprint()), "本决策阶段已有不同内容或人员的永久回执，请同步原回执，不得重复执行");
             return previous;
         }
-        String snapshot = com.kitex.mom.qms.dto.QmsMesCaseDecisionSnapshot.of(n, d);
+        String snapshot;
+        if (QmsMesCaseDecisionSnapshot.usesPublishedTime(n.getResourceType())) {
+            // 在途毫秒快照沿QMS原文办理，避免现场和对账服务按各自时区重新序列化。
+            snapshot = response.getData().getDecisionSnapshot();
+            require(QmsMesCaseDecisionSnapshot.matchesPublished(n, d, snapshot), "无法核对QMS冻结决策，请读取原审批后再执行");
+        }
+        else {
+            snapshot = QmsMesCaseDecisionSnapshot.of(n, d);
+        }
         BigDecimal quantity = d.getJudgeNum();
         require(quantity != null && quantity.signum() > 0 && quantity.compareTo(c.getQuantity()) <= 0, "QMS决策数量不合法");
         require(!Boolean.TRUE.equals(c.getIndivisible()) || quantity.compareTo(c.getQuantity()) == 0, "标识型案件须整件/整卡/整包处置，不能按分类拆造子标识");
@@ -201,6 +233,10 @@ public class MesCaseDispositionService {
             result.setJudgeStatus(null);
             result.setQualityOriginCaseId(c.getId());
             result.setQualityReleaseReceiptId(receipt.getId());
+            if (MesInventoryQualityOrigin.TRANSFORM_ORIGIN.equals(c.getOriginType())) {
+                // 转换输出主键只证明首次隔离库存；放行后代沿本次处置回执追溯。
+                result.setPhysicalTransformOutputId(null);
+            }
             receipt.setResultStockId(result.getId());
         }
         require(receipts.insert(receipt) == 1, "MES处置回执保存失败");
@@ -220,8 +256,15 @@ public class MesCaseDispositionService {
             var saved = stocks.selectById(result.getId());
             require(saved != null && saved.getNum().compareTo(quantity) == 0, "放行数量数据库精度不一致");
         }
-        if (deduct && "PRODUCTION_NG".equals(c.getOriginType()))
-            productionNg.dispositionFlows(c, root, result, receipt);
+        if (deduct) {
+            if ("PRODUCTION_NG".equals(c.getOriginType())) {
+                productionNg.dispositionFlows(c, root, result, receipt);
+            } else if (MesInventoryQualityOrigin.TRANSFORM_ORIGIN.equals(c.getOriginType())) {
+                transformNg.dispositionFlows(c, root, result, receipt);
+            } else if (MesInventoryQualityOrigin.REMOVED_COMPONENT_ORIGIN.equals(c.getOriginType())) {
+                removedComponents.dispositionFlows(receipt);
+            }
+        }
         return receipt;
     }
 
@@ -249,7 +292,11 @@ public class MesCaseDispositionService {
                 && Objects.equals(s.getSourceReportId(), c.getSourceReportId()) && Objects.equals(s.getMatCode(), c.getMatCode())
                 && Objects.equals(s.getMatBatch(), c.getMatBatch()) && Objects.equals(s.getMatBarcode(), c.getMatBarcode())
                 && Objects.equals(s.getMatUnit(), c.getMatUnit()) && Objects.equals(s.getPhysicalLocationCode(), c.getLocationCode()), "隔离原始数量、剩余库存与处置回执不守恒，禁止继续处置或登记");
-        if (MesInventoryQualityOrigin.PRODUCTION_RESOURCE.equals(MesInventoryQualityOrigin.resourceType(c))) {
+        if (MesInventoryQualityOrigin.TRANSFORM_ORIGIN.equals(c.getOriginType())) {
+            c.setIndivisible(transformNg.validateOrigin(c, s));
+        } else if (MesInventoryQualityOrigin.REMOVED_COMPONENT_ORIGIN.equals(c.getOriginType())) {
+            removedComponents.validateOrigin(c);
+        } else if (MesInventoryQualityOrigin.PRODUCTION_RESOURCE.equals(MesInventoryQualityOrigin.resourceType(c))) {
             c.setIndivisible(productionNg.validateOrigin(c, s));
         } else {
             var transfer = transfers.selectById(c.getTransferId());

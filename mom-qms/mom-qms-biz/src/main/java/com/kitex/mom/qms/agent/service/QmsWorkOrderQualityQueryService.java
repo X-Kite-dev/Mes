@@ -213,12 +213,17 @@ public class QmsWorkOrderQualityQueryService {
                     List<QmsCapaEntity> candidates = capaService.list(new LambdaQueryWrapper<QmsCapaEntity>()
                             .eq(QmsCapaEntity::getFactoryCode, factory)
                             .in(QmsCapaEntity::getId, capaIds));
-                    Set<Long> ncrIds = ncrs.stream().map(QmsBadInfoEntity::getId).collect(java.util.stream.Collectors.toSet());
-                    capas = candidates.stream().filter(item -> "NCR".equals(item.getSourceType())
-                                    && ncrIds.contains(item.getSourceId())).toList();
-                    Set<Long> verified = capas.stream().map(QmsCapaEntity::getId)
-                            .collect(java.util.stream.Collectors.toSet());
-                    ncrs.stream().filter(item -> item.getCapaId() != null && !verified.contains(item.getCapaId()))
+                    // 同工单可能存在多张不合格品单；只有 NCR 指定的 CAPA 也指回该 NCR 才可作为原案。
+                    Map<Long, Long> expectedCapa = new HashMap<>();
+                    ncrs.stream().filter(item -> item.getCapaId() != null)
+                            .forEach(item -> expectedCapa.put(item.getId(), item.getCapaId()));
+                    capas = candidates.stream()
+                            .filter(item -> "NCR".equals(item.getSourceType()) && item.getId() != null
+                                    && item.getId().equals(expectedCapa.get(item.getSourceId())))
+                            .toList();
+                    Set<Long> verifiedNcrs = new HashSet<>();
+                    capas.forEach(item -> verifiedNcrs.add(item.getSourceId()));
+                    ncrs.stream().filter(item -> item.getCapaId() != null && !verifiedNcrs.contains(item.getId()))
                             .forEach(item -> gaps.add("NCR" + item.getId() + "关联的CAPA来源不一致或当前工厂不可读取"));
                     capas.forEach(item -> refs.add("QMS:qms_capa:" + item.getId()));
                 }

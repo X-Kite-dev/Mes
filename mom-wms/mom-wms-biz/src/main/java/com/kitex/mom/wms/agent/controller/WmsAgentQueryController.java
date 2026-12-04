@@ -3,6 +3,8 @@ package com.kitex.mom.wms.agent.controller;
 import com.kitex.common.core.util.R;
 import com.kitex.common.security.annotation.Inner;
 import com.kitex.mom.wms.agent.dto.*;
+import com.kitex.mom.wms.agent.model.WmsMoveBalance;
+import com.kitex.mom.wms.agent.model.WmsStockNonQualityEffects;
 import com.kitex.mom.wms.agent.service.*;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -20,11 +22,29 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/wmsAgentQuery")
 public class WmsAgentQueryController {
 
+    private final WmsRepairVoucherService repairVouchers;
+    private final WmsMoveBalanceService moveBalanceService;
     private final WmsInventoryHealthQueryService inventoryHealthService;
     private final WmsBatchStockTraceQueryService batchStockTraceService;
     private final WmsStockDispositionQueryService stockDispositionService;
     private final WmsStockDispositionReceiptService stockDispositionReceiptService;
+	private final WmsStockNonQualityEffectService stockNonQualityEffectService;
     private final WmsPurchaseReceiptAvailabilityService purchaseReceiptAvailabilityService;
+
+    /** 核对明确选择的仓库原单，服务逐仓核验流水查看权限。 */
+    @Inner
+    @PostMapping("/internal/repair-stock-vouchers")
+    public R<WmsRepairVoucherService.Evidence> repairVouchers(@Valid @RequestBody WmsRepairVoucherService.Query query) {
+        return R.ok(repairVouchers.read(query));
+    }
+
+    /** 原调查的仓内移动与余量对账，仓库级移库查看权限在服务端按来源仓核验。 */
+    @Inner
+    @PostMapping("/internal/stock-move-balance")
+    @PreAuthorize("@pms.hasPermission('wms_wmsLiveStock_view')")
+    public R<WmsMoveBalance.Evidence> stockMoveBalance(@Valid @RequestBody WmsMoveBalance.Query query) {
+        return R.ok(moveBalanceService.read(query));
+    }
 
     @Inner
     @PostMapping("/internal/inventory-health")
@@ -63,6 +83,20 @@ public class WmsAgentQueryController {
             @Valid @RequestBody WmsStockDispositionReceiptDTO.Query query) {
         return R.ok(stockDispositionReceiptService.query(query));
     }
+
+	/**
+	 * 按原调查库存主键读取真实普通调拨和盘点损益。服务核实名工厂及各正式单据的实际仓权限。
+	 *
+	 * @param query 已冻结的原库存物性、仓位、取证时点及库存单位数量
+	 * @return 实时原行和有精确来源的非质量实物凭证，证据缺口随结果返回
+	 */
+	@Inner
+	@PostMapping("/internal/stock-non-quality-effects")
+	@PreAuthorize("@pms.hasPermission('wms_wmsLiveStock_view')")
+	public R<WmsStockNonQualityEffects.Evidence> stockNonQualityEffects(
+			@Valid @RequestBody WmsStockNonQualityEffects.Query query) {
+		return R.ok(stockNonQualityEffectService.read(query));
+	}
 
     /**
      * 来料可用Agent按采购收料来源主键读取通知、正式入库和当前库存证据。

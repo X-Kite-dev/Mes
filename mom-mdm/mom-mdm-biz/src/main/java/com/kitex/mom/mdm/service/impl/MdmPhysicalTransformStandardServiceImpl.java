@@ -14,9 +14,11 @@ import com.kitex.mom.mdm.dto.MdmPhysicalTransformStandardDTO;
 import com.kitex.mom.mdm.entity.*;
 import com.kitex.mom.mdm.mapper.*;
 import com.kitex.mom.mdm.service.MdmPhysicalTransformStandardService;
+import com.kitex.mom.mdm.support.MdmPhysicalTransformStandardCodec;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -24,6 +26,7 @@ import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 
 import static com.kitex.mom.mdm.support.MdmPhysicalTransformStandardCodec.*;
 
@@ -52,6 +55,119 @@ public class MdmPhysicalTransformStandardServiceImpl
                 .eq(material != null && !material.isBlank(), MdmPhysicalTransformStandardEntity::getMaterialCode, material)
                 .eq(status != null && !status.isBlank(), MdmPhysicalTransformStandardEntity::getStatus, status)
                 .orderByDesc(MdmPhysicalTransformStandardEntity::getId));
+    }
+
+    /**
+     * 普通模板岗位只读版本摘要。新选择须以当前精确节点及完整正式规则匹配，旧引用只按原 ID 展示。
+     */
+    @Override
+    @PreAuthorize("@pms.hasPermission('mesExecutionTemplate:edit')")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MdmPhysicalTransformStandardDTO.TemplateOptions templateOptions(
+            MdmPhysicalTransformStandardDTO.TemplateOptionsQuery query) {
+        Identity owner = identity();
+        require(query != null && Objects.equals(owner.tenantId(), owner.user().getTenantId()), "模板版本查询缺少本人租户");
+        require(owner.tenantId().equals(id(query.getExpectedTenantId())) && owner.factory().equals(query.getExpectedFactoryCode()),
+                "模板选版的租户或工厂已变化，请重开原模板");
+        require(query.getCurrent() >= 1 && query.getSize() >= 1 && query.getSize() <= 50, "模板候选分页参数无效");
+        Long selectedId = query.getSelectedId() == null ? null : id(query.getSelectedId());
+        var selected = selectedId == null ? null : baseMapper.selectOne(templateOptionColumns(scope(owner))
+                .eq(MdmPhysicalTransformStandardEntity::getId, selectedId)
+                .eq(MdmPhysicalTransformStandardEntity::getDelFlag, "0"));
+        var result = new Page<MdmPhysicalTransformStandardEntity>(query.getCurrent(), query.getSize());
+        boolean selectable = false;
+        // 未完成范围时只回原版本摘要，禁止把宽泛模板范围当作新版本选择条件。
+        if ((query.getPolicyJson() != null || Boolean.TRUE.equals(query.getJointOutput()))
+                && query.getMaterialCode() != null && query.getProcessRouteCode() != null
+                && query.getRouteNodeCode() != null && query.getProcessCode() != null) {
+            String rule = query.getPolicyJson() == null ? null : policy(query.getPolicyJson());
+            var route = selectedTemplateRoute(owner, query);
+            if (route != null) {
+                result = baseMapper.selectPage(result, templateOptionColumns(templateCandidates(owner, query, route, rule))
+                        .orderByAsc(MdmPhysicalTransformStandardEntity::getStandardNo)
+                        .orderByDesc(MdmPhysicalTransformStandardEntity::getVersionNo, MdmPhysicalTransformStandardEntity::getId));
+                selectable = selected != null && baseMapper.exists(templateCandidates(owner, query, route, rule)
+                        .eq(MdmPhysicalTransformStandardEntity::getId, selectedId));
+            }
+        }
+        return new MdmPhysicalTransformStandardDTO.TemplateOptions(owner.tenantId().toString(), owner.factory(),
+                query.getCurrent(), result.getTotal(), result.getRecords().stream().map(row -> templateOption(row, true)).toList(),
+                selected == null ? null : templateOption(selected, selectable));
+    }
+
+    /**
+     * 用稳定节点精确绑定实际路线及工序；旧转换标准按唯一主工序发布，有歧义时不得猜节点。
+     */
+    private MdmProcessRouteEntity selectedTemplateRoute(Identity owner, MdmPhysicalTransformStandardDTO.TemplateOptionsQuery query) {
+        String material = code(query.getMaterialCode(), 100, "模板物料");
+        String routeCode = code(query.getProcessRouteCode(), 100, "模板工程路线");
+        String process = code(query.getProcessCode(), 100, "模板主工序");
+        String nodeCode = code(query.getRouteNodeCode(), 100, "模板精确节点");
+        var found = routes.selectList(new LambdaQueryWrapper<MdmProcessRouteEntity>()
+                .eq(MdmProcessRouteEntity::getTenantId, owner.tenantId())
+                .eq(MdmProcessRouteEntity::getFactoryCode, owner.factory())
+                .eq(MdmProcessRouteEntity::getRouteCode, routeCode)
+                .eq(MdmProcessRouteEntity::getProductCode, material)
+                .eq(MdmProcessRouteEntity::getDelFlag, "0")
+                .last("LIMIT 2"));
+        if (found.size() != 1 || !Boolean.TRUE.equals(found.get(0).getStatus())) {
+            return null;
+        }
+        var nodes = workings.selectList(new LambdaQueryWrapper<MdmProcessRouteWorkingEntity>()
+                .eq(MdmProcessRouteWorkingEntity::getTenantId, owner.tenantId())
+                .eq(MdmProcessRouteWorkingEntity::getFactoryCode, owner.factory())
+                .eq(MdmProcessRouteWorkingEntity::getRouteCode, routeCode)
+                .eq(MdmProcessRouteWorkingEntity::getProcessCode, process)
+                .eq(MdmProcessRouteWorkingEntity::getDelFlag, "0")
+                .last("LIMIT 2"));
+        return nodes.size() == 1 && nodeCode.equals(nodes.get(0).getRouteNodeCode()) ? found.get(0) : null;
+    }
+
+    /** 复用已部署的标准正文及实际依赖核对，按结构比较规则，避免依赖 JSON 字段顺序。 */
+    private LambdaQueryWrapper<MdmPhysicalTransformStandardEntity> templateCandidates(Identity owner,
+            MdmPhysicalTransformStandardDTO.TemplateOptionsQuery query, MdmProcessRouteEntity route, String rule) {
+        return scope(owner)
+                .eq(MdmPhysicalTransformStandardEntity::getDelFlag, "0")
+                .eq(MdmPhysicalTransformStandardEntity::getStatus, "RELEASED")
+                .eq(MdmPhysicalTransformStandardEntity::getMaterialCode, query.getMaterialCode())
+                .eq(MdmPhysicalTransformStandardEntity::getProcessRouteId, route.getId())
+                .eq(MdmPhysicalTransformStandardEntity::getProcessRouteCode, route.getRouteCode())
+                .eq(MdmPhysicalTransformStandardEntity::getProcessCode, query.getProcessCode())
+                .isNotNull(MdmPhysicalTransformStandardEntity::getReleasedById)
+                .isNotNull(MdmPhysicalTransformStandardEntity::getReleasedTime)
+                .apply(rule != null, "operation_type=cast({0} as jsonb)->>'operationType'", rule)
+                .apply(Boolean.TRUE.equals(query.getJointOutput()),
+                        "operation_type='SPLIT' and cast(policy_json as jsonb)->>'version'='MES_PHYSICAL_TRANSFORM_POLICY_V2'")
+                .apply("mom_mdm.mom_physical_engineering_content_valid(mdm_physical_transform_standard)")
+                .apply("mom_mdm.mom_physical_engineering_dependencies_current(mdm_physical_transform_standard)")
+                // 旧发布正文可能没有稳定节点字段。保留回读，不按今天的工序映射给旧版本补造精确节点。
+                .apply("""
+                        exists (select 1
+                          from jsonb_array_elements(cast(cast(content_snapshot as jsonb)->>'dependencySnapshot' as jsonb)->'workings') node
+                          where node->>'routeNodeCode'={0} and node->>'processCode'={1})
+                        """, query.getRouteNodeCode(), query.getProcessCode())
+                .apply(rule != null, "cast(policy_json as jsonb)=cast({0} as jsonb)", rule);
+    }
+
+    /** 版本选择只传列表字段，完整工程正文留在正式详情和冻结接口。 */
+    private LambdaQueryWrapper<MdmPhysicalTransformStandardEntity> templateOptionColumns(
+            LambdaQueryWrapper<MdmPhysicalTransformStandardEntity> query) {
+        return query.select(MdmPhysicalTransformStandardEntity::getId, MdmPhysicalTransformStandardEntity::getStandardNo,
+                MdmPhysicalTransformStandardEntity::getStandardName, MdmPhysicalTransformStandardEntity::getVersionNo,
+                MdmPhysicalTransformStandardEntity::getStatus, MdmPhysicalTransformStandardEntity::getReleasedTime,
+                MdmPhysicalTransformStandardEntity::getPolicyJson, MdmPhysicalTransformStandardEntity::getOperationType);
+    }
+
+    /** 候选只返回选版字段及现有可引用状态。 */
+    private MdmPhysicalTransformStandardDTO.TemplateOption templateOption(MdmPhysicalTransformStandardEntity row, boolean selectable) {
+        String configuration = null;
+        if (selectable && "SPLIT".equals(row.getOperationType()) && row.getPolicyJson() != null
+                && CO_PRODUCT_POLICY_VERSION.equals(object(row.getPolicyJson(), 256 * 1024).path("version").textValue())) {
+            configuration = row.getPolicyJson();
+        }
+        return new MdmPhysicalTransformStandardDTO.TemplateOption(row.getId().toString(), row.getStandardNo(),
+                row.getStandardName(), row.getVersionNo(), row.getStatus(), Objects.toString(row.getReleasedTime(), null),
+                selectable, configuration);
     }
 
     @Override
@@ -281,6 +397,23 @@ public class MdmPhysicalTransformStandardServiceImpl
                         && Objects.equals(row.getProcessCode(), query.getProcessCode())
                         && object(row.getPolicyJson(), 256 * 1024).equals(object(policy(query.getPolicyJson()), 256 * 1024)),
                 "精确发布工程版本与实际物料/路线/工序/政策不一致");
+        if (CO_PRODUCT_POLICY_VERSION.equals(object(row.getPolicyJson(), 256 * 1024).path("version").textValue())) {
+            // 仅在新派工冻结时核当下工程依据。已存在的派工只回读其原快照。
+            String routeNode = code(query.getRouteNodeCode(), 100, "联产派工路线节点");
+            var frozenContent = object(row.getContentSnapshot(), 4 * 1024 * 1024);
+            var dependency = object(frozenContent.path("dependencySnapshot").textValue(), 4 * 1024 * 1024);
+            long matches = StreamSupport.stream(dependency.path("workings").spliterator(), false)
+                    .filter(node -> routeNode.equals(node.path("routeNodeCode").textValue())
+                            && row.getProcessCode().equals(node.path("processCode").textValue()))
+                    .count();
+            require(matches == 1 && baseMapper.exists(scope(owner)
+                    .eq(MdmPhysicalTransformStandardEntity::getId, row.getId())
+                    .eq(MdmPhysicalTransformStandardEntity::getStatus, "RELEASED")
+                    .eq(MdmPhysicalTransformStandardEntity::getContentFingerprint, row.getContentFingerprint())
+                    .apply("mom_mdm.mom_physical_engineering_content_valid(mdm_physical_transform_standard)")
+                    .apply("mom_mdm.mom_physical_engineering_dependencies_current(mdm_physical_transform_standard)")),
+                    "联产原工程节点或实际物料换算依据已变化，请核对正式工程版本");
+        }
         var result = new MdmPhysicalTransformStandardDTO.Frozen();
         result.setVersion(VERSION);
         result.setStandardId(row.getId().toString());
@@ -325,10 +458,7 @@ public class MdmPhysicalTransformStandardServiceImpl
      * 全部真实依赖正文在保存、提交及发布时一致；发布后不再查当前基础行。
      */
     private String content(MdmPhysicalTransformStandardEntity row, Identity owner) {
-        var materialRows = materials.selectList(new LambdaQueryWrapper<MdmMaterialEntity>()
-                .eq(MdmMaterialEntity::getTenantId, owner.tenantId()).eq(MdmMaterialEntity::getFactoryCode, owner.factory())
-                .eq(MdmMaterialEntity::getMaterialCode, row.getMaterialCode()).last("FOR UPDATE NOWAIT"));
-        require(materialRows.size() == 1 && Boolean.TRUE.equals(materialRows.get(0).getStatus()), "工程物料缺失、不唯一或未启用");
+        var anchor = lockEngineeringMaterial(owner, row.getMaterialCode());
         var route = routes.selectOne(new LambdaQueryWrapper<MdmProcessRouteEntity>()
                 .eq(MdmProcessRouteEntity::getTenantId, owner.tenantId()).eq(MdmProcessRouteEntity::getFactoryCode, owner.factory())
                 .eq(MdmProcessRouteEntity::getId, row.getProcessRouteId()).last("FOR UPDATE NOWAIT"));
@@ -346,41 +476,21 @@ public class MdmPhysicalTransformStandardServiceImpl
         String input = policy.path("inputUnit").textValue();
         String output = policy.path("outputUnit").textValue();
         BigDecimal factor = quantity(policy.path("equivalenceFactor").textValue());
-        MdmMatUnitConversionEntity conversion = null;
-        String direction;
-        if (input.equals(output)) {
-            require(row.getUnitConversionId() == null && factor.compareTo(BigDecimal.ONE) == 0, "同单位不应引用跨单位行或改变数量");
-            require(Stream.of(Objects.toString(materialRows.get(0).getBasicUnit(), ""),
-                    Objects.toString(materialRows.get(0).getProductionMeasureUnit(), ""),
-                    Objects.toString(materialRows.get(0).getInventoryMeasureUnit(), "")).anyMatch(input::equals), "同单位未属于真实物料计量单位");
-            direction = "IDENTITY";
-        } else {
-            require(row.getUnitConversionId() != null, "跨单位须明确实际原换算行，工程发布前不能凭配置系数授权");
-            conversion = conversions.selectOne(new LambdaQueryWrapper<MdmMatUnitConversionEntity>()
-                    .eq(MdmMatUnitConversionEntity::getTenantId, owner.tenantId()).eq(MdmMatUnitConversionEntity::getFactoryCode, owner.factory())
-                    .eq(MdmMatUnitConversionEntity::getId, row.getUnitConversionId()).last("FOR UPDATE NOWAIT"));
-            require(conversion != null && Objects.equals(conversion.getMatCode(), row.getMaterialCode()), "换算行不属于实际物料");
-            BigDecimal ratio = quantity(conversion.getRatio());
-            if (input.equals(conversion.getNonStandardUnit()) && output.equals(conversion.getStandardUnit())) {
-                require(factor.compareTo(ratio) == 0, "正向单位系数与实际原比例不一致");
-                direction = "NON_STANDARD_TO_STANDARD";
-            } else if (input.equals(conversion.getStandardUnit()) && output.equals(conversion.getNonStandardUnit())) {
-                require(factor.multiply(ratio).compareTo(BigDecimal.ONE) == 0, "反向单位系数乘原比例必须精确等于1，不猜倒数或舍入");
-                direction = "STANDARD_TO_NON_STANDARD";
-            } else throw new CheckedException("原换算单位对与工程投入/产出单位不一致");
-            require(Objects.equals(conversion.getStandardUnit(), materialRows.get(0).getBasicUnit()), "换算标准单位不等于真实物料基本单位");
-        }
+        var inputBasis = lockUnitBasis(owner, anchor, input, output, factor, row.getUnitConversionId());
         boolean panel = "DEPANEL".equals(row.getOperationType());
         require(panel ? code(row.getPositionLayoutCode(), 100, "工程布局编码") != null : "".equals(row.getPositionLayoutCode()),
                 "非拆板不能附带板位布局");
         row.setProcessRouteCode(route.getRouteCode());
         Map<String, Object> dependency = new TreeMap<>();
-        dependency.put("material", materialRows.get(0));
+        dependency.put("material", anchor);
         dependency.put("route", route);
-        dependency.put("workings", work);
-        dependency.put("unitConversion", conversion);
-        dependency.put("unitDirection", direction);
+        dependency.put("workings", work.stream().map(MdmPhysicalTransformStandardCodec::routeWorkingDependency).toList());
+        dependency.put("unitConversion", inputBasis.conversion());
+        dependency.put("unitDirection", inputBasis.direction());
         dependency.put("unitEquation", "1 " + input + " = " + amount(factor) + " " + output);
+        if (CO_PRODUCT_POLICY_VERSION.equals(policy.path("version").textValue())) {
+            dependency.put("outputSpecifications", lockOutputSpecifications(owner, anchor, policy));
+        }
         String dependencies = snapshot(dependency);
         Map<String, String> body = new TreeMap<>();
         body.put("version", VERSION);
@@ -401,6 +511,80 @@ public class MdmPhysicalTransformStandardServiceImpl
         String result = snapshot(body);
         object(result, 4 * 1024 * 1024);
         return result;
+    }
+
+    /** 真实物料按租户、工厂和编码唯一锁定，停用、删除或跨厂行均不能参与发布。 */
+    private MdmMaterialEntity lockEngineeringMaterial(Identity owner, String materialCode) {
+        var found = materials.selectList(new LambdaQueryWrapper<MdmMaterialEntity>()
+                .eq(MdmMaterialEntity::getTenantId, owner.tenantId())
+                .eq(MdmMaterialEntity::getFactoryCode, owner.factory())
+                .eq(MdmMaterialEntity::getMaterialCode, materialCode)
+                .last("FOR UPDATE NOWAIT"));
+        require(found.size() == 1 && Boolean.TRUE.equals(found.get(0).getStatus()),
+                "工程物料缺失、不唯一或未启用：" + materialCode);
+        return found.get(0);
+    }
+
+    /** 每个真实产出分别锁定物料及单位换算，随原工程保存、提交和发布重核同一依赖正文。 */
+    private Map<String, Map<String, Object>> lockOutputSpecifications(Identity owner, MdmMaterialEntity anchor,
+            com.fasterxml.jackson.databind.JsonNode configuration) {
+        Map<String, MdmMaterialEntity> lockedMaterials = new TreeMap<>();
+        lockedMaterials.put(anchor.getMaterialCode(), anchor);
+        Map<String, Map<String, Object>> dependencies = new TreeMap<>();
+        String conservationUnit = configuration.path("outputUnit").textValue();
+        for (var specification : configuration.path("outputSpecifications")) {
+            String key = specification.path("outputSpecKey").textValue();
+            String materialCode = specification.path("materialCode").textValue();
+            var material = lockedMaterials.computeIfAbsent(materialCode, code -> lockEngineeringMaterial(owner, code));
+            String conversionId = specification.path("unitConversionId").textValue();
+            var basis = lockUnitBasis(owner, material, specification.path("unit").textValue(), conservationUnit,
+                    quantity(specification.path("equivalenceFactor").textValue()),
+                    conversionId.isEmpty() ? null : id(conversionId));
+            Map<String, Object> evidence = new TreeMap<>();
+            evidence.put("material", material);
+            evidence.put("unitConversion", basis.conversion());
+            dependencies.put(key, evidence);
+        }
+        return dependencies;
+    }
+
+    /** 同一物料的真实单位折算；反向比例必须精确，禁止以客户配置代替跨单位原记录。 */
+    private UnitBasis lockUnitBasis(Identity owner, MdmMaterialEntity material, String from, String to,
+            BigDecimal factor, Long conversionId) {
+        if (from.equals(to)) {
+            require(conversionId == null && factor.compareTo(BigDecimal.ONE) == 0,
+                    "同单位不应引用跨单位行或改变数量");
+            require(Stream.of(Objects.toString(material.getBasicUnit(), ""),
+                    Objects.toString(material.getProductionMeasureUnit(), ""),
+                    Objects.toString(material.getInventoryMeasureUnit(), "")).anyMatch(from::equals),
+                    "同单位未属于真实物料计量单位：" + material.getMaterialCode());
+            return new UnitBasis(null, "IDENTITY");
+        }
+        require(conversionId != null, "跨单位须明确实际原换算行，工程发布前不能凭配置系数授权");
+        var conversion = conversions.selectOne(new LambdaQueryWrapper<MdmMatUnitConversionEntity>()
+                .eq(MdmMatUnitConversionEntity::getTenantId, owner.tenantId())
+                .eq(MdmMatUnitConversionEntity::getFactoryCode, owner.factory())
+                .eq(MdmMatUnitConversionEntity::getId, conversionId)
+                .last("FOR UPDATE NOWAIT"));
+        require(conversion != null && Objects.equals(conversion.getMatCode(), material.getMaterialCode()),
+                "换算行不属于实际物料：" + material.getMaterialCode());
+        require(Objects.equals(conversion.getStandardUnit(), material.getBasicUnit()),
+                "换算标准单位不等于真实物料基本单位");
+        BigDecimal ratio = quantity(conversion.getRatio());
+        if (from.equals(conversion.getNonStandardUnit()) && to.equals(conversion.getStandardUnit())) {
+            require(factor.compareTo(ratio) == 0, "正向单位系数与实际原比例不一致");
+            return new UnitBasis(conversion, "NON_STANDARD_TO_STANDARD");
+        }
+        if (from.equals(conversion.getStandardUnit()) && to.equals(conversion.getNonStandardUnit())) {
+            require(factor.multiply(ratio).compareTo(BigDecimal.ONE) == 0,
+                    "反向单位系数乘原比例必须精确等于1，不猜倒数或舍入");
+            return new UnitBasis(conversion, "STANDARD_TO_NON_STANDARD");
+        }
+        throw new CheckedException("原换算单位对与工程使用的单位不一致：" + material.getMaterialCode());
+    }
+
+    /** 同一真实物料的锁内换算依据及方向。 */
+    private record UnitBasis(MdmMatUnitConversionEntity conversion, String direction) {
     }
 
     private void assertDependencies(MdmPhysicalTransformStandardEntity row, Identity owner) {

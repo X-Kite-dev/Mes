@@ -31,6 +31,27 @@ public final class MesProductionNgCaptureDTO {
             @Schema(description = "当前模板与节点的限制说明") String restriction) {
     }
 
+    /** 原生接续签收的只读预检；真正消耗前仍须在原派工锁内核对。 */
+    @Schema(description = "扫描原件后读取本派工实际签收状态")
+    public record LocalReceiptPreparation(
+            @Schema(description = "该件必须使用本地在制签收") boolean required,
+            @Schema(description = "已安装本地接续隔离事务，且此件有可核对的本派工签收") boolean supported,
+            @Schema(description = "实际签收事件主键") String receiptId,
+            @Schema(description = "签收所依据的原生转运主键") String transferId,
+            @Schema(description = "本工位被隔离前原实物所在的签收库存主键") String stockId,
+            @Schema(description = "服务端解析后的规范单件标识") String canonicalIdentifier,
+            @Schema(description = "待签收或未部署的具体原因") String reason) {
+    }
+
+    /** 从不可变实际扣减账读取本次隔离所用的原签收。 */
+    @Schema(description = "本次接续不良实际扣减的已签收原件")
+    public record LocalReceipt(
+            @Schema(description = "原签收事件主键") String receiptId,
+            @Schema(description = "签收的原生转运主键") String transferId,
+            @Schema(description = "实际消耗的原签收库存主键") String stockId,
+            @Schema(description = "隔离的规范单件标识") String canonicalIdentifier) {
+    }
+
     @Schema(description = "本人生产不良采集永久原号结果")
     public record Receipt(
             @Schema(description = "原请求号") String requestId,
@@ -52,6 +73,7 @@ public final class MesProductionNgCaptureDTO {
             @Schema(description = "首次实际入口STATION/MOBILE；历史、未执行或作废为NULL，不回填历史") String executionChannel,
             @Schema(description = "独立双标识版本；旧历史/未执行/作废为空") String identificationVersion,
             @Schema(description = "双标识原文；不改变原命令和隔离证据") String identificationSnapshot,
-            @Schema(description = "独立双标识SHA-256") String identificationFingerprint) {
+            @Schema(description = "独立双标识SHA-256") String identificationFingerprint,
+            @Schema(description = "本次实际扣减的接续签收；普通或未执行时为空") LocalReceipt localReceipt) {
     }
 }

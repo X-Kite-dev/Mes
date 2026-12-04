@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.annotation.InterceptorIgnore;
 import com.kitex.common.data.datascope.MomBaseMapper;
 import com.kitex.mom.mes.entity.MesTaskInWmsCommandEntity;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
@@ -25,6 +26,11 @@ public interface MesTaskInWmsCommandMapper extends MomBaseMapper<MesTaskInWmsCom
     MesTaskInWmsCommandEntity original(@Param("tenant") Long tenant, @Param("request") String request);
 
     /** 原工单已开始发送但尚无 MES 成功回执。此时仓库可能已建单，不能按零占用拆箱。 */
+    default boolean hasUnconfirmedOutbound(Long tenant, String factory, Long taskId) {
+        return hasOtherUnconfirmedOutbound(tenant, factory, taskId, null);
+    }
+
+    /** 核对同厂原工单尚未确认的出站申请，只有续办自己原号时才排除该请求。 */
     @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
     @Select("""
             SELECT EXISTS (
@@ -32,6 +38,7 @@ public interface MesTaskInWmsCommandMapper extends MomBaseMapper<MesTaskInWmsCom
                 WHERE c.tenant_id = #{tenant} AND c.factory_code = #{factory}
                   AND c.status = 'OUTBOUND_STARTED'
                   AND CAST(c.command_snapshot AS jsonb) ->> 'id' = CAST(#{taskId} AS text)
+                  AND c.request_id IS DISTINCT FROM CAST(#{resumingRequest} AS text)
                   AND NOT EXISTS (
                       SELECT 1 FROM mom_mes.mes_task_in_wms_receipt r
                       WHERE r.tenant_id = c.tenant_id AND r.factory_code = c.factory_code
@@ -40,8 +47,9 @@ public interface MesTaskInWmsCommandMapper extends MomBaseMapper<MesTaskInWmsCom
                   )
             )
             """)
-    boolean hasUnconfirmedOutbound(@Param("tenant") Long tenant, @Param("factory") String factory,
-            @Param("taskId") Long taskId);
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    boolean hasOtherUnconfirmedOutbound(@Param("tenant") Long tenant, @Param("factory") String factory,
+            @Param("taskId") Long taskId, @Param("resumingRequest") String resumingRequest);
 
     /**
      * 与原inWms业务共用锁域；登记/取消不等待正在执行的业务事务。

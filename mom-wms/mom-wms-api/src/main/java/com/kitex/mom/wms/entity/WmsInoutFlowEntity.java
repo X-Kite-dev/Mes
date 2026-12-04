@@ -3,6 +3,7 @@ package com.kitex.mom.wms.entity;
 import com.baomidou.mybatisplus.annotation.FieldFill;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.kitex.common.core.entity.BaseEntity;
 import com.kitex.common.core.util.TenantTable;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -66,6 +67,11 @@ public class WmsInoutFlowEntity extends BaseEntity<WmsInoutFlowEntity> {
 
     @Schema(description = "调拨源实时库存ID")
     private Long sourceStockId;
+
+    /** 本次普通调拨入库新生成的实时库存行。历史缺少永久关联时为空。 */
+    @JsonIgnore
+    @Schema(description = "本次普通调拨实收入账的新库存ID，与发出库存ID分别保留")
+    private Long targetStockId;
 
     @Schema(description = "库存证据类型：SALES_SHIPMENT等；NULL为历史普通流水")
     private String stockProofType;

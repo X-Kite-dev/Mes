@@ -28,6 +28,7 @@ import com.kitex.mom.qms.dto.ReportListRespDTO;
 import com.kitex.mom.qms.dto.inspection.*;
 import com.kitex.mom.qms.dto.req.InspectionProcedureTaskReq;
 import com.kitex.mom.qms.dto.resp.*;
+import com.kitex.mom.qms.dto.inspection.QmsPieceReworkEpochDTO;
 import com.kitex.mom.qms.entity.*;
 import com.kitex.mom.qms.enums.*;
 import com.kitex.mom.qms.mapper.QmsInspectionProcedureTaskMapper;
@@ -45,6 +46,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.io.ByteArrayOutputStream;
@@ -98,6 +100,8 @@ public class InspectionProcedureTaskServiceImpl extends ServiceImpl<QmsInspectio
     private final QmsInspectionBasisService inspectionBasis;
     private final QmsInspectionPieceService inspectionPieces;
     private final QmsInspectionPieceEntryService inspectionPieceEntry;
+    private final QmsQuantityFirstPassService quantityFirstPass;
+    private final QmsQuantityWholeStageEvidence wholeStageEvidence;
 
     /**
      * 创建质检任务
@@ -419,13 +423,27 @@ public class InspectionProcedureTaskServiceImpl extends ServiceImpl<QmsInspectio
         historyService.append(task, increment);
     }
 
-    /**
-     * 作废质检任务
-     */
+    /** 作废未开始的普通工序质检任务。 */
+    @Override
     @Transactional(rollbackFor = Exception.class)
     public void canceled(Long taskId, String reason) {
         inspectionAccess.requireWrite();
-        var task = lockInspection(taskId);
+        cancelInspection(lockInspection(taskId), reason);
+    }
+
+    /** {@inheritDoc} 正轮只允许已在同一数据库事务取得作废资格的准确子任务通过状态守卫。 */
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
+    public void canceledPieceRework(Long taskId, String reason) {
+        inspectionAccess.requireWrite();
+        var task = lockInspection(taskId, true);
+        require(task.getSourceRequestId() != null
+                        && task.getSourceRequestId().startsWith(QmsPieceReworkEpochDTO.SOURCE_PREFIX),
+                "返工撤回须使用该轮实际复检任务");
+        cancelInspection(task, reason);
+    }
+
+    private void cancelInspection(QmsInspectionProcedureTaskEntity task, String reason) {
         if (!Objects.equals(task.getStatus(), InspectionTaskStatusEnum.WAIT.name())
                 || StrUtil.isNotBlank(task.getResult())) {
             throw new RuntimeException("只有未开始质检的任务才可以作废");
@@ -663,6 +681,7 @@ public class InspectionProcedureTaskServiceImpl extends ServiceImpl<QmsInspectio
     public void exemption(Long taskId) {
         inspectionAccess.requireWrite();
         var task = lockInspection(taskId);
+        inspectionPieces.requireAnonymousAllowed(task);
         if (Objects.equals(task.getResult(), InspectionTaskResultEnum.CANCELED.name())) {
             throw new RuntimeException("已作废的任务无法免检");
         }
@@ -828,9 +847,10 @@ public class InspectionProcedureTaskServiceImpl extends ServiceImpl<QmsInspectio
     }
 
     private List<QmsInspectionProcedureTaskDetailEntity> inspectionDetails(Long taskId) {
+        // 历史库的明细任务号有 bigint 和 varchar 两种形态，按同一个规范主键比较。
         return procedureTaskDetailService.list(
                 detailScope()
-                        .eq(QmsInspectionProcedureTaskDetailEntity::getTaskId, taskId)
+                        .apply("CAST(task_id AS text) = {0}", taskId.toString())
                         .last("LIMIT 5001"));
     }
 
@@ -999,7 +1019,12 @@ private List<Frequency> samplingFrequencies(QmsQualityStandardItemEntity item) {
         assertInspectionWritable(task);
         var detail = requireDetail(param.getDetailId(), task.getId());
         inspectionPieces.anonymous(task);
-        collect(task, detail, param.getRecord());
+        Integer ordinal = param.getRecord().getUnitOrdinal();
+        Integer quantity = quantityFirstPass.prepareSamples(task, ordinal != null, param.getRecord().getQuantityOriginToken());
+        quantityFirstPass.requireOrdinal(ordinal, quantity);
+        wholeStageEvidence.beforeSampling(task);
+        var sample = collect(task, detail, param.getRecord());
+        quantityFirstPass.bindOrdinal(task, sample, ordinal);
         if ("WAIT".equals(task.getStatus())) {
             task.setStatus("RUNNING");
             require(updateById(task), "检验任务开始状态保存失败");
@@ -1018,6 +1043,14 @@ private List<Frequency> samplingFrequencies(QmsQualityStandardItemEntity item) {
         var task = lockInspection(param.getTaskId());
         assertInspectionWritable(task);
         inspectionPieces.anonymous(task);
+        boolean requestedOrdinal = param.getResults().stream().anyMatch(result ->
+                result != null && result.getRecord() != null && result.getRecord().getUnitOrdinal() != null);
+        // 合批样本在同一请求中必须使用同一份原报工范围，不能混合旧范围或匿名样本。
+        var originTokens = param.getResults().stream().map(result -> result == null || result.getRecord() == null
+                ? null : result.getRecord().getQuantityOriginToken()).distinct().toList();
+        require(originTokens.size() == 1, "本次检项必须使用同一份原报工交接范围");
+        Integer quantity = quantityFirstPass.prepareSamples(task, requestedOrdinal, originTokens.get(0));
+        wholeStageEvidence.beforeSampling(task);
         Set<Long> details = new HashSet<>();
         for (var result : param.getResults()) {
             require(
@@ -1026,7 +1059,10 @@ private List<Frequency> samplingFrequencies(QmsQualityStandardItemEntity item) {
                             && result.getRecord() != null
                             && details.add(result.getDetailId()),
                     "检验项目或结果缺失，或同一项目重复提交");
-            collect(task, requireDetail(result.getDetailId(), task.getId()), result.getRecord());
+            Integer ordinal = result.getRecord().getUnitOrdinal();
+            quantityFirstPass.requireOrdinal(ordinal, quantity);
+            var sample = collect(task, requireDetail(result.getDetailId(), task.getId()), result.getRecord());
+            quantityFirstPass.bindOrdinal(task, sample, ordinal);
         }
         boolean changed = "WAIT".equals(task.getStatus());
         if (changed) task.setStatus("RUNNING");
@@ -1044,11 +1080,13 @@ private List<Frequency> samplingFrequencies(QmsQualityStandardItemEntity item) {
             QmsInspectionPieceDTO.Command command) {
         inspectionAccess.requireWrite();
         require(command != null, "请提供逐件检验原请求");
-        var task = lockInspection(QmsInspectionPieceService.id(command.taskId()));
+        var task = lockInspection(QmsInspectionPieceService.id(command.taskId()), true);
         var actual = inspectionDetails(task.getId());
         var context = inspectionPieces.begin(task, actual, command);
         if (context.replay() != null) return context.replay();
         assertInspectionWritable(task);
+        quantityFirstPass.requirePieceCaptureCompatible(task);
+        wholeStageEvidence.beforeSampling(task);
         for (var detail : actual) {
             var input = QmsInspectionPieceService.input(detail, context.results().get(detail.getId()));
             inspectionPieces.attach(context, task, collect(task, detail, input));
@@ -1073,6 +1111,11 @@ private List<Frequency> samplingFrequencies(QmsQualityStandardItemEntity item) {
     }
 
     private QmsInspectionProcedureTaskEntity lockInspection(Long id) {
+        return lockInspection(id, false);
+    }
+
+    /** 按原组织锁定任务和依据。逐件采集与已准备撤回的专用入口可锁定正轮复检。 */
+    private QmsInspectionProcedureTaskEntity lockInspection(Long id, boolean allowPieceRework) {
         require(id != null && id > 0, "工序检验任务编号无效");
         require(
                 org.springframework.transaction.support.TransactionSynchronizationManager
@@ -1090,6 +1133,8 @@ private List<Frequency> samplingFrequencies(QmsQualityStandardItemEntity item) {
                         && Objects.equals(
                                 task.getFactoryCode(), FactoryContextHolder.getFactoryCode()),
                 "当前实际组织不存在工序检验任务");
+        require(allowPieceRework || !QmsPieceReworkEpochDTO.isEpochSource(task.getSourceRequestId()),
+                "该次复检请在逐件检验入口复扫原件规范码");
         inspectionBasis.validateCurrent(task, inspectionDetails(task.getId()));
         return task;
     }
@@ -1109,7 +1154,7 @@ private List<Frequency> samplingFrequencies(QmsQualityStandardItemEntity item) {
                 procedureTaskDetailService.getOne(
                         detailScope()
                                 .eq(QmsInspectionProcedureTaskDetailEntity::getId, id)
-                                .eq(QmsInspectionProcedureTaskDetailEntity::getTaskId, taskId));
+                                .apply("CAST(task_id AS text) = {0}", taskId.toString()));
         require(detail != null, "检验项目不属于当前实际任务");
         return detail;
     }
@@ -1140,18 +1185,10 @@ private List<Frequency> samplingFrequencies(QmsQualityStandardItemEntity item) {
     }
 
     private void finishInspection(QmsInspectionProcedureTaskEntity task, boolean strict) {
-        var details =
-                procedureTaskDetailService.list(
-                        detailScope()
-                                .eq(QmsInspectionProcedureTaskDetailEntity::getTaskId, task.getId())
-                                .last("LIMIT 5001"));
+        var details = inspectionDetails(task.getId());
         inspectionBasis.validateCurrent(task, details);
-        var completion =
-                QmsProcedureInspectionChecks.completion(
-                        task,
-                        details,
-                        baseMapper.inspectionSamples(
-                                task.getId(), task.getTenantId(), task.getFactoryCode()));
+        var samples = baseMapper.inspectionSamples(task.getId(), task.getTenantId(), task.getFactoryCode());
+        var completion = QmsProcedureInspectionChecks.completion(task, details, samples);
         if (!completion.ready()) {
             require(!strict, "检验任务尚未填写完毕，请核对待检项目");
             return;
@@ -1163,7 +1200,7 @@ private List<Frequency> samplingFrequencies(QmsQualityStandardItemEntity item) {
                 .setHandleNum(completion.qualified() ? task.getNum() : 0);
         require(updateById(task), "检验正式判定保存失败");
         if (!completion.qualified())
-            badInfoService.add(
+            badInfoService.addFromProcedureInspection(
                     new QmsBadInfoEntity()
                             .setResourceTaskId(task.getId())
                             .setResourceType("PROCEDURE")
@@ -1172,7 +1209,11 @@ private List<Frequency> samplingFrequencies(QmsQualityStandardItemEntity item) {
                             .setMatName(task.getMatName())
                             .setBatchNo(task.getBatchNo()));
         historyService.check(task);
-        if (!completion.qualified() && StrUtil.isNotBlank(task.getOrderNo()))
+        quantityFirstPass.afterFirstResult(task, samples);
+        wholeStageEvidence.afterResult(task);
+        // 新完工的隔离与放行由版本结果下送，避免旧质量事件重复变更原返工计划。
+        if (!completion.qualified() && StrUtil.isNotBlank(task.getOrderNo())
+                && !QmsPieceReworkEpochDTO.isEpochSource(task.getSourceRequestId()))
             qmsPlanEventOutboxService.enqueueIsolation("PROCEDURE", task.getId());
         reworkResultPublisher.publish("PROCEDURE", task.getId());
     }
@@ -1381,6 +1422,10 @@ private List<Frequency> samplingFrequencies(QmsQualityStandardItemEntity item) {
         if (task == null) {
             throw new RuntimeException("工序质检任务不存在");
         }
+        if (QmsPieceReworkEpochDTO.isEpochSource(task.getSourceRequestId())) {
+            require(Set.of("RELEASE", "CONCESSION", "UNQUALIFIED", "SMASH").contains(dto.getHandleResult()),
+                    "该次复检不合格请办理放行、让步接收或报废处置");
+        }
         if (dto.getHandleNum() == null || dto.getHandleNum() <= 0) {
             throw new RuntimeException("处置数量必须大于0");
         }
@@ -1441,7 +1486,8 @@ private List<Frequency> samplingFrequencies(QmsQualityStandardItemEntity item) {
         handleRecordService.save(record);
         if (Set.of(HandleResultEnum.RELEASE.name(), HandleResultEnum.CONCESSION.name(),
                 HandleResultEnum.REWORK.name(), HandleResultEnum.SMASH.name()).contains(dto.getHandleResult())
-                && StrUtil.isNotBlank(task.getOrderNo())) {
+                && StrUtil.isNotBlank(task.getOrderNo())
+                && !QmsPieceReworkEpochDTO.isEpochSource(task.getSourceRequestId())) {
             qmsPlanEventOutboxService.enqueueDisposition("PROCEDURE", task.getId(), record.getId());
         }
 

@@ -79,6 +79,16 @@ public class QmsAgentQueryController {
         return R.ok(ncrReferralService.accept(command));
     }
 
+    /** 回看实名关联案件的当前办理进度和明细页。 */
+    @Inner
+    @PostMapping("/internal/process-deviation-ncr-progress")
+    @PreAuthorize("@pms.hasPermission('bad:show') and "
+            + "(@pms.hasPermission('procedureTask:show') or @pms.hasPermission('productTask:show'))")
+    public R<QmsAgentNcrReferralDTO.Progress> ncrProgress(
+            @Valid @RequestBody QmsAgentNcrReferralDTO.ProgressQuery query) {
+        return R.ok(ncrReferralService.progress(query));
+    }
+
     /** 原案件关闭与 CAPA 有效性只读回执，供处置后效果评价重新核验。 */
     @Inner
     @PostMapping("/internal/process-deviation-ncr-closure")

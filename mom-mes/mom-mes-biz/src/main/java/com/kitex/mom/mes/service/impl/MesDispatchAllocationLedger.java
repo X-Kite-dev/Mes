@@ -53,6 +53,7 @@ public class MesDispatchAllocationLedger {
 	private final MesDispatchCorrectionMapper corrections;
 	private final MesDispatchWorksites worksites;
 	private final MesSplitToolingSettlement splitToolingSettlement;
+	private final MesBatchReworkDispatchAuthority batchReworkDispatches;
 
 	/** 新协议只在第400节表及守卫完整就绪时开放；未部署或守卫漂移均明确拒绝。 */
 	public void requireReady() {
@@ -131,9 +132,17 @@ public class MesDispatchAllocationLedger {
 		}
 		List<MesDispatchAllocationVO.Balance> result = new ArrayList<>();
 		MesDispatchWorksites.Catalog catalog = null;
+		boolean nativeBatchRework = MesBatchReworkPlanAuthority.owns(source.task());
+		var readyBatchIssue = nativeBatchRework ? batchReworkDispatches.readyIssue(source.task()) : null;
 		for (var operation : source.orderedOperations()) {
+			boolean readyBatchOperation = nativeBatchRework && batchReworkDispatches.matches(readyBatchIssue, operation);
 			var row = new MesDispatchAllocationVO.Balance();
 			row.setTaskCode(taskCode);
+			row.setTaskId(source.task().getId().toString());
+			row.setNativeBatchRework(nativeBatchRework);
+			if (readyBatchOperation) {
+				row.setUnit(readyBatchIssue.unit());
+			}
 			row.setProduceTaskCode(operation.getCode());
 			row.setRouteName(operation.getRouteName());
 			row.setSourceRouteNodeCode(operation.getSourceRouteNodeCode());
@@ -149,7 +158,7 @@ public class MesDispatchAllocationLedger {
 			row.setDemandQuantity(operation.getNoticeNum());
 			row.setLegacyPresent(legacy.contains(operation.getCode()));
 			boolean dynamic = dynamic(source.task(), operation, operation.getWorksiteCodes(), templates);
-			row.setSplitAllowed(!dynamic);
+			row.setSplitAllowed(!dynamic && !nativeBatchRework);
 			String blocked = invalid.get(operation.getCode());
 			boolean knownQuantity = blocked == null;
 			try {
@@ -177,6 +186,10 @@ public class MesDispatchAllocationLedger {
 					|| used.compareTo(operation.getNoticeNum()) > 0) {
 				blocked = "原工序需求或永久配额占用不可核验，请先核定";
 				knownQuantity = false;
+			}
+			if (blocked == null && nativeBatchRework && (!dispatches.isEmpty() || !allocations.isEmpty()
+					|| !readyBatchOperation)) {
+				blocked = "批返工仅可对已下达且无派工历史的原工序整批派工";
 			}
 			if (blocked == null && used.compareTo(operation.getNoticeNum()) == 0) {
 				blocked = "原工序可分配配额已全部占用";

@@ -83,6 +83,7 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
     private final RemoteSeqConfigService remoteSeqConfigService;
     private final RemoteBomService bomService;
     private final MesProduceTaskService produceTaskService;
+    private final MesProduceTaskLookup produceTaskLookup;
     private final RemotePlnIssueService remotePlnIssueService;
     private final RemoteMaterialService materialService;
     private final MesInspectionRuleService inspectionRuleService;
@@ -107,6 +108,7 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
     private final MesTaskInWmsReceiptDetailMapper taskInWmsReceiptDetailMapper;
     private final MesInboundAllocationService inboundAllocationService;
     private final MesPlanWithdrawalReceiptMapper planWithdrawalReceiptMapper;
+    private final MesOutsourceCustodyLedger outsourceCustody;
     private final MesWarehousePickingBillMapper warehousePickingBillMapper;
     private final MesWarehouseFeedMapper warehouseFeedMapper;
     private final MesApsSourceQuantityService sourceQuantityService;
@@ -127,11 +129,15 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
     private final MesProductionOrderService productionOrderService;
     private final MesTaskIssueRecoveryService issueRecoveryService;
     private final MesPlanCompletionOutboxService planCompletionOutbox;
+	private final MesPieceReworkExecution pieceRework;
+	private final MesPieceReworkInitialTooling reworkInitialTooling;
 	private final MesTaskCommandGuard taskCommands;
 	private final BatchGeneratorService batchGeneratorService;
+	private final MesBatchReworkDraftAuthority batchReworkDrafts;
+	private final MesBatchReworkIssueAuthority batchReworkIssues;
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public MesPlanWithdrawalDTO.Receipt withdrawPlan(MesPlanWithdrawalDTO.Command command) {
         if (command == null || StrUtil.isBlank(command.getRequestId()) || command.getIssueId() == null
                 || StrUtil.isBlank(command.getIssueNo()) || command.getExpectedQuantity() == null
@@ -211,6 +217,15 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                 new LambdaQueryWrapper<MesProduceTaskEntity>().in(MesProduceTaskEntity::getTaskCode, taskCodes)
                         .orderByAsc(MesProduceTaskEntity::getTaskCode).orderByAsc(MesProduceTaskEntity::getId)
                         .last("FOR UPDATE"));
+        // 实际原件已在工位保管时，先处置实物再关闭来源。务必在向 QMS 递交撤回前核对。
+        var custodyOperations = outsourceCustody.operationsWithCustody(
+                com.kitex.common.data.tenant.TenantContextHolder.getTenantId(), actualFactory,
+                produceTasks.stream().map(MesProduceTaskEntity::getId).toList());
+        if (!custodyOperations.isEmpty()) {
+            String heldCodes = produceTasks.stream().filter(row -> custodyOperations.contains(row.getId()))
+                    .map(MesProduceTaskEntity::getCode).collect(Collectors.joining("、"));
+            throw new CheckedException("工序" + heldCodes + "已有实际委外原件签收，请先沿原工序处置实物");
+        }
         List<String> produceTaskCodes = produceTasks.stream().map(MesProduceTaskEntity::getCode).sorted().toList();
         List<MesTaskArrangeEntity> arranges = taskCodes.isEmpty() ? List.of() : mesTaskArrangeMapper.selectList(
                 new LambdaQueryWrapper<MesTaskArrangeEntity>().in(MesTaskArrangeEntity::getTaskCode, taskCodes)
@@ -735,13 +750,14 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
 
 	/**
 	 * 查询当前实名租户、实际读取工厂的生产工单及其同组织工序进度。
-	 * 客户端组织字段仅作为筛选输入，不能扩大服务端实际范围；跨组织或编码歧义返回明确失败。
+	 * 服务端限定实际组织。历史同号导致工序归属不明确时，在对应工单标记待核。
 	 *
 	 * @param pageParam 分页条件
 	 * @param query 业务筛选；非空组织条件必须与当前实际租户、工厂一致
 	 * @return 当前工厂工单分页，工序进度只关联本页原工单的同组织来源
 	 */
 	@Override
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 	public IPage<MesTaskEntity> queryPage(Page<MesTaskEntity> pageParam, MesTaskEntity query) {
 		String factory = factoryAccess.require("read");
 		Long tenant = TenantContextHolder.getTenantId();
@@ -752,6 +768,7 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
 				|| StrUtil.isNotBlank(query.getFactoryCode()) && !Objects.equals(query.getFactoryCode(), factory)) {
 			throw new CheckedException("生产工单筛选组织与当前实际租户、工厂不一致");
 		}
+		query.setProcessProgressIssue(null);
 		QueryWrapper<MesTaskEntity> autoQueryWrapper = QueryGenerator.initQueryWrapper(query);
 		// 不能依赖客户端factory LIKE或通用拦截器；父单和子进度分别精确限定同一真实组织。
 		autoQueryWrapper.lambda().eq(MesTaskEntity::getTenantId, tenant)
@@ -764,45 +781,43 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
 		for (MesTaskEntity task : page.getRecords()) {
 			if (task == null || task.getId() == null || task.getId() <= 0
 					|| !Objects.equals(task.getTenantId(), tenant) || !Objects.equals(task.getFactoryCode(), factory)
-					|| StrUtil.isBlank(task.getCode()) || !taskCodes.add(task.getCode())) {
-				throw new CheckedException("工单分页归属缺失、跨组织或编码不唯一，禁止混合工序进度");
+					|| StrUtil.isBlank(task.getCode())) {
+				throw new CheckedException("工单分页缺少有效工单身份或归属其他组织");
 			}
+			taskCodes.add(task.getCode());
 		}
 		if (taskCodes.isEmpty()) {
 			return page;
 		}
+		Map<String, Long> orderCounts = produceTaskLookup.orderCounts(tenant, factory, taskCodes);
+		Set<String> verifiedTaskCodes = taskCodes.stream()
+				.filter(code -> Objects.equals(orderCounts.get(code), 1L))
+				.collect(Collectors.toCollection(LinkedHashSet::new));
+		for (MesTaskEntity task : page.getRecords()) {
+			if (!verifiedTaskCodes.contains(task.getCode())) {
+				task.setProcessProgressIssue("原工单号归属不唯一，请核对历史同号工单");
+			}
+		}
+		if (verifiedTaskCodes.isEmpty()) {
+			return page;
+		}
 		List<MesProduceTaskEntity> processes = produceTaskService.list(Wrappers.<MesProduceTaskEntity>lambdaQuery()
 				.eq(MesProduceTaskEntity::getTenantId, tenant).eq(MesProduceTaskEntity::getFactoryCode, factory)
-				.in(MesProduceTaskEntity::getTaskCode, taskCodes));
+				.in(MesProduceTaskEntity::getTaskCode, verifiedTaskCodes)
+				.orderByAsc(MesProduceTaskEntity::getRouteOrder, MesProduceTaskEntity::getId));
 		if (processes == null || processes.stream().anyMatch(process -> process == null
+				|| process.getId() == null || process.getId() <= 0
 				|| !Objects.equals(process.getTenantId(), tenant) || !Objects.equals(process.getFactoryCode(), factory)
-				|| !taskCodes.contains(process.getTaskCode()))) {
+				|| !verifiedTaskCodes.contains(process.getTaskCode()))) {
 			throw new CheckedException("工单工序进度来源不属于当前实际租户、工厂或本页工单");
 		}
 		Map<String, List<MesProduceTaskEntity>> processesByTask = processes.stream()
 				.collect(Collectors.groupingBy(MesProduceTaskEntity::getTaskCode));
 		for (MesTaskEntity item : page.getRecords()) {
-			List<MesProduceTaskEntity> members = processesByTask.getOrDefault(item.getCode(), List.of());
-			if (members.isEmpty()) {
-				continue;
+			if (verifiedTaskCodes.contains(item.getCode())) {
+				List<MesProduceTaskEntity> members = processesByTask.getOrDefault(item.getCode(), List.of());
+				item.setProcessList(members.stream().map(MesOperationProgress::from).toList());
 			}
-			List<RouteProcessDTO> processDTOS = new ArrayList<>();
-			for (MesProduceTaskEntity task : members) {
-				RouteProcessDTO process = new RouteProcessDTO();
-				process.setProcessName(task.getRouteName());
-				process.setFinishNum(task.getCompleteNum() != null ? task.getCompleteNum() : BigDecimal.ZERO);
-				if (task.getNoticeNum() != null && task.getNoticeNum().compareTo(BigDecimal.ZERO) > 0) {
-					BigDecimal percent = task.getCompleteNum() != null
-							? task.getCompleteNum().multiply(new BigDecimal("100"))
-									.divide(task.getNoticeNum(), 2, RoundingMode.HALF_UP)
-								: BigDecimal.ZERO;
-					process.setPercent(percent);
-				} else {
-					process.setPercent(BigDecimal.ZERO);
-				}
-				processDTOS.add(process);
-			}
-			item.setProcessList(processDTOS);
 		}
 		return page;
 	}
@@ -1018,6 +1033,34 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
             throw new CheckedException("返工请求号长度不能超过64位");
         }
         MesQualityGateSourceEvidence.scope();
+        if (MesBatchReworkDraftAuthority.owns(requestId)) {
+            throw new CheckedException("批返工须从已判退的原批返工申请建单");
+        }
+        return saveReworkDraft(receive, requestId, false).getCode();
+    }
+
+	/** {@inheritDoc} */
+	@Override
+	@Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
+	public String addBatchReworkDraft(MesBatchReworkDraftDTO.Command command) {
+		MesBatchReworkDraftAuthority.Intake intake = batchReworkDrafts.lock(command);
+		if (intake.existingCode() != null) {
+			return intake.existingCode();
+		}
+		MesTaskEntity draft = saveReworkDraft(intake.order(), command.requestId(), true);
+		batchReworkDrafts.bind(command, intake.inspectionId(), draft);
+		return draft.getCode();
+	}
+
+	/**
+	 * 正式返工共用准确的原工艺节点及工程快照。批返工由已锁定的判退原件授权，并单独冻结计划份额。
+	 *
+	 * @param receive 普通处置命令或服务已从判退原件取得的批返工参数
+	 * @param requestId 同工厂永久返工建单请求号
+	 * @param batchIntake 已在当前事务核实并锁定批返工原件
+	 * @return 由原工程版本生成或核实的同一返工草稿
+	 */
+    private MesTaskEntity saveReworkDraft(MesTaskReceiveDTO receive, String requestId, boolean batchIntake) {
         String inspectionType = optionalReworkCode(receive.getSourceInspectionType());
         inspectionType = inspectionType == null ? null : inspectionType.toUpperCase(Locale.ROOT);
         if (inspectionType == null
@@ -1028,9 +1071,10 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                 || receive.getNoticeNum().signum() <= 0
                 || receive.getSourceInspectionTaskId() == null
                 || receive.getSourceInspectionTaskId() <= 0
-                || receive.getSourceHandleRecordId() == null
-                || receive.getSourceHandleRecordId() <= 0)
+                || (!batchIntake && (receive.getSourceHandleRecordId() == null
+                        || receive.getSourceHandleRecordId() <= 0))) {
             throw new CheckedException("返工必须提供实际来源工单、检验处置、物料和正数数量");
+        }
         MesTaskEntity existing =
                 this.getOne(
                         new LambdaQueryWrapper<MesTaskEntity>()
@@ -1039,7 +1083,9 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                                 .eq(
                                         MesTaskEntity::getFactoryCode,
                                         FactoryContextHolder.getFactoryCode()));
-        if (existing != null) return replayRework(existing, receive, inspectionType);
+        if (existing != null) {
+            return replayRework(existing, receive, inspectionType);
+        }
         MesTaskEntity source =
                 this.getOne(
                         new LambdaQueryWrapper<MesTaskEntity>()
@@ -1049,7 +1095,9 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                                         MesTaskEntity::getFactoryCode,
                                         FactoryContextHolder.getFactoryCode())
                                 .last("FOR UPDATE"));
-        if (source == null) throw new CheckedException("当前实际组织不存在返工来源生产工单");
+        if (source == null) {
+            throw new CheckedException("当前实际组织不存在返工来源生产工单");
+        }
         // 与首次空查询用不同SQL重查，避免原事务一级缓存掩盖并发首笔提交。
         existing =
                 this.getOne(
@@ -1060,7 +1108,9 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                                         MesTaskEntity::getFactoryCode,
                                         FactoryContextHolder.getFactoryCode())
                                 .last("FOR UPDATE"));
-        if (existing != null) return replayRework(existing, receive, inspectionType);
+        if (existing != null) {
+            return replayRework(existing, receive, inspectionType);
+        }
         if (source.getBomId() == null || source.getProcessRouteId() == null
                 || StrUtil.isBlank(source.getBomSnapshot()) || StrUtil.isBlank(source.getProcessRouteSnapshot())) {
             throw new CheckedException("原生产工单缺少冻结BOM或工艺路线，不能生成可执行返工工单");
@@ -1185,16 +1235,14 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         if (!this.save(rework)) {
             throw new CheckedException("返工工单保存失败，请保留原返工请求号重试");
         }
-        if (source.getPlanNo() != null || source.getApsBatchNo() != null) {
-            sourceQuantityService.record(source, "REWORK-CREATED:" + requestId,
-                    MesSourceQuantityKind.REWORK_CREATED, receive.getNoticeNum(), requestId,
-                    "质量处置创建返工工单【" + rework.getCode() + "】，返工数量【" + receive.getNoticeNum()
-                            + "】，原工单【" + source.getCode() + "】");
+        // 批返工计划份额来自质检复核的实际凭证，禁止走按批次比例推算的旧创建回写。
+        if (!batchIntake && (source.getPlanNo() != null || source.getApsBatchNo() != null)) {
+            sourceQuantityService.recordReworkCreation(source, rework);
         }
-        return rework.getCode();
+        return rework;
     }
 
-    private String replayRework(
+    private MesTaskEntity replayRework(
             MesTaskEntity row, MesTaskReceiveDTO command, String inspectionType) {
         if (!"REWORK".equals(row.getResourceType())
                 || StrUtil.isBlank(row.getCode())
@@ -1214,9 +1262,10 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                         optionalReworkCode(command.getReworkReason()))
                 || StrUtil.isNotBlank(command.getReworkProcessCode())
                         && !Objects.equals(
-                                row.getReworkProcessCode(), command.getReworkProcessCode().trim()))
+                                row.getReworkProcessCode(), command.getReworkProcessCode().trim())) {
             throw new CheckedException("返工原请求号对应不同来源、物料、数量、工序或原因，不能重复成功");
-        return row.getCode();
+        }
+        return row;
     }
 
     private String optionalReworkCode(String value) {
@@ -1301,6 +1350,43 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void syncReworkInspection(MesReworkInspectionResultDTO result) {
+        syncReworkInspection(result, null);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public boolean syncPieceReworkEpochResult(MesPieceReworkEpochResultDTO epoch) {
+        if (epoch == null || epoch.completionVersion() <= 0 || epoch.sequence() <= 0
+                || epoch.total() != 1 || epoch.usable() < 0 || epoch.handled() < epoch.usable() || epoch.handled() > 1
+                || StrUtil.isBlank(epoch.caseRequestId()) || StrUtil.isBlank(epoch.completionRequestId())
+                || StrUtil.isBlank(epoch.conclusion()) || epoch.resultFingerprint() == null
+                || !epoch.resultFingerprint().matches("[0-9a-f]{64}")) {
+            throw new CheckedException("本轮逐件返工复检缺少有效世代、原结果或累计数量");
+        }
+        epochId(epoch.reportId());
+        epochId(epoch.completionReceiptId());
+        epochId(epoch.resultEventId());
+        var result = new MesReworkInspectionResultDTO().setRequestId(epoch.caseRequestId())
+                .setQmsTaskId(epochId(epoch.inspectionId())).setInspectionType("PROCEDURE")
+                .setResult(epoch.conclusion()).setTotalNum(epoch.total()).setUsableNum(epoch.usable())
+                .setHandleNum(epoch.handled());
+        syncReworkInspection(result, epoch);
+        return true;
+    }
+
+    private long epochId(String text) {
+        try {
+            if (text != null && text.matches("[1-9][0-9]{0,18}")) {
+                return Long.parseLong(text);
+            }
+        } catch (NumberFormatException invalid) {
+            throw new CheckedException("逐件返工复检回执编号无效", invalid);
+        }
+        throw new CheckedException("逐件返工复检回执编号无效");
+    }
+
+    private void syncReworkInspection(MesReworkInspectionResultDTO result, MesPieceReworkEpochResultDTO epoch) {
         if (result == null || StrUtil.isBlank(result.getRequestId()) || result.getQmsTaskId() == null) {
             throw new CheckedException("返工复检同步缺少返工请求号或QMS任务ID");
         }
@@ -1337,6 +1423,13 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                 && !Objects.equals(task.getSourceInspectionType(), result.getInspectionType())) {
             throw new CheckedException("复检类型与MES返工工单登记不一致");
         }
+        int version = Objects.requireNonNullElse(task.getCompletionVersion(), 0);
+        if ((epoch == null && version != 0) || (epoch != null && epoch.completionVersion() != version)) {
+            throw new CheckedException("复检回传世代与当前完工原件不一致");
+        }
+        if (epoch != null && pieceRework.epochResult(task, epoch, false)) {
+            return;
+        }
         MesProduceTaskEntity finalTask = produceTaskService.getOne(new LambdaQueryWrapper<MesProduceTaskEntity>()
                 .eq(MesProduceTaskEntity::getTenantId, tenant)
                 .eq(MesProduceTaskEntity::getFactoryCode, factory)
@@ -1362,12 +1455,21 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
             usable = total;
             handled = total;
         }
+		BigDecimal oldQualified = Objects.requireNonNullElse(task.getReworkQualifiedNum(), BigDecimal.ZERO);
+		BigDecimal oldRejected = Objects.requireNonNullElse(task.getReworkRejectedNum(), BigDecimal.ZERO);
+		// 安装前已经入账的复检结果可按原累计重放；产生新数量前必须有实际移交原件。
+		boolean replay = oldQualified.add(oldRejected).signum() > 0
+				&& oldQualified.compareTo(usable) == 0 && oldRejected.compareTo(handled.subtract(usable)) == 0;
+		if (!pieceRework.mayPostReinspection(task, finalTask.getCode(), replay)) {
+			if (epoch != null) {
+				throw new CheckedException("本轮复检缺少实际逐件移交凭证");
+			}
+			return;
+		}
         MesQualityGateDecision quantity = qualityQuantityService.reconcileRework(
                 finalTask.getCode(), result.getQmsTaskId(), usable, handled, qualified);
         BigDecimal newQualified = Objects.requireNonNullElse(quantity.getReleasedQuantity(), BigDecimal.ZERO);
         BigDecimal newRejected = Objects.requireNonNullElse(quantity.getRejectedQuantity(), BigDecimal.ZERO);
-        BigDecimal oldQualified = Objects.requireNonNullElse(task.getReworkQualifiedNum(), BigDecimal.ZERO);
-        BigDecimal oldRejected = Objects.requireNonNullElse(task.getReworkRejectedNum(), BigDecimal.ZERO);
         if (newQualified.compareTo(oldQualified) < 0 || newRejected.compareTo(oldRejected) < 0) {
             throw new CheckedException("返工复检累计数量发生倒退，拒绝同步");
         }
@@ -1407,6 +1509,9 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
                         + "：放行" + quantity.getReleasedQuantity() + "，待判" + quantity.getPendingQuantity()
                         + "，拒绝" + quantity.getRejectedQuantity()))) {
             throw new CheckedException("返工复检结果保存失败，已回滚质量数量和库存变更");
+        }
+        if (epoch != null) {
+            pieceRework.epochResult(task, epoch, true);
         }
     }
 
@@ -1474,6 +1579,9 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
 			throw new CheckedException("生产工单不存在，无法编辑");
 		}
 		MesTaskEntity persisted = taskCommands.lock(incoming.getId());
+		if (MesBatchReworkDraftAuthority.owns(persisted.getReworkRequestId())) {
+			throw new CheckedException("批返工草稿保持原批准工艺、数量和来源，暂不能修改");
+		}
 		if (!MesTaskStatusEnum.CREATE.name().equals(persisted.getStatus())) {
 			throw new CheckedException("生产工单已下达或开始，无法编辑");
 		}
@@ -1625,8 +1733,37 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
 	@Override
 	@Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
 	public void issue(Long id) {
-		List<MesProduceTaskEntity> saveTaskList = new ArrayList<>();
 		MesTaskEntity mesTask = taskCommands.lock(id);
+		if (MesBatchReworkDraftAuthority.owns(mesTask.getReworkRequestId())) {
+			throw new CheckedException("批返工工单须从批返工执行入口下达");
+		}
+		issueLocked(mesTask, false);
+	}
+
+	@Override
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesBatchReworkIssueDTO.View readBatchIssue(Long id, String actionId) {
+		return batchReworkIssues.read(taskCommands.read(id), actionId);
+	}
+
+	@Override
+	@Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
+	public MesBatchReworkIssueDTO.View issueBatch(Long id, MesBatchReworkIssueDTO.Command command) {
+		MesTaskEntity task = taskCommands.lock(id);
+		MesBatchReworkIssueDTO.View prepared = batchReworkIssues.begin(task, command);
+		if (prepared.state() == MesBatchReworkIssueDTO.State.ISSUED) {
+			return prepared;
+		}
+		// 数据库先绑定本轮实物接收、上游原件及批准方案，再由同事务下达实际工序。
+		issueLocked(task, true);
+		return batchReworkIssues.finish(task, prepared);
+	}
+
+	/**
+	 * 在同一工单锁内生成待派工子任务并下达。批返工只能由已核准本轮原件的命令调用。
+	 */
+	private void issueLocked(MesTaskEntity mesTask, boolean batchRework) {
+		List<MesProduceTaskEntity> saveTaskList = new ArrayList<>();
 		if (!MesTaskStatusEnum.CREATE.name().equals(mesTask.getStatus())) {
 			throw new CheckedException("生产工单已下达或状态已变化，禁止重复下达");
 		}
@@ -1641,7 +1778,11 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
 		// 普通生产下达不重选今日默认路线；正式REWORK仍沿用原批准快照合同。
 		MesEngineeringPackageService.FrozenEngineering engineering = "REWORK".equals(mesTask.getResourceType())
 				? null : engineeringPackages.verifyBeforeIssue(mesTask);
-		reworkMaterialPlans.assertReady(mesTask);
+		if (batchRework) {
+			reworkMaterialPlans.assertReadyForBatchIssue(mesTask);
+		} else {
+			reworkMaterialPlans.assertReady(mesTask);
+		}
 		taskCommands.requireNoChildren(mesTask);
 		if (Objects.isNull(mesTask.getBomId())) {
 			throw new CheckedException("请先维护bom信息");
@@ -1662,7 +1803,9 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
 		// 升级前没有节点身份的历史返工继续沿原合同，不能在下达时借当前MDM补造节点。
 		boolean freezeExecutionGraph = !"REWORK".equals(mesTask.getResourceType())
 				|| StrUtil.isNotBlank(mesTask.getReworkRouteNodeCode());
-		if (freezeExecutionGraph) {
+		if (batchRework) {
+			MesRouteExecutionFreeze.verifyApprovedBatch(mesTask, routeList);
+		} else if (freezeExecutionGraph) {
 			mesTask.setProcessRouteSnapshot(
 					MesRouteExecutionFreeze.prepare(mesTask.getProcessRouteSnapshot(), routeList));
 		}
@@ -1682,12 +1825,14 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
 			sopFreezeService.freezeFromEngineeringSnapshot(mesTask, routeList,
 					engineering.sopManifestSnapshot());
 		}
-		mesTask.setProcessRouteSnapshot(
-				sopFreezeService.mergeFrozenSnapshot(mesTask.getProcessRouteSnapshot(), routeList));
-		mesTask.setProcessParameterStandardNo(parameterStandard.catalog().getStandardNo());
-		mesTask.setProcessParameterStandardVersion(parameterStandard.catalog().getVersionNo());
-		mesTask.setProcessParameterStandardSnapshot(parameterStandard.snapshot());
-		mesTask.setProcessParameterSnapshotFingerprint(parameterStandard.fingerprint());
+		if (!batchRework) {
+			mesTask.setProcessRouteSnapshot(
+					sopFreezeService.mergeFrozenSnapshot(mesTask.getProcessRouteSnapshot(), routeList));
+			mesTask.setProcessParameterStandardNo(parameterStandard.catalog().getStandardNo());
+			mesTask.setProcessParameterStandardVersion(parameterStandard.catalog().getVersionNo());
+			mesTask.setProcessParameterStandardSnapshot(parameterStandard.snapshot());
+			mesTask.setProcessParameterSnapshotFingerprint(parameterStandard.fingerprint());
+		}
 		boolean hasApsSnapshot = StrUtil.isNotBlank(mesTask.getApsOperationSnapshot());
 		List<MesApsOperationSnapshotDTO> apsOperations = new ArrayList<>();
 		if (hasApsSnapshot) {
@@ -1810,12 +1955,13 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
 				// 首检登记在同一事务读取此对象。SQL 注入的 tenant_id 不会回填实体。
 				saveTask.setTenantId(mesTask.getTenantId());
 				saveTask.setFactoryCode(mesTask.getFactoryCode());
+				reworkInitialTooling.apply(mesTask, saveTask);
 				saveTaskList.add(saveTask);
 			});
 		}
 		// 先只保存原执行图，供子任务核真实父证据；参数目录仍随CREATE→ISSUE一次冻结。
 		// 不提前提交状态或整实体，避免触发参数标准只能在首次下达时写入的数据库守卫。
-		if (freezeExecutionGraph && baseMapper.update(null, draftCondition(mesTask)
+		if (freezeExecutionGraph && !batchRework && baseMapper.update(null, draftCondition(mesTask)
 				.set(MesTaskEntity::getProcessRouteSnapshot, mesTask.getProcessRouteSnapshot())) != 1) {
 			throw new CheckedException("工单原执行图冻结保存失败");
 		}
@@ -1825,11 +1971,13 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
 
 		// 仅冻结本次下达生成的执行依据，不重写来源、数量或其他已存在父单事实。
 		LambdaUpdateWrapper<MesTaskEntity> issueUpdate = draftCondition(mesTask)
-				.set(MesTaskEntity::getProcessRouteSnapshot, mesTask.getProcessRouteSnapshot())
-				.set(MesTaskEntity::getProcessParameterStandardNo, mesTask.getProcessParameterStandardNo())
-				.set(MesTaskEntity::getProcessParameterStandardVersion, mesTask.getProcessParameterStandardVersion())
-				.set(MesTaskEntity::getProcessParameterStandardSnapshot, mesTask.getProcessParameterStandardSnapshot())
-				.set(MesTaskEntity::getProcessParameterSnapshotFingerprint,
+				.set(!batchRework, MesTaskEntity::getProcessRouteSnapshot, mesTask.getProcessRouteSnapshot())
+				.set(!batchRework, MesTaskEntity::getProcessParameterStandardNo, mesTask.getProcessParameterStandardNo())
+				.set(!batchRework, MesTaskEntity::getProcessParameterStandardVersion,
+						mesTask.getProcessParameterStandardVersion())
+				.set(!batchRework, MesTaskEntity::getProcessParameterStandardSnapshot,
+						mesTask.getProcessParameterStandardSnapshot())
+				.set(!batchRework, MesTaskEntity::getProcessParameterSnapshotFingerprint,
 						mesTask.getProcessParameterSnapshotFingerprint())
 				.set(MesTaskEntity::getStatus, MesTaskStatusEnum.ISSUE.name())
 				.set(MesTaskEntity::getUpdateBy, SecurityUtils.getAuthentication().getName())
@@ -2401,6 +2549,10 @@ public class MesTaskServiceImpl extends ServiceImpl<MesTaskMapper, MesTaskEntity
         }
         // 历史回执已在上方回读。新入库须与放行退回先争同一工单互斥，保全期间不能再向仓库发单。
         MesTaskEntity mesTask = taskCommands.lock(mesTaskInWmsDTO.getId());
+        if (StrUtil.isNotBlank(mesTask.getApsBatchNo()) && !isInWmsV2(mesTaskInWmsDTO)) {
+            throw new CheckedException("APS 成品入库须使用带永久出站记录的 V2 命令，请从原工单重新准备");
+        }
+        taskCommands.requireApsInboundMutationOpen(mesTask, requestId);
         MesBatchInboundAllocation.mode(mesTask).checkQuantity(mesTaskInWmsDTO.getInWmsNum());
         // 处理待入库数量
         BigDecimal unInStockNum = Optional.ofNullable(mesTask.getUnInStockNum()).orElseThrow(() -> new CheckedException("待入库数量不存在"));

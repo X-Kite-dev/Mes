@@ -35,8 +35,13 @@ public class MesProductionTimeCalculator {
 		return Math.addExact(Math.multiplyExact(duration.getSeconds(), 1_000_000), duration.getNano() / 1000);
 	}
 
-	private static String seconds(long micros) {
+	static String seconds(long micros) {
 		return BigDecimal.valueOf(micros, 6).stripTrailingZeros().toPlainString();
+	}
+
+	/** 与原工时相同的微秒精度，供裁切后的来源明细使用。 */
+	static String intervalSeconds(LocalDateTime start, LocalDateTime end) {
+		return seconds(micros(start, end));
 	}
 
 	/**
@@ -82,6 +87,14 @@ public class MesProductionTimeCalculator {
 			if (detail.getIssue() != null) {
 				gaps.add(detail.getIssue());
 			}
+			if (detail.isIncluded() && blank(detail.getFact().getArrangeId())) {
+				gaps.add("部分来源缺少原派工主键，按可核工单、工序任务和派工编码统计。");
+			}
+			Fact fact = detail.getFact();
+			if (detail.isIncluded() && Set.of("LABOR", "SETUP_LABOR").contains(fact.getKind())
+					&& blank(fact.getWorkerId())) {
+				gaps.add("部分人工申报缺少原员工主键，按记录的员工编码统计。");
+			}
 		}
 		// 业务编码可合法包含逗号；List展示串不具单射性，必须逐字段比较，不能串组。
 		Map<List<String>, List<Detail>> grouped = new TreeMap<>(MesProductionTimeCalculator::compareGroupKeys);
@@ -94,7 +107,7 @@ public class MesProductionTimeCalculator {
 			List<String> key = switch (dimension) {
 				case "PROCESS" -> List.of(value(fact.getTaskCode()), value(fact.getProduceTaskCode()));
 				case "ARRANGE" -> List.of(value(fact.getTaskCode()), value(fact.getProduceTaskCode()),
-						value(fact.getArrangeCode()));
+						value(fact.getArrangeCode()), blank(fact.getArrangeId()) ? "" : fact.getArrangeId());
 				case "WORKPIECE" -> List.of(value(fact.getTaskCode()), value(fact.getIdentifierType()),
 						value(fact.getIdentifier()));
 				default -> List.of(value(fact.getTaskCode()));
@@ -104,12 +117,14 @@ public class MesProductionTimeCalculator {
 		List<Group> groups = new ArrayList<>();
 		grouped.forEach((key, rows) -> {
 			Fact first = rows.get(0).getFact();
-			// key/label保留原V1展示串；归属和下钻使用独立原字段，不将展示文本当永久身份。
-			groups.add(new Group().setKey(key.toString()).setLabel(String.join(" / ", key))
+			List<String> label = "ARRANGE".equals(dimension) ? key.subList(0, 3) : key;
+			List<String> groupKey = "ARRANGE".equals(dimension) && blank(first.getArrangeId()) ? label : key;
+			groups.add(new Group().setKey(groupKey.toString()).setLabel(String.join(" / ", label))
 					.setTaskCode(first.getTaskCode())
 					.setProduceTaskCode(
 							Set.of("PROCESS", "ARRANGE").contains(dimension) ? first.getProduceTaskCode() : null)
 					.setArrangeCode("ARRANGE".equals(dimension) ? first.getArrangeCode() : null)
+					.setArrangeId("ARRANGE".equals(dimension) ? first.getArrangeId() : null)
 					.setIdentifier("WORKPIECE".equals(dimension) ? first.getIdentifier() : null)
 					.setIdentifierType("WORKPIECE".equals(dimension) ? first.getIdentifierType() : null)
 					.setMetrics(summarize(rows)));
@@ -133,6 +148,7 @@ public class MesProductionTimeCalculator {
 						"派工及工件的已闭合加工、进行中加工分别返回；未来结束、历史缺口及无效来源不计为正常加工。",
 						"暂停按同一派工区间并集累计，不代表设备已物理停机，也不推测受影响人员人时。",
 						"人员工时仅计已批准及待批准作废的有效申报；没有申报表示缺依据，不代表无人工作。",
+						"准备人时按有正式首尾凭证的准备段，另按人员计入，和加工人时分别汇总。",
 						"单件/批次工时仅使用实际采集区间，缺失时为空；总量由全部命中来源计算，不受明细分页影响。"));
 	}
 
@@ -169,11 +185,14 @@ public class MesProductionTimeCalculator {
 		} else if (start == null || start.isAfter(observed) || end == null && !open
 				|| end != null && (end.isBefore(start) || end.isAfter(observed))) {
 			issue = "来源起止时间不可核定：" + fact.getSourceType() + "/" + fact.getSourceId();
-		} else if (!Set.of("RUN", "LABOR", "PAUSE", "WORKPIECE_RUN", "WORKPIECE_PAUSE")
+		} else if (!Set.of("RUN", "LABOR", "SETUP_LABOR", "PAUSE", "WORKPIECE_RUN", "WORKPIECE_PAUSE")
 				.contains(value(fact.getKind()))) {
 			issue = "来源时间类型未知：" + fact.getSourceType() + "/" + fact.getSourceId();
 		} else if (blank(fact.getTaskCode()) || blank(fact.getArrangeCode())) {
 			issue = "来源缺少唯一工单或派工归属：" + fact.getSourceType() + "/" + fact.getSourceId();
+		} else if (Set.of("LABOR", "SETUP_LABOR").contains(fact.getKind())
+				&& blank(fact.getWorkerId()) && blank(fact.getWorkerCode())) {
+			issue = "来源缺少员工身份：" + fact.getSourceType() + "/" + fact.getSourceId();
 		} else if (fact.getKind().startsWith("WORKPIECE_") &&
 				(blank(fact.getIdentifier()) || blank(fact.getIdentifierType()))) {
 			issue = "来源缺少单件/批次身份：" + fact.getSourceType() + "/" + fact.getSourceId();
@@ -200,7 +219,7 @@ public class MesProductionTimeCalculator {
 	/**
 	 * 按原指标分域求资源内并集，不把派工时间分摊给工件或推成人时。
 	 */
-	private Metrics summarize(List<Detail> rows) {
+	Metrics summarize(List<Detail> rows) {
 		Metrics result = new Metrics();
 		Map<String, List<Detail>> metricRows = new HashMap<>();
 		for (Detail detail : rows) {
@@ -225,6 +244,7 @@ public class MesProductionTimeCalculator {
 		set(result, metricRows, "RUN", Metrics::setProcessingSeconds);
 		set(result, metricRows, "OPEN_RUN", Metrics::setOpenProcessingSeconds);
 		set(result, metricRows, "LABOR", Metrics::setLaborSeconds);
+		set(result, metricRows, "SETUP_LABOR", Metrics::setPreparationLaborSeconds);
 		set(result, metricRows, "PAUSE", Metrics::setPausedSeconds);
 		set(result, metricRows, "WORKPIECE_RUN", Metrics::setWorkpieceProcessingSeconds);
 		set(result, metricRows, "WORKPIECE_OPEN_RUN", Metrics::setOpenWorkpieceProcessingSeconds);
@@ -243,31 +263,55 @@ public class MesProductionTimeCalculator {
 		Map<List<String>, List<Detail>> resources = new HashMap<>();
 		for (Detail detail : values) {
 			Fact fact = detail.getFact();
-			List<String> resource = "LABOR".equals(kind) ? List.of(value(fact.getWorkerCode()))
-					: kind.startsWith("WORKPIECE") ? List.of(value(fact.getArrangeCode()),
-					value(fact.getIdentifierType()), value(fact.getIdentifier()))
-					: List.of(value(fact.getArrangeCode()));
+			List<String> resource = resourceKey(fact);
 			resources.computeIfAbsent(resource, ignored -> new ArrayList<>()).add(detail);
 		}
 		long total = 0;
 		for (List<Detail> intervals : resources.values()) {
-			intervals.sort(Comparator.comparing(Detail::getWindowStart));
-			LocalDateTime start = intervals.get(0).getWindowStart();
-			LocalDateTime end = intervals.get(0).getWindowEnd();
-			for (int i = 1; i < intervals.size(); i++) {
-				Detail next = intervals.get(i);
-				if (!next.getWindowStart().isAfter(end)) {
-					if (next.getWindowEnd().isAfter(end)) {
-						end = next.getWindowEnd();
-					}
-				} else {
-					total = Math.addExact(total, micros(start, end));
-					start = next.getWindowStart();
-					end = next.getWindowEnd();
-				}
-			}
-			total = Math.addExact(total, micros(start, end));
+			total = Math.addExact(total, timelineMicros(intervals));
 		}
 		setter.accept(metrics, seconds(total));
+	}
+
+	/** 同一资源的一组已确认区间取并集；相接区间共享端点。 */
+	static long timelineMicros(List<Detail> intervals) {
+		if (intervals.isEmpty()) {
+			return 0;
+		}
+		List<Detail> sorted = intervals.stream().sorted(Comparator.comparing(Detail::getWindowStart)).toList();
+		LocalDateTime start = sorted.get(0).getWindowStart();
+		LocalDateTime end = sorted.get(0).getWindowEnd();
+		long total = 0;
+		for (int i = 1; i < sorted.size(); i++) {
+			Detail next = sorted.get(i);
+			if (next.getWindowStart().isAfter(end)) {
+				total = Math.addExact(total, micros(start, end));
+				start = next.getWindowStart();
+				end = next.getWindowEnd();
+			} else if (next.getWindowEnd().isAfter(end)) {
+				end = next.getWindowEnd();
+			}
+		}
+		return Math.addExact(total, micros(start, end));
+	}
+
+	/**
+	 * 使用事实的原派工和原员工主键，旧输入缺主键时仍按可证明的业务范围计算。
+	 */
+	static List<String> resourceKey(Fact fact) {
+		if (Set.of("LABOR", "SETUP_LABOR").contains(fact.getKind())) {
+			return blank(fact.getWorkerId()) ? List.of("WORKER_CODE", fact.getWorkerCode())
+					: List.of("WORKER_ID", fact.getWorkerId());
+		}
+		List<String> arrange = blank(fact.getArrangeId())
+				? List.of("ARRANGE_CODES", fact.getTaskCode(), value(fact.getProduceTaskCode()), fact.getArrangeCode())
+				: List.of("ARRANGE_ID", fact.getArrangeId());
+		if (!fact.getKind().startsWith("WORKPIECE")) {
+			return arrange;
+		}
+		List<String> piece = new ArrayList<>(arrange);
+		piece.add(fact.getIdentifierType());
+		piece.add(fact.getIdentifier());
+		return piece;
 	}
 }

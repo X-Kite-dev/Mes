@@ -1,50 +1,49 @@
 package com.kitex.mom.mes.controller;
 
-
-import cn.hutool.core.util.StrUtil;
-import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
-import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.kitex.common.core.util.R;
-import com.kitex.common.query.utils.QueryGenerator;
 import com.kitex.mom.mes.dto.GanttResultDTO;
+import com.kitex.mom.mes.dto.MesProduceTaskLocationQuery;
 import com.kitex.mom.mes.dto.RouteProcessDTO;
 import com.kitex.mom.mes.entity.MesProduceTaskEntity;
 import com.kitex.mom.mes.service.MesProduceTaskService;
+import com.kitex.mom.mes.service.impl.MesProduceTaskLookup;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.ModelAttribute;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
-import java.util.Map;
-import java.util.stream.Collectors;
 
-/**
- * 排产发布
- *
- * @author kitex
- * @since 2025-05-06
- */
-@Tag(description = "mesProduceTask", name = "排产发布")
+/** 工序任务查询、原工单下钻及排产视图。 */
+@Tag(description = "mesProduceTask", name = "工序任务")
 @RestController
 @RequestMapping("/mesProduceTask")
 @RequiredArgsConstructor
 public class MesProduceTaskController {
 
     private final MesProduceTaskService service;
+    private final MesProduceTaskLookup lookup;
 
-
-    @Operation(summary = "排产发布分页", description = "排产发布分页")
+    /**
+     * 按提交的筛选分页。原单链接额外核定实际组织和精确身份。
+     *
+     * @param pageParam 分页参数
+     * @param query 普通筛选条件
+     * @param location 可空的精确定位参数
+     * @return 普通分页或带原单回执的分页
+     */
+    @Operation(summary = "工序任务分页")
     @GetMapping("/page")
     @PreAuthorize("@pms.hasPermission('mesProduceTask:show')")
-    public R<IPage<MesProduceTaskEntity>> page(Page<MesProduceTaskEntity> pageParam, MesProduceTaskEntity query) {
-        QueryWrapper<MesProduceTaskEntity> autoQueryWrapper = QueryGenerator.initQueryWrapper(query);
-        autoQueryWrapper.lambda().orderByDesc(MesProduceTaskEntity::getCreateTime);
-        return R.ok(service.page(pageParam, autoQueryWrapper));
+    public R<?> page(Page<MesProduceTaskEntity> pageParam, MesProduceTaskEntity query,
+                     @ModelAttribute MesProduceTaskLocationQuery location) {
+        return R.ok(lookup.page(pageParam, query, location));
     }
 
     @Operation(summary = "排产发布列表", description = "排产发布列表")
@@ -54,35 +53,38 @@ public class MesProduceTaskController {
         return R.ok(service.queryList(query));
     }
 
-    @Operation(summary = "排产发布列表", description = "排产发布列表")
+    /** 生产工单详情读取已授权原单的工序及其实际数量进度。 */
+    @Operation(summary = "查询原生产工单的工序进度")
     @GetMapping("/processList")
-    public R<List<RouteProcessDTO>> queryProcessList(String taskCode) {
-        return R.ok(service.queryProcessList(taskCode));
+    @PreAuthorize("@pms.hasPermission('mesTask:show','mesProduceTask:show')")
+    public R<List<RouteProcessDTO>> queryProcessList(@RequestParam("taskCode") String taskCode,
+                                                       @RequestParam(required = false) String taskId,
+                                                       @RequestParam(required = false) String sourceTenant,
+                                                       @RequestParam(required = false) String sourceFactory) {
+        return R.ok(service.queryProcessList(taskCode, taskId, sourceTenant, sourceFactory));
     }
 
 
-    @Operation(summary = "查询数量", description = "查询数量")
+    /**
+     * 按相同筛选统计各状态数量。定位模式下返回服务端实际核定的原单身份。
+     *
+     * @param query 普通筛选条件，当前状态页签不参与分组前的过滤
+     * @param location 可空的精确定位参数
+     * @return 各状态的条数，定位时附回执
+     */
+    @Operation(summary = "按筛选统计工序任务状态数量")
     @GetMapping("/getCount")
     @PreAuthorize("@pms.hasPermission('mesProduceTask:show')")
-    public R<Map<String, Long>> getCount(MesProduceTaskEntity query) {
-        QueryWrapper<MesProduceTaskEntity> autoQueryWrapper = new QueryWrapper<>();
-        autoQueryWrapper.lambda()
-                .like(StrUtil.isNotBlank(query.getCode()), MesProduceTaskEntity::getCode, query.getCode())
-                .like(StrUtil.isNotBlank(query.getMatCode()), MesProduceTaskEntity::getMatCode, query.getMatCode())
-                .like(StrUtil.isNotBlank(query.getMatName()), MesProduceTaskEntity::getMatName, query.getMatName())
-                .like(StrUtil.isNotBlank(query.getTaskCode()), MesProduceTaskEntity::getTaskCode, query.getTaskCode())
-                .eq(StrUtil.isNotBlank(query.getReportType()), MesProduceTaskEntity::getReportType, query.getReportType())
-                .orderByDesc(MesProduceTaskEntity::getCreateTime);
-        return R.ok(service.list(autoQueryWrapper)
-                .stream()
-                .collect(Collectors.groupingBy(MesProduceTaskEntity::getStatus, Collectors.counting())));
+    public R<?> getCount(MesProduceTaskEntity query, @ModelAttribute MesProduceTaskLocationQuery location) {
+        return R.ok(lookup.counts(query, location));
     }
 
-    @Operation(summary = "查询详情", description = "查询详情")
+    /** 从有权限的实际工厂按原主键查询，供 PDA 等原详情入口使用。 */
+    @Operation(summary = "按原主键查询工序任务详情")
     @GetMapping("/findById")
     @PreAuthorize("@pms.hasPermission('mesProduceTask:show')")
-    public R<MesProduceTaskEntity> findById(Long id) {
-        return R.ok(service.getById(id));
+    public R<MesProduceTaskEntity> findById(@RequestParam Long id) {
+        return R.ok(lookup.detail(id));
     }
 
     @Operation(summary = "排产发布甘特图", description = "排产发布甘特图")

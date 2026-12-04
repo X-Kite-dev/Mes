@@ -19,6 +19,13 @@ public interface MesTerminalExecutionService extends IService<MesTerminalExecuti
     MesMobileExecutionDTO.Receipt command(MesMobileExecutionDTO.Command command);
 
     /**
+     * 由原操作人恢复已冻结的正轮工装完工，失败事务保留原未知账。
+     * @param command 原完整九字段命令
+     * @return 原号的正式完工回执
+     */
+    MesMobileExecutionDTO.Receipt recoverFinish(MesMobileExecutionDTO.Command command);
+
+    /**
      * 只读查询当前实名拥有的原回执；不存在不证明原号未投递。
      */
     MesMobileExecutionDTO.Receipt receipt(String requestId);

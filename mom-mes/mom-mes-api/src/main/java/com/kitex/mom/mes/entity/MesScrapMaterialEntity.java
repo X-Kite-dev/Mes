@@ -4,8 +4,10 @@ import com.baomidou.mybatisplus.annotation.FieldFill;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableName;
 import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 import com.kitex.common.core.entity.BaseEntity;
 import com.kitex.common.core.util.TenantTable;
+import com.kitex.mom.mes.serialization.MesNativeQuantitySerializer;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
@@ -49,9 +51,10 @@ public class MesScrapMaterialEntity extends BaseEntity<MesScrapMaterialEntity> {
     private String matName;
 
     /**
-     * 数量
+     * 报废单原量，按单据单位计。以文本返回，避免浏览器截断小数。
      */
     @Schema(description = "数量")
+    @JsonSerialize(using = MesNativeQuantitySerializer.class)
     private BigDecimal quantity;
 
     /**

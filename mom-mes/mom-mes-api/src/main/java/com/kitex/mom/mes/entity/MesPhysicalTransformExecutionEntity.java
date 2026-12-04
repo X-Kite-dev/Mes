@@ -39,6 +39,13 @@ public class MesPhysicalTransformExecutionEntity extends BaseEntity<MesPhysicalT
     private String outputUnit;
     private BigDecimal inputQuantity;
     private BigDecimal goodQuantity;
+
+    /**
+     * 本次真实隔离的 NG 输出总量，按冻结输出单位。未涉及 NG 时不向旧库写此列。
+     */
+    @TableField(select = false, insertStrategy = FieldStrategy.NOT_NULL)
+    @Schema(description = "实物转换初始隔离不良量，使用本单输出单位")
+    private BigDecimal ngQuantity;
     private BigDecimal scrapQuantity;
     private String calculationSnapshot;
     private String calculationFingerprint;

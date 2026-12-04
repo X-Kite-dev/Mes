@@ -42,6 +42,10 @@ public class MesAndonExceptionTypeEntity extends BaseEntity<MesAndonExceptionTyp
     @Schema(description = "工作台展示")
     private String benchShow;
 
+    /** 本工厂对此异常类型的故障分类采集规则。旧行未配置时为空。 */
+    @Schema(description = "故障分类采集：NONE 不采集，OPTIONAL 可选，REQUIRED 必选")
+    private String faultClassMode;
+
     /**
      * 备注
      */

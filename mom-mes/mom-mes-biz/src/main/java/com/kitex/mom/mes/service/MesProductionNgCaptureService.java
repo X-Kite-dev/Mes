@@ -27,6 +27,16 @@ public interface MesProductionNgCaptureService extends IService<MesProductionNgC
     MesProductionNgCaptureDTO.Preparation prepare(String arrangeCode, boolean mobile);
 
     /**
+     * 按原申报通道和本人派工解析实扫件，仅读实际可选接续签收及阻断原因。
+     *
+     * @param arrangeCode 原实际派工号
+     * @param identifier 操作员实扫标识
+     * @param mobile 控制器固定的移动通道标记
+     * @return 只读预检及当前可用原签收，实际过账需重新加锁校验
+     */
+    MesProductionNgCaptureDTO.LocalReceiptPreparation localReceipt(String arrangeCode, String identifier, boolean mobile);
+
+    /**
      * 仅原实名操作人读取永久结果，不受当前派工开完工状态影响。
      */
     MesProductionNgCaptureDTO.Receipt receipt(String requestId);

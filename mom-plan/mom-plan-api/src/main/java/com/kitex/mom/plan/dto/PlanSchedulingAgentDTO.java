@@ -1,6 +1,7 @@
 package com.kitex.mom.plan.dto;
 
 import com.kitex.mom.plan.entity.PlnApsA3ApprovalEntity;
+import com.kitex.mom.plan.vo.PlnToolingWindowReview;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 import lombok.experimental.Accessors;
@@ -283,6 +284,9 @@ public final class PlanSchedulingAgentDTO {
         private List<ResourceHotspot> resourceHotspots;
         @Schema(description = "资源日热点是否因数量限制被截断")
         private Boolean resourceHotspotTruncated;
+        /** 排产时已分配工装的预警和待核项，供工作台及排产 Agent 对照候选。 */
+        @Schema(description = "工装寿命风险及对应原工序")
+        private PlnToolingWindowReview.Summary toolingLife;
     }
 
     @Data

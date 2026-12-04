@@ -175,6 +175,7 @@ public class PlnApsLocalExecutionServiceImpl implements PlnApsLocalExecutionServ
         List<PlnApsLocalExecutionDTO.OperationEvidence> operations = new ArrayList<>();
         int matched = 0, started = 0, finished = 0;
         boolean scheduleMatched = complete, scheduleTimesComplete = true, actualTimesComplete = true;
+        boolean hasEffectiveProduction = false;
         for (var line : lines) {
             var row = new PlnApsLocalExecutionDTO.OperationEvidence().setRouteNodeCode(line.getRouteNodeCode())
                     .setProcessCode(line.getProcessCode()).setProcessName(line.getProcessName())
@@ -195,6 +196,9 @@ public class PlnApsLocalExecutionServiceImpl implements PlnApsLocalExecutionServ
                 if (start != null) started++;
                 if (end != null && start != null && !end.isBefore(start)) finished++;
                 else if (end != null) { addGap(row, "实际开完工时间不完整或倒置"); actualTimesComplete = false; }
+                // 委外原签收后的实绩可证明已进入执行。开工、完工和时间偏差仍使用实际时刻。
+                var completed = state.getCompleteQuantity();
+                hasEffectiveProduction |= "PRODUCT".equals(state.getStatus()) && completed != null && completed.signum() > 0;
                 LocalDateTime expectedStart = null, expectedEnd = null;
                 try {
                     expectedStart = time(line.getProposedStartTime(), null);
@@ -208,7 +212,8 @@ public class PlnApsLocalExecutionServiceImpl implements PlnApsLocalExecutionServ
                 scheduleMatched &= Boolean.TRUE.equals(same);
                 row.setCurrentStartTime(iso(state.getPlannedStartTime())).setCurrentEndTime(iso(state.getPlannedEndTime()))
                         .setScheduleMatched(same).setProduceTaskCode(state.getProduceTaskCode()).setMesStatus(state.getStatus())
-                        .setActualStartTime(iso(start)).setActualFinishTime(iso(end)).setCompleteQuantity(state.getCompleteQuantity() == null ? null : state.getCompleteQuantity().toPlainString())
+                        .setActualStartTime(iso(start)).setActualFinishTime(iso(end))
+                        .setCompleteQuantity(completed == null ? null : completed.toPlainString())
                         .setMovable(state.getMovable()).setBlockedReason(state.getBlockedReason())
                         .setStartDeviationMinutes(minutes(expectedStart, start)).setFinishDeviationMinutes(minutes(expectedEnd, end));
             }
@@ -216,7 +221,16 @@ public class PlnApsLocalExecutionServiceImpl implements PlnApsLocalExecutionServ
         }
         if (!complete || !actualTimesComplete) gaps.add("存在工序映射或实际时间证据缺口，不能判断全计划已完成");
         if (!scheduleTimesComplete) gaps.add("候选或MES当前计划时刻不完整，计划时刻一致性待核对");
-        String progress = !complete || !actualTimesComplete ? "DATA_GAP" : finished == lines.size() ? "FINISHED" : started > 0 ? "EXECUTING" : "NOT_STARTED";
+        String progress;
+        if (!complete || !actualTimesComplete) {
+            progress = "DATA_GAP";
+        } else if (finished == lines.size()) {
+            progress = "FINISHED";
+        } else if (started > 0 || hasEffectiveProduction) {
+            progress = "EXECUTING";
+        } else {
+            progress = "NOT_STARTED";
+        }
         String schedule = "ROLLED_BACK".equals(candidate.getStatus()) ? "ROLLED_BACK"
                 : !"PUBLISHED".equals(candidate.getStatus()) ? "NOT_PUBLISHED" : !complete || !scheduleTimesComplete ? "UNKNOWN"
                 : scheduleMatched ? "MATCHED" : "DRIFTED";

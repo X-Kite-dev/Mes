@@ -8,6 +8,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.data.orgFilter.FactoryContextHolder;
+import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.service.MomUser;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.wms.dto.WmsQualityActionExecuteCommand;
@@ -45,6 +46,7 @@ public class WmsQualityStatusServiceImpl
             "HOLD", "RELEASE", "CONCESSION", "REWORK", "SCRAP", "RETURN");
     private static final Set<String> TERMINAL_PHYSICAL_ACTIONS = Set.of("SCRAP", "RETURN");
     private static final Set<String> ACTIVE_HOLD_STATUS = Set.of("HOLD", "REWORK");
+	private static final Set<String> RETURN_CAPTURE_ACTIONS = Set.of("HOLD", "RELEASE", "CONCESSION");
 
     private final WmsLiveStockMapper liveStockMapper;
     private final WmsMaterialReservationService reservationService;
@@ -299,6 +301,7 @@ public class WmsQualityStatusServiceImpl
 			updateById(operation);
 			return result(operation);
 		}
+		boolean captureReturnStock = beginQualityReturnCapture(operation, special);
 		BigDecimal remaining = operation.getRequestedQuantity();
 		List<Long> affectedIds = new ArrayList<>();
 		List<Long> remainderIds = new ArrayList<>();
@@ -385,7 +388,31 @@ public class WmsQualityStatusServiceImpl
 						&& Objects.equals(persisted.getSplitLineageJson(), operation.getSplitLineageJson())
 						&& Objects.equals(persisted.getSplitRecordedAt(), operation.getSplitRecordedAt()),
 				"质量库存拆分去向未完整保存，已回滚");
+		if (captureReturnStock) {
+			require(baseMapper.finishQualityReturnCapture(persisted.getId(), persisted.getTenantId(),
+					persisted.getFactoryCode()), "质量库存实物取证未完整过账，已回滚");
+		}
 		return result(persisted);
+	}
+
+	/**
+	 * 普通质量动作实际要过账时才启用库存取证。库存余量出生、父行处置和最终操作账共用同一事务。
+	 * 旧库继续执行原操作。专用退回和实物处置沿各自库存凭证，失败时由事务统一回滚取证。
+	 */
+	private boolean beginQualityReturnCapture(WmsQualityStatusOperationEntity operation, boolean special) {
+		if (special || !RETURN_CAPTURE_ACTIONS.contains(operation.getAction())
+				|| !baseMapper.qualityReturnCaptureInstalled()) {
+			return false;
+		}
+		var tenant = TenantContextHolder.getTenantId();
+		require(tenant != null && tenant > 0 && Objects.equals(tenant, operation.getTenantId())
+				&& Objects.equals(FactoryContextHolder.getFactoryCode(), operation.getFactoryCode())
+				&& !Boolean.TRUE.equals(TenantContextHolder.getTenantSkip())
+				&& !Boolean.TRUE.equals(FactoryContextHolder.getFactorySkip()), "质量库存取证必须在原操作租户和工厂办理");
+		require(baseMapper.qualityReturnCaptureReady(), "质量库存取证保护尚未就绪");
+		require(baseMapper.beginQualityReturnCapture(operation.getId(), tenant, operation.getFactoryCode()),
+				"未能建立本次质量库存取证，已回滚");
+		return true;
 	}
 
 	private List<WmsLiveStockEntity> findAvailableStocks(WmsQualityStatusOperationEntity operation) {

@@ -1,5 +1,9 @@
 package com.kitex.mom.iot.agent.dto;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationContext;
+import com.fasterxml.jackson.databind.JsonDeserializer;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -8,8 +12,10 @@ import jakarta.validation.constraints.Size;
 import lombok.Data;
 import lombok.experimental.Accessors;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -38,7 +44,24 @@ public final class IotProcessDeviationDTO {
         @Size(max = 100)
         private String parameterIdentifier;
         /** 仅在原业务处置完成后的效果观察使用；仍须由 MES 实际 RUN 生产段限定。 */
+        @JsonDeserialize(using = ObservationStartReader.class)
         private LocalDateTime observationStartTime;
+    }
+
+    /** 保留调用方的观察起点精度，兼容独立 AI 服务的 ISO 时间和原业务的本地日期时间。 */
+    public static class ObservationStartReader extends JsonDeserializer<LocalDateTime> {
+        @Override
+        public LocalDateTime deserialize(JsonParser parser, DeserializationContext context) throws IOException {
+            String value = parser.getValueAsString();
+            if (value != null) {
+                try {
+                    return LocalDateTime.parse(value.replace(' ', 'T'));
+                } catch (DateTimeParseException invalid) {
+                    throw context.weirdStringException(value, LocalDateTime.class, "复测开始时间格式无效");
+                }
+            }
+            return (LocalDateTime) context.handleUnexpectedToken(LocalDateTime.class, parser);
+        }
     }
 
     @Data

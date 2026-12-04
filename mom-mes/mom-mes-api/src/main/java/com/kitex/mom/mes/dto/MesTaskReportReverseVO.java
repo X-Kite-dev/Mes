@@ -10,7 +10,7 @@ import java.math.BigDecimal;
  * 报工冲销命令。
  */
 @Data
-@JsonIgnoreProperties(value = {"reverseRequestBusinessId", "evidenceFingerprint"}, allowGetters = true)
+@JsonIgnoreProperties(value = {"reverseRequestBusinessId", "evidenceFingerprint", "observedIdentifier"}, allowGetters = true)
 @Schema(description = "报工冲销命令")
 public class MesTaskReportReverseVO {
 
@@ -31,4 +31,8 @@ public class MesTaskReportReverseVO {
 
     @Schema(hidden = true)
     private String evidenceFingerprint;
+
+    /** 异人审批事务中实际核对的逐件返工原件规范码。 */
+    @Schema(hidden = true)
+    private String observedIdentifier;
 }

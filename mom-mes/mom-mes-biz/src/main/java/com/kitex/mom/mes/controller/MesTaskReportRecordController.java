@@ -8,6 +8,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.kitex.common.core.util.R;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.query.utils.QueryGenerator;
+import com.kitex.common.security.component.PermissionService;
 import com.kitex.mom.mes.entity.MesTaskReportEntity;
 import com.kitex.mom.mes.entity.MesTaskReportRecordEntity;
 import com.kitex.mom.mes.enums.ReportRecordTypeEnum;
@@ -42,6 +43,7 @@ public class MesTaskReportRecordController {
     private final MesTaskReportRecordService service;
     private final MesTaskReportService reportService;
     private final MesActualFactoryAccessService factoryAccess;
+    private final PermissionService permissions;
 
     @Operation(summary = "生产报工-操作明细", description = "生产报工-操作明细")
     @GetMapping("/queryRecord")
@@ -65,6 +67,11 @@ public class MesTaskReportRecordController {
                 .orderByDesc(MesTaskReportRecordEntity::getReportTime);
         IPage<MesTaskReportRecordEntity> page = service.page(pageParam, autoQueryWrapper);
         enrichCurrentReportState(page.getRecords(), factory);
+        if (permissions.hasPermission("mesTaskArrange:show") && permissions.hasPermission("mesTaskReport:show")
+                && permissions.hasPermission("mesInspectionGenRecord:show")
+                && permissions.hasPermission("procedureTask:show")) {
+            service.fillOriginalDispatchIds(page.getRecords(), TenantContextHolder.getTenantId(), factory);
+        }
         return R.ok(page);
     }
 

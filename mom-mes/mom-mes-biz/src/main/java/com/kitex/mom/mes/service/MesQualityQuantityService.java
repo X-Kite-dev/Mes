@@ -15,6 +15,9 @@ public interface MesQualityQuantityService {
     /** 报工、完工在原生产事务内同步待判产出，只消费执行判定；无需逐次读取全工序历史数量。 */
     MesQualityGateDecision reconcileForExecution(String produceTaskCode, MesQualityGateDecision decision);
 
+	/** 组合报工的质量判退与同批产出同事务记账，PLAN 由现有后台通知。 */
+	MesQualityGateDecision reconcileForCombinedReport(String produceTaskCode, MesQualityGateDecision decision);
+
     /** 按已登记的独立复检任务核累计处置量，业务回执只汇总该工序需复检的产出。 */
     MesQualityGateDecision reconcileRework(
             String produceTaskCode,

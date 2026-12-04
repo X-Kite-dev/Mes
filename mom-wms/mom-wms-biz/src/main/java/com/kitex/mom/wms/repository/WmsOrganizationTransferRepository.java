@@ -91,6 +91,20 @@ public class WmsOrganizationTransferRepository {
 				BeanPropertyRowMapper.newInstance(WmsOrganizationTransferBill.class)));
 	}
 
+	/** 旧库的协同调拨详情仍可用，分侧实物核验单独探测。 */
+	public boolean stockEvidenceInstalled() {
+		return Boolean.TRUE.equals(db.queryForObject("""
+				SELECT to_regprocedure('mom_wms.read_org_transfer_local_effects_474(bigint,text,text,bigint,bigint)') IS NOT NULL
+				""", Boolean.class));
+	}
+
+	/** 在实际参加调拨的本侧读取该原单实物账；不按原转换根过滤其他已证实的本侧行。 */
+	public String stockEvidence(Scope scope, Long billId) {
+		return db.queryForObject("""
+				SELECT mom_wms.read_org_transfer_local_effects_474(?, ?, ?, ?, NULL::bigint)::text
+				""", String.class, scope.tenant(), scope.factory(), scope.warehouse(), billId);
+	}
+
 	public Page page(Scope scope, String state, String billNo, int offset, int size) {
 		String filter = " WHERE " + SIDE + " AND (:state='' OR state=:state) AND bill_no LIKE :billNo";
 		var params = params(scope).addValue("state", state).addValue("billNo", "%" + billNo + "%").addValue("size",
@@ -167,13 +181,21 @@ public class WmsOrganizationTransferRepository {
 				row.stockId(), row.flowId(), row.quantity(), row.time());
 	}
 
-	public List<Effect> effects(Long tenant, Long billId, int offset, int size) {
+	/** 实物流水按已授权本侧仓过滤后分页，另一侧记录不影响本侧页数。 */
+	public List<Effect> effects(Scope scope, Long billId, int offset, int size) {
 		return db.query(
-				"SELECT * FROM mom_wms.wms_org_transfer_effect WHERE tenant_id=? AND bill_id=? ORDER BY time DESC,id DESC LIMIT ? OFFSET ?",
+				"""
+				SELECT line_id, factory_code, warehouse_code, action, stock_id, flow_id, quantity, time
+				FROM mom_wms.wms_org_transfer_effect
+				WHERE tenant_id = ? AND factory_code = ? AND warehouse_code = ? AND bill_id = ?
+				ORDER BY time DESC, id DESC
+				LIMIT ? OFFSET ?
+				""",
 				(row, i) -> new Effect(row.getLong("line_id"), row.getString("factory_code"),
 						row.getString("warehouse_code"), row.getString("action"),
 						row.getLong("stock_id"), row.getLong("flow_id"), row.getBigDecimal("quantity"),
-						row.getTimestamp("time").toLocalDateTime()), tenant, billId, size, offset);
+						row.getTimestamp("time").toLocalDateTime()), scope.tenant(), scope.factory(), scope.warehouse(),
+				billId, size, offset);
 	}
 
 	public List<Operation> history(Long tenant, Long billId, int offset, int size) {

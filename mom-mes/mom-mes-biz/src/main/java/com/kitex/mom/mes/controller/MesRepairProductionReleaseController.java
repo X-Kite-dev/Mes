@@ -40,7 +40,7 @@ public class MesRepairProductionReleaseController {
     }
 
     /**
-     * 按真实维修任务返回最多30条停工派工的只读复产门禁证据。
+     * 按真实维修任务返回最多 30 条停工派工的复产门禁、实际开工及适用的 PLAN 收件证据。
      */
     @Inner
     @PostMapping("/agent-evidence")

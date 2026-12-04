@@ -60,13 +60,42 @@ public record MesWarehouseStockOutReceiptDTO(
 			/** 原库存绑定的需求物料编码；允许按原来源为空。 */
 			String requirementMaterialCode,
 			/** 本次选定的原库存主键；为空沿旧候选分配规则。 */
-			Long stockId) {
+			Long stockId,
+			/** 实物转换放行来源；仅正式定向投料入口传入其有效质量回执。 */
+			Long transformReleaseReceiptId,
+			/** 装配来源，仅可使用本事务已登记给实际派工的原件。 */
+			AssemblySource assemblySource) {
+
+		/** 兼容正式转换放行原料的精确来源。 */
+		public Lineage(String reservationNo, String requirementMaterialCode, Long stockId, Long transformReleaseReceiptId) {
+			this(reservationNo, requirementMaterialCode, stockId, transformReleaseReceiptId, null);
+		}
+
+		/** 兼容已有选定库存的正式出库。 */
+		public Lineage(String reservationNo, String requirementMaterialCode, Long stockId) {
+			this(reservationNo, requirementMaterialCode, stockId, null);
+		}
 
 		/**
 		 * 兼容旧调用，仅保留原谱系过滤，不指定库存主键。
 		 */
 		public Lineage(String reservationNo, String requirementMaterialCode) {
-			this(reservationNo, requirementMaterialCode, null);
+			this(reservationNo, requirementMaterialCode, null, null);
+		}
+	}
+
+	/** 装配原件须以原末序报工或独立放行回执之一证明资格。扣库前核同事务目标派工。 */
+	public record AssemblySource(
+			/** 子工单的实际合格报工主键，回用件为空。 */
+			Long sourceReportId,
+			/** 车间实际接收并将安装此件的派工ID。 */
+			long targetArrangeId,
+			/** 返工旧件的独立放行回执主键，子总成为空。 */
+			Long recoveredReleaseReceiptId) {
+
+		/** 以原末序合格报工证明子总成整件来源。 */
+		public AssemblySource(long sourceReportId, long targetArrangeId) {
+			this(sourceReportId, targetArrangeId, null);
 		}
 	}
 

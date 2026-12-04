@@ -63,7 +63,10 @@ public class QmsInspectionPurchaseTaskEntity extends BaseEntity<QmsInspectionPur
     @Schema(description = "批次")
     private String batchNo;
 
-    @Schema(description = "数量")
+	/**
+	 * 采购来料数量；委外实收任务记录抽样总体，实收量和单位沿原流水单独回读。
+	 */
+	@Schema(description = "采购来料数量；正式委外实收时为抽样总体的样本单位数")
     private Integer num = 0;
 
     @Schema(description = "取样数")
@@ -155,4 +158,11 @@ public class QmsInspectionPurchaseTaskEntity extends BaseEntity<QmsInspectionPur
     @Schema(description = "工厂编码 - 数据所属的工厂编码")
     @TableField(fill = FieldFill.INSERT)
     private String factoryCode;
+
+	/**
+	 * 正式委外实收为 WMS_OUTSOURCE_OUTPUT，由原流水绑定回读；普通来料为空。
+	 */
+	@Schema(description = "专用质检来源类型，正式委外实收为 WMS_OUTSOURCE_OUTPUT")
+	@TableField(exist = false)
+	private String sourceType;
 }

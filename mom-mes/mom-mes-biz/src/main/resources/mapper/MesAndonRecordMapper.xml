@@ -17,6 +17,7 @@
         t1.LEVEL,
         t1.fault_code,
         t1.fault_name,
+        t1.fault_class_mode,
         t1.state,
         t1.create_by_name,
         t1.create_time,
@@ -39,6 +40,12 @@
         WHERE t2.del_flag = '0' AND t1.factory_code = #{factoryCode}
         <if test="query.typeName != null and query.typeName != '' ">
             AND t1.type_name LIKE CONCAT('%',#{query.typeName},'%')
+        </if>
+        <if test="query.typeCode != null and query.typeCode != ''">
+            AND t1.type_code = #{query.typeCode}
+        </if>
+        <if test="query.workshopCode != null and query.workshopCode != ''">
+            AND t1.workshop_code = #{query.workshopCode}
         </if>
         <if test="query.code != null and query.code != '' ">
             AND t1.code LIKE CONCAT('%',#{query.code},'%')

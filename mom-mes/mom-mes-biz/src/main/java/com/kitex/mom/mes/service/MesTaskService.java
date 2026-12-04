@@ -42,11 +42,23 @@ public interface MesTaskService extends IService<MesTaskEntity> {
 
     String addRework(MesTaskReceiveDTO receive);
 
+	/**
+	 * 在当前授权工厂将已判退、已复核的批返工原件绑定到一张正式 MES 返工工单草稿。
+	 * 同一已提交的原请求重试时返回同一工单，任何原件或冻结工程校验失败时整单回滚。
+	 *
+	 * @param command QMS 已提交的原检验任务、申请及建单动作身份
+	 * @return 已保存并登记原件的 MES 工单编码
+	 */
+	String addBatchReworkDraft(MesBatchReworkDraftDTO.Command command);
+
     Long notifyReworkCompletion(Long taskId, String produceTaskCode, BigDecimal completedQuantity);
 
     Long retryReworkCallback(Long taskId);
 
     void syncReworkInspection(MesReworkInspectionResultDTO result);
+
+    /** 在同一事务内核实本轮独立复检原件、归集实际数量并保存可重放回执。 */
+    boolean syncPieceReworkEpochResult(MesPieceReworkEpochResultDTO result);
 
     void recordQualityDisposition(MesQualityDispositionDTO command);
 
@@ -87,6 +99,22 @@ public interface MesTaskService extends IService<MesTaskEntity> {
      * @param id 当前租户实际工厂内的准确工单ID
      */
     void issue(Long id);
+
+	/**
+	 * 读取实际工厂内的批返工下达条件或指定原动作的正式下达回执。
+	 * @param id 当前租户实际工厂的返工工单主键
+	 * @param actionId 下达的原动作 UUID，空值读取该工单当前状态
+	 * @return 当前状态或原回执，普通工单及不存在的原动作返回空
+	 */
+	MesBatchReworkIssueDTO.View readBatchIssue(Long id, String actionId);
+
+	/**
+	 * 核对本轮实物交接和独立批准方案后下达批返工，生成真实待派工工序。
+	 * @param id 当前租户实际工厂的返工工单主键
+	 * @param command 本次下达动作及页面所见的实物接收和批准方案
+	 * @return 实际下达回执，重复提交同一原动作返回首次回执
+	 */
+	MesBatchReworkIssueDTO.View issueBatch(Long id, MesBatchReworkIssueDTO.Command command);
 
     /**
      * 仅作废无执行、资源、材料或上游分配事实的正式独立手工CREATE草稿。

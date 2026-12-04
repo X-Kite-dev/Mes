@@ -24,7 +24,7 @@ import static com.kitex.mom.mes.service.impl.MesPhysicalTransformCodec.require;
 
 /**
  * 实物转换的同范围完整来源读取和数学预检，全部事务只读。
- * 本组件不持久化业务实体，不是IService CRUD服务；永久转换执行服务在后续独立建设。
+ * 正式执行在其事务中重读本组件的来源规则；观察本身不占用实物。
  */
 @Service
 @RequiredArgsConstructor
@@ -36,6 +36,7 @@ public class MesPhysicalTransformSourceService {
     private final MesTaskArrangeMapper arranges;
     private final MesWipTransferMapper transfers;
     private final MesTerminalExecutionCommandMapper terminalCommands;
+    private final MesPhysicalTransformQualitySource quality;
     private final MesPhysicalTransformCodec codec;
     private final MesPhysicalTransformPlanner planner;
 
@@ -78,7 +79,7 @@ public class MesPhysicalTransformSourceService {
                         && sourceView.getFactoryCode().equals(plan.getExpectedFactoryCode())
                         && sourceView.getActorUserId().equals(plan.getExpectedActorUserId()),
                 "观察后的实名或组织已改变，不能用新请求头套用原转换来源");
-        var policy = codec.policy(plan.getPolicyDraft());
+        var policy = codec.previewPolicy(plan.getPolicyDraft());
         var calculation = planner.calculate(plan, policy, sourceView.getSources());
         Map<String, Object> evidence = new TreeMap<>();
         evidence.put("sourceView", sourceView);
@@ -86,11 +87,13 @@ public class MesPhysicalTransformSourceService {
         evidence.put("policy", policy);
         evidence.put("calculation", calculation);
         var result = new MesPhysicalTransformDTO.Preview();
-        result.setVersion(MesPhysicalTransformCodec.PREVIEW_VERSION);
+		String version = MesPhysicalTransformCodec.POLICY_VERSION_V2.equals(policy.getVersion())
+				? MesPhysicalTransformCodec.PREVIEW_VERSION_V2 : MesPhysicalTransformCodec.PREVIEW_VERSION;
+		result.setVersion(version);
         result.setSourceView(sourceView);
         result.setCalculation(calculation);
         result.setPreviewSnapshot(codec.snapshot(evidence));
-        result.setFingerprint(codec.fingerprint(MesPhysicalTransformCodec.PREVIEW_VERSION, result.getPreviewSnapshot()));
+        result.setFingerprint(codec.fingerprint(version, result.getPreviewSnapshot()));
         result.setExecutionAvailable(Boolean.FALSE);
         result.setMessage("仅完整来源观察与精确数学预检；未登记转换、生成实物或写库存。真实冻结工艺、位置余额、身份冲突及下游谱系尚须执行事务独立验证，预检SHA不是生产许可。");
         return result;
@@ -111,7 +114,14 @@ public class MesPhysicalTransformSourceService {
         check(blocked, stock.getNum() != null && stock.getNum().signum() > 0, "实际来源量为空、零或负数");
         check(blocked, "0".equals(stock.getStatus()), "来源库存已锁定或可用状态未确认");
         check(blocked, stock.getQualityCaseId() == null, "来源存在独立实物质量案件");
-        check(blocked, Set.of("RELEASED", "NOT_REQUIRED").contains(Objects.toString(stock.getInspectionStatus(), "")), "来源质量未放行或历史状态未明确");
+        if (!Set.of("RELEASED", "NOT_REQUIRED").contains(Objects.toString(stock.getInspectionStatus(), ""))) {
+            blocked.add("来源质量未放行或历史状态未明确");
+        } else if (report != null && "EFFECTIVE".equals(report.getStatus()) && stock.getQualityCaseId() == null) {
+            String problem = quality.blockedReason(stock, report);
+            if (problem != null) {
+                blocked.add(problem);
+            }
+        }
         check(blocked, blank(stock.getJudgeStatus()), "来源在退料/审批处置中");
         check(blocked, stock.getMatValidEndDate() == null || !stock.getMatValidEndDate().isBefore(LocalDate.now()), "来源已过有效期");
         check(blocked, !blank(stock.getMatCode()) && !blank(stock.getMatUnit()), "来源物料或单位未明确");

@@ -40,7 +40,7 @@ public class MesProductionFeedAllocationPlanner {
                      List<ProcessProcedureDTO.ProcessProcedureMatDTO> requirements, String bomSnapshot,
                      List<MesWarehouseFeedEntity> lockedFeeds,
                      Function<String, MdmMaterialMeasureDTO> materialReader) {
-		return planInternal(scope, requestedOutputs, requirements, bomSnapshot, lockedFeeds, materialReader, null);
+		return planInternal(scope, requestedOutputs, requirements, bomSnapshot, lockedFeeds, materialReader, null, Set.of());
 	}
 
 	/** 显式份额是本次精确耗量，不是自动分配优先顺序或可忽略的余额上限。 */
@@ -50,13 +50,29 @@ public class MesProductionFeedAllocationPlanner {
 							 Function<String, MdmMaterialMeasureDTO> materialReader, Map<Long, BigDecimal> selected) {
 		require(selected != null && !selected.isEmpty() && selected.size() <= 100,
 				"本件用料须明确1至100份实际投料来源");
-		return planInternal(scope, requestedOutputs, requirements, bomSnapshot, lockedFeeds, materialReader, selected);
+		return planInternal(scope, requestedOutputs, requirements, bomSnapshot, lockedFeeds, materialReader, selected,
+				Set.of());
 	}
 
-	private Plan planInternal(Scope scope, List<OutputDemand> requestedOutputs,
+	/**
+     * 为装配总成分配已安装的整件投料，然后才用普通来源补足本工序的其他真实需求。
+     * 调用方已在报工事务中冻结当前槽位，并排除其他总成持有的来源。
+     */
+    public Plan planWithAssembly(Scope scope, List<OutputDemand> requestedOutputs,
+                                List<ProcessProcedureDTO.ProcessProcedureMatDTO> requirements, String bomSnapshot,
+                                List<MesWarehouseFeedEntity> lockedFeeds,
+                                Function<String, MdmMaterialMeasureDTO> materialReader, Set<Long> installedFeeds) {
+        require(installedFeeds != null && !installedFeeds.isEmpty() && installedFeeds.size() <= 50,
+                "本件已安装的组件投料须为1至50条");
+        return planInternal(scope, requestedOutputs, requirements, bomSnapshot, lockedFeeds, materialReader,
+                null, installedFeeds);
+    }
+
+    private Plan planInternal(Scope scope, List<OutputDemand> requestedOutputs,
 							  List<ProcessProcedureDTO.ProcessProcedureMatDTO> requirements, String bomSnapshot,
 							  List<MesWarehouseFeedEntity> lockedFeeds,
-							  Function<String, MdmMaterialMeasureDTO> materialReader, Map<Long, BigDecimal> selected) {
+							  Function<String, MdmMaterialMeasureDTO> materialReader, Map<Long, BigDecimal> selected,
+                              Set<Long> installedFeeds) {
         validateScope(scope);
         require(requestedOutputs != null && !requestedOutputs.isEmpty()
                 && requestedOutputs.size() <= MAX_OUTPUTS, "实际正量产出须为1至1000条，不能截断分配");
@@ -79,6 +95,14 @@ public class MesProductionFeedAllocationPlanner {
 				cursor.limit = cursor.used.add(quantity);
 			}
 		}
+        var installedCursors = feeds.stream().filter(cursor -> installedFeeds.contains(cursor.feed.getId())).toList();
+        require(installedCursors.size() == installedFeeds.size() && installedCursors.stream()
+                        .allMatch(cursor -> cursor.used != null && cursor.used.signum() == 0
+                                && cursor.remaining().compareTo(BigDecimal.ONE) == 0),
+                "安装的组件整件投料不在本派工的可用来源内");
+        var sources = installedFeeds.isEmpty() ? List.of(feeds)
+                : List.of(installedCursors, feeds.stream()
+                        .filter(cursor -> !installedFeeds.contains(cursor.feed.getId())).toList());
         var consumptions = new ArrayList<FeedConsumption>();
         var attributions = new ArrayList<OutputAttribution>();
         var measurements = new HashMap<String, MdmMaterialMeasureDTO>();
@@ -100,47 +124,58 @@ public class MesProductionFeedAllocationPlanner {
             var policy = MesMaterialSubstituteResolver.resolvePolicy(bomSnapshot, requiredCode);
             List<MesMaterialSubstituteResolver.Candidate> candidates = policy.candidates();
             if (!policy.allowMixed()) {
-                candidates = candidates.stream().filter(candidate -> available(feeds, requiredCode, candidate)
+                candidates = candidates.stream()
+                        .filter(candidate -> installedCursors.stream()
+                                .filter(cursor -> requiredCode.equals(cursor.feed.getRequirementMatCode()))
+                                .allMatch(cursor -> matches(cursor.feed, requiredCode, candidate)))
+                        .filter(candidate -> available(feeds, requiredCode, candidate)
                                 .compareTo(totalRequired.multiply(candidate.ratio())) >= 0)
                         .findFirst().map(List::of).orElseThrow(() -> new CheckedException(
                                 "原需求禁止混用，任一主料/替代料无法单独满足本次全部产出：" + requiredCode));
             }
 
             BigDecimal remaining = totalRequired;
-            for (var candidate : candidates) {
-                if (remaining.signum() == 0) {
-                    break;
-                }
-                BigDecimal ratio = amount(candidate.ratio(), false, "原替代实际/需求比例");
-                for (var cursor : feeds) {
+            // 先消耗已安装的实物；如果工程禁止混料，上方仍只选择一种可覆盖全量的批准料。
+            for (var group : sources) {
+                for (var candidate : candidates) {
                     if (remaining.signum() == 0) {
                         break;
                     }
-                    var feed = cursor.feed;
-                    if (!matches(feed, requiredCode, candidate) || cursor.remaining().signum() == 0) {
-                        continue;
-                    }
-                    require(candidate.substitute()
-                                    ? Boolean.TRUE.equals(feed.getSubstituteFlag())
-                                    && feed.getSubstituteRatio() != null && feed.getSubstituteRatio().compareTo(ratio) == 0
-                                    : !Boolean.TRUE.equals(feed.getSubstituteFlag()) && ratio.compareTo(BigDecimal.ONE) == 0,
-                            "原投料冻结替代比例与本次原BOM策略不同，不能重新解释已投物料");
-                    var measure = measurements.computeIfAbsent(feed.getMatCode(), materialReader);
-                    validateMeasurement(scope, feed, measure, requiredUnit, candidate.substitute());
+                    BigDecimal ratio = amount(candidate.ratio(), false, "原替代实际/需求比例");
+                    for (var cursor : group) {
+                        if (remaining.signum() == 0) {
+                            break;
+                        }
+                        var feed = cursor.feed;
+                        if (!matches(feed, requiredCode, candidate) || cursor.remaining().signum() == 0) {
+                            continue;
+                        }
+                        require(candidate.substitute()
+                                        ? Boolean.TRUE.equals(feed.getSubstituteFlag())
+                                        && feed.getSubstituteRatio() != null && feed.getSubstituteRatio().compareTo(ratio) == 0
+                                        : !Boolean.TRUE.equals(feed.getSubstituteFlag()) && ratio.compareTo(BigDecimal.ONE) == 0,
+                                "原投料冻结替代比例与本次原BOM策略不同，不能重新解释已投物料");
+                        var measure = measurements.computeIfAbsent(feed.getMatCode(), materialReader);
+                        validateMeasurement(scope, feed, measure, requiredUnit, candidate.substitute());
 
-                    BigDecimal actual = amount(cursor.remaining().min(amount(remaining.multiply(ratio),
-                            false, "本次实际需求耗量")), false, "实际投料份额");
-                    BigDecimal satisfied = divide(actual, ratio);
-                    BigDecimal before = cursor.used;
-                    BigDecimal after = amount(before.add(actual), false, "投料耗用后值");
-                    var consumption = new FeedConsumption(feed.getId(), requiredCode, requiredUnit,
-                            feed.getMatCode(), feed.getMatUnit(), actual, satisfied, ratio, candidate.substitute(),
-                            cursor.total, before, after, codec.id(measure.getMaterialId()), measure.getUpdatedAt());
-                    consumptions.add(consumption);
-                    require(consumptions.size() <= MAX_CONSUMPTIONS, "实际耗用行超过5000条，不能截断登记");
-                    attribute(outputs, outputRemaining, consumption, attributions);
-                    cursor.used = after;
-                    remaining = amount(remaining.subtract(satisfied), true, "剩余需求当量");
+                        BigDecimal actual = amount(cursor.remaining().min(amount(remaining.multiply(ratio),
+                                false, "本次实际需求耗量")), false, "实际投料份额");
+                        if (installedFeeds.contains(feed.getId())) {
+                            require(actual.compareTo(BigDecimal.ONE) == 0 && ratio.compareTo(BigDecimal.ONE) == 0,
+                                    "装配槽位只允许整件原单位和一比一的工程替代耗料");
+                        }
+                        BigDecimal satisfied = divide(actual, ratio);
+                        BigDecimal before = cursor.used;
+                        BigDecimal after = amount(before.add(actual), false, "投料耗用后值");
+                        var consumption = new FeedConsumption(feed.getId(), requiredCode, requiredUnit,
+                                feed.getMatCode(), feed.getMatUnit(), actual, satisfied, ratio, candidate.substitute(),
+                                cursor.total, before, after, codec.id(measure.getMaterialId()), measure.getUpdatedAt());
+                        consumptions.add(consumption);
+                        require(consumptions.size() <= MAX_CONSUMPTIONS, "实际耗用行超过5000条，不能截断登记");
+                        attribute(outputs, outputRemaining, consumption, attributions);
+                        cursor.used = after;
+                        remaining = amount(remaining.subtract(satisfied), true, "剩余需求当量");
+                    }
                 }
             }
             require(remaining.signum() == 0, "本次全部产出实际投料不足：" + requiredCode);
@@ -151,6 +186,8 @@ public class MesProductionFeedAllocationPlanner {
 			require(feeds.stream().allMatch(cursor -> cursor.remaining().signum() == 0),
 					"指定份额须全部用于本件且精确覆盖原需求，不能忽略多选或超量来源");
         }
+        require(installedCursors.stream().allMatch(cursor -> cursor.remaining().signum() == 0),
+                "已安装组件须全部整件耗用于该总成，请核对冻结槽位和工序用料");
         return new Plan(scope, processed, List.copyOf(outputs), List.copyOf(consumptions), List.copyOf(attributions));
     }
 

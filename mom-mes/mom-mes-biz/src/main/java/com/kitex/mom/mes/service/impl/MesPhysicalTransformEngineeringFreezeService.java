@@ -15,8 +15,7 @@ import java.util.Set;
 import static com.kitex.mom.mes.service.impl.MesPhysicalTransformCodec.require;
 
 /**
- * 只在未来新派工边界冻结真正已发布工程原版本；原任务查询只读永久原正文。
- * 工程发布不等于母件位置/库存锁及所有下游就绪，不放开当前非NONE发布门。
+ * 在新派工边界冻结正式发布的转换工程原版本；原派工查询沿永久正文和稳定节点取证。
  */
 @Component
 @RequiredArgsConstructor
@@ -24,6 +23,21 @@ public class MesPhysicalTransformEngineeringFreezeService {
     private final RemoteMdmPhysicalTransformStandardService standards;
     private final MesPhysicalTransformCodec codec;
     private final MesActualFactoryAccessService access;
+
+    /**
+     * MES 岗位只读新版候选，须取得实际工厂读授权，原期望组织只用于拒绝错厂请求。
+     */
+    public MdmPhysicalTransformStandardDTO.TemplateOptions templateOptions(MdmPhysicalTransformStandardDTO.TemplateOptionsQuery query) {
+        String factory = access.require("read");
+        String tenant = Objects.toString(TenantContextHolder.getTenantId(), "");
+        require(query != null && tenant.equals(query.getExpectedTenantId()) && factory.equals(query.getExpectedFactoryCode()),
+                "模板版本选择的组织上下文已变化，请重新打开配置");
+        var response = standards.templateOptions(query);
+        require(response != null && response.isOk() && response.getData() != null, "读取正式转换工程版本失败");
+        var result = response.getData();
+        require(tenant.equals(result.tenantId()) && factory.equals(result.factoryCode()), "正式转换工程版本响应组织不一致");
+        return result;
+    }
 
     /**
      * 派工完整外层沿既有4Mi根协议；正文转义后的实际容量在写入前校验，不成功冻结坏契约。
@@ -57,6 +71,7 @@ public class MesPhysicalTransformEngineeringFreezeService {
         query.setProcessRouteId(task.getProcessRouteId() == null ? null : task.getProcessRouteId().toString());
         query.setProcessRouteCode(task.getProcessRouteCode());
         query.setProcessCode(arrange.getRouteCode());
+        query.setRouteNodeCode(arrange.getSourceRouteNodeCode());
         query.setPolicyJson(configuration);
         var response = standards.resolveReleased(query);
         require(response != null && response.isOk() && response.getData() != null, "MDM未返回精确已发布工程版本，禁止派工");
@@ -70,6 +85,7 @@ public class MesPhysicalTransformEngineeringFreezeService {
                         && codec.objectDocument(configuration, 256 * 1024).equals(codec.objectDocument(body.path("policyJson").textValue(), 256 * 1024)),
                 "MDM正式工程响应越界或与派工配置不一致");
         var dependency = codec.objectDocument(body.path("dependencySnapshot").textValue(), 4 * 1024 * 1024);
+        verifyCoproductNode(arrange, configuration, dependency);
         require(task.getProcessRouteSnapshot() != null
                         && task.getProcessRouteSnapshot().equals(dependency.path("route").path("procedureSnapshot").textValue()),
                 "正式转换工程与原工单路线快照不同，须明确工程变更，不用当前路线覆盖原任务");
@@ -112,6 +128,23 @@ public class MesPhysicalTransformEngineeringFreezeService {
                         && Objects.equals(arrange.getRouteCode(), body.path("processCode").textValue())
                         && codec.objectDocument(configuration, 256 * 1024).equals(codec.objectDocument(body.path("policyJson").textValue(), 256 * 1024)),
                 "原正式工程依据不属于当前真实派工或政策");
+        verifyCoproductNode(arrange, configuration,
+                codec.objectDocument(body.path("dependencySnapshot").textValue(), 4 * 1024 * 1024));
         return frozen;
+    }
+
+    /** 同名主工序的其他节点不能使用本联产依据。历史同物料原单继续沿自己的冻结合同读取。 */
+    private void verifyCoproductNode(MesTaskArrangeEntity arrange, String configuration,
+                                     com.fasterxml.jackson.databind.JsonNode dependency) {
+        if (!MdmPhysicalTransformStandardCodec.CO_PRODUCT_POLICY_VERSION.equals(
+                codec.objectDocument(configuration, 256 * 1024).path("version").textValue())) {
+            return;
+        }
+        String nodeCode = codec.code(arrange.getSourceRouteNodeCode(), "联产派工稳定节点", 100);
+        long matches = java.util.stream.StreamSupport.stream(dependency.path("workings").spliterator(), false)
+                .filter(node -> nodeCode.equals(node.path("routeNodeCode").textValue())
+                        && arrange.getRouteCode().equals(node.path("processCode").textValue()))
+                .count();
+        require(matches == 1, "联产工程原正文未包含实际派工的唯一稳定节点");
     }
 }

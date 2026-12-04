@@ -113,6 +113,10 @@ public class MesAndonRecordEntity extends BaseEntity<MesAndonRecordEntity> {
     @Schema(description = "故障分类名称")
     private String faultName;
 
+    /** 受理时生效的故障分类采集规则。原字段上线前的历史记录允许为空。 */
+    @Schema(description = "受理时的故障分类规则：LEGACY、NONE、OPTIONAL、REQUIRED")
+    private String faultClassMode;
+
     /**
      * 故障描述
      */

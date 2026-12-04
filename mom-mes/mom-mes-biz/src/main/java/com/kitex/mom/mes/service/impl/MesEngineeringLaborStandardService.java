@@ -82,7 +82,7 @@ public class MesEngineeringLaborStandardService {
 			nodes.add(new MesEngineeringLaborStandardDTO.Node(route.getRouteNodeCode(), route.getProcessCode(),
 					source == null ? "UNKNOWN_HISTORICAL" : "FROZEN_SOURCE", value(source, "sourceId"),
 					standard == null ? null : standard.getSourceFingerprint(), value(source, "sourceUpdatedAt"),
-					value(source, "sourceUpdatedBy"), basis, measures, currentApproved,
+					value(source, "sourceUpdatedBy"), basis, measures, frozen.laborQuotas().get(route.getRouteNodeCode()), currentApproved,
 					currentAdoptions));
 		}
 		return new MesEngineeringLaborStandardDTO.View(task.getCode(), task.getEngineeringReleaseId().toString(),
@@ -117,7 +117,7 @@ public class MesEngineeringLaborStandardService {
 						List.of(measure(null, "SETUP", "setupTime", false),
 								measure(null, "LABOR", "manualProcessingTime", false),
 								measure(null, "MACHINE", "machineProcessingTime", false),
-								measure(null, "DISASSEMBLY", "disassemblyTime", false)), null, List.of()));
+								measure(null, "DISASSEMBLY", "disassemblyTime", false)), null, null, List.of()));
 			}
 		}
 		return new MesEngineeringLaborStandardDTO.View(task.getCode(), null, null, null, List.copyOf(nodes), false);

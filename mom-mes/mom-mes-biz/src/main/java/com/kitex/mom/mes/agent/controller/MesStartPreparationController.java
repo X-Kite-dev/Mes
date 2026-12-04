@@ -3,6 +3,8 @@ package com.kitex.mom.mes.agent.controller;
 import com.kitex.common.core.util.R;
 import com.kitex.common.security.annotation.Inner;
 import com.kitex.mom.mes.agent.dto.MesStartPreparationDTO;
+import com.kitex.mom.mes.agent.dto.MesFirstInspectionReview;
+import com.kitex.mom.mes.agent.service.MesFirstInspectionReviewService;
 import com.kitex.mom.mes.agent.service.MesStartPreparationQueryService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -19,6 +21,15 @@ import java.util.Map;
 @PreAuthorize("@pms.hasPermission('mesTaskArrange:show')")
 public class MesStartPreparationController {
     private final MesStartPreparationQueryService service;
+    private final MesFirstInspectionReviewService firstInspections;
+
+    /** 查询本派工首检的原单、审批和现场开工时段。沿用原派工及质检两项查看权限。 */
+    @GetMapping("/mesTask/arrange/start-preparation/{arrangeId}/first-inspections")
+    @PreAuthorize("@pms.hasPermission('mesTaskArrange:show') and @pms.hasPermission('mesInspectionGenRecord:show')")
+    public R<MesFirstInspectionReview> firstInspections(@PathVariable Long arrangeId, @RequestParam String arrangeCode,
+            @RequestParam String taskCode, @RequestParam(required = false) Long before) {
+        return R.ok(firstInspections.read(arrangeId, arrangeCode, taskCode, before));
+    }
 
     /**
      * 分页选择真实派工，不复用报工行的主键。

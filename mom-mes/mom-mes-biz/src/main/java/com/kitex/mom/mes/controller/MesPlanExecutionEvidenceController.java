@@ -4,6 +4,7 @@ import com.kitex.common.core.util.R;
 import com.kitex.common.security.annotation.Inner;
 import com.kitex.mom.mes.dto.MesDispatchedOrderProgressDTO;
 import com.kitex.mom.mes.dto.MesPlanExecutionEvidenceDTO;
+import com.kitex.mom.mes.dto.MesPlanToolingExecution;
 import com.kitex.mom.mes.dto.MesSourcePlanOrdersDTO;
 import com.kitex.mom.mes.dto.MesReportInboundLedger;
 import com.kitex.mom.mes.dto.MesReportTravelerDTO;
@@ -43,6 +44,14 @@ public class MesPlanExecutionEvidenceController {
     @Operation(summary = "按原下达回执查询 MES 工单执行情况")
     public R<MesDispatchedOrderProgressDTO.View> orderProgress(@RequestBody MesDispatchedOrderProgressDTO.Query query) {
         return R.ok(service.orderProgress(query));
+    }
+
+    /** 从原 APS 接单和所选实际工序核对领用、扣减与换型。MES 再校验工厂及原工序归属。 */
+    @PostMapping("/order-tooling")
+    @PreAuthorize("@pms.hasPermission('mesTask:show') and @pms.hasPermission('mesTaskArrange:show')")
+    @Operation(summary = "按工单接单回执查询工序工装与换型")
+    public R<MesPlanToolingExecution.Page> orderTooling(@RequestBody MesPlanToolingExecution.Query query) {
+        return R.ok(service.orderTooling(query));
     }
 
     /** 持工单、报工查看权限的计划员按原接单身份翻看整单末序报工。 */

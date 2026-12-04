@@ -2,6 +2,7 @@ package com.kitex.mom.mes.controller;
 
 import com.kitex.common.core.util.R;
 import com.kitex.mom.mes.dto.MesPhysicalTransformCommandDTO;
+import com.kitex.mom.mes.dto.MesPhysicalTransformExecutionDTO;
 import com.kitex.mom.mes.dto.MesPhysicalTransformSourceHoldDTO;
 import com.kitex.mom.mes.service.MesPhysicalTransformCommandService;
 import com.kitex.mom.mes.service.MesPhysicalTransformExecutionService;
@@ -89,9 +90,19 @@ public class MesPhysicalTransformCommandController {
     @Operation(summary = "实物转换正式执行")
     @PreAuthorize("@pms.hasPermission('mes_physicalTransform_operate')")
     @PostMapping(value = "/{requestId}/apply", consumes = "application/json")
-    public R<com.kitex.mom.mes.dto.MesPhysicalTransformExecutionDTO.Receipt> apply(
+    public R<MesPhysicalTransformExecutionDTO.Receipt> apply(
             @PathVariable String requestId, @RequestBody String rawJson) {
         return R.ok(executions.apply(requestId, rawJson));
+    }
+
+    /**
+     * 能力查询不持库存和原命令锁。终端仍须按实际转换权限执行业务。
+     */
+    @Operation(summary = "查询实物转换实际可用能力")
+    @PreAuthorize("isAuthenticated()")
+    @GetMapping("/capabilities")
+    public R<MesPhysicalTransformExecutionDTO.Capabilities> capabilities() {
+        return R.ok(executions.capabilities());
     }
 
     /**
@@ -100,7 +111,7 @@ public class MesPhysicalTransformCommandController {
     @Operation(summary = "实物转换正式执行回执")
     @PreAuthorize("isAuthenticated()")
     @GetMapping("/{requestId}/execution")
-    public R<com.kitex.mom.mes.dto.MesPhysicalTransformExecutionDTO.Receipt> executionReceipt(
+    public R<MesPhysicalTransformExecutionDTO.Receipt> executionReceipt(
             @PathVariable String requestId) {
         return R.ok(executions.receipt(requestId));
     }

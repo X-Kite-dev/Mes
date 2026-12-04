@@ -13,7 +13,7 @@ import lombok.EqualsAndHashCode;
 import java.math.BigDecimal;
 
 /**
- * 独立实物隔离案件。转运异常与新生产NG保留各自来源，不以运输结清或声明代表质量结案。
+ * 独立实物隔离案件。转运异常、首次生产和转换不良分别保留各自来源和实物凭证。
  */
 @Data
 @TenantTable
@@ -24,7 +24,7 @@ public class MesInventoryQualityCaseEntity extends BaseEntity<MesInventoryQualit
     @Schema(description = "实际工厂编码")
     private String factoryCode;
 
-    @Schema(description = "来源：TRANSFER或PRODUCTION_NG；NULL只解释为旧转运事实")
+    @Schema(description = "来源为TRANSFER、PRODUCTION_NG或TRANSFORM_NG；NULL表示旧转运事实")
     private String originType;
 
     @Schema(description = "真实生产不良原报告，仅PRODUCTION_NG")
@@ -35,9 +35,21 @@ public class MesInventoryQualityCaseEntity extends BaseEntity<MesInventoryQualit
     @JsonSerialize(using = ToStringSerializer.class)
     private Long productionNgCaptureId;
 
-    @Schema(description = "初始真实入库流水，仅PRODUCTION_NG")
+    @Schema(description = "生产、转换或返工旧件的初始隔离入库流水")
     @JsonSerialize(using = ToStringSerializer.class)
     private Long initialInflowId;
+
+    /** 转换不良的原产出主键，旧来源为空，由转换案件服务按原实物凭证读取。 */
+    @TableField(select = false)
+    @Schema(description = "仅TRANSFORM_NG持有的原转换产出主键")
+    @JsonSerialize(using = ToStringSerializer.class)
+    private Long physicalTransformOutputId;
+
+    /** 已由质检接收的原返工换件主键。仅旧件案件从正式收件证明取得。 */
+    @TableField(select = false)
+    @Schema(description = "仅REWORK_COMPONENT持有的原旧件收件主键")
+    @JsonSerialize(using = ToStringSerializer.class)
+    private Long removedComponentSwapId;
 
     @Schema(description = "原转运单，仅TRANSFER")
     @JsonSerialize(using = ToStringSerializer.class)
@@ -91,7 +103,7 @@ public class MesInventoryQualityCaseEntity extends BaseEntity<MesInventoryQualit
     @Schema(description = "原隔离库位名称")
     private String locationName;
 
-    @Schema(description = "异常：DAMAGED/EXPIRED/QUALITY_SUSPECT/PRODUCTION_NG")
+    @Schema(description = "异常：DAMAGED/EXPIRED/QUALITY_SUSPECT/PRODUCTION_NG/TRANSFORM_NG")
     private String exceptionType;
 
     @Schema(description = "首次异常原因，最多500字符")
@@ -121,6 +133,11 @@ public class MesInventoryQualityCaseEntity extends BaseEntity<MesInventoryQualit
     @Schema(description = "原对象模式核定是否不可拆分处置")
     @TableField(exist = false)
     private Boolean indivisible;
+
+    /** 原生产不良隔离经独立复核整件纠正，原案保留供追溯。 */
+    @Schema(description = "原生产不良隔离已纠正并恢复原签收")
+    @TableField(exist = false)
+    private Boolean isolationReversed;
 
     @Override
     @JsonSerialize(using = ToStringSerializer.class)

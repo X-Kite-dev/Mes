@@ -112,7 +112,8 @@ export interface OrganizationPolicy {
 }
 export interface OrganizationLine {
   id: string
-  sourceStockId: string
+  /** 发出仓的原库存主键，接收侧为空。 */
+  sourceStockId: string | null
   materialCode: string
   materialName: string
   batch: string

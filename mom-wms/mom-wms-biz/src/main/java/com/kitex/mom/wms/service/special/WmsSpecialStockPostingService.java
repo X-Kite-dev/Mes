@@ -10,6 +10,7 @@ import com.kitex.mom.wms.service.inBill.WmsInBillFactory;
 import com.kitex.mom.wms.service.inBill.AbstractWmsInBillHandler;
 import com.kitex.mom.wms.service.outBill.WmsOutBillFactory;
 import com.kitex.mom.wms.service.outBill.AbstractWmsOutBillHandler;
+import com.kitex.mom.wms.service.special.WmsOutsourceMoveStore.Staged;
 import com.kitex.mom.wms.service.special.WmsSpecialAccess.Scope;
 import com.kitex.mom.wms.util.WmsStockAvailability;
 import com.kitex.mom.wms.util.WmsSerialStockGuard;
@@ -23,6 +24,7 @@ import java.util.*;
 
 import static com.kitex.mom.wms.service.special.WmsSpecialRules.*;
 
+/** 按原单据族执行真实收货和出库，记账后逐行回核原件及精确结存。 */
 @Service
 @RequiredArgsConstructor
 public class WmsSpecialStockPostingService implements WmsSpecialStockPosting {
@@ -31,6 +33,7 @@ public class WmsSpecialStockPostingService implements WmsSpecialStockPosting {
 	private final WmsSpecialAccess access;
 	private final WmsSpecialMaterialService materials;
 	private final WmsSpecialRepository repository;
+	private final WmsOutsourceMoveService custody;
 
 	@Override
 	public Posted post(Scope scope, OrderDocument order, Command command, List<Flow> previous) {
@@ -54,6 +57,12 @@ public class WmsSpecialStockPostingService implements WmsSpecialStockPosting {
 		String type = WmsSpecialBillProof.billType(order, direction);
 		String billId;
 		if (direction == Direction.OUT) {
+			boolean protectedReturn = command.action() == Action.RETURN && order.plan().kind() == Kind.OUTSOURCE
+					&& sourceFlows.values().stream().anyMatch(flow ->
+							WmsSpecialExecutionContext.OUTSOURCE_OUTPUT.equals(flow.getQualitySourceType()));
+			if (protectedReturn) {
+				repository.lockOutsourceOrder(scope, order.id());
+			}
 			var selected = new HashMap<String, WmsLiveStockEntity>();
 			for (var item : command.lines().stream().sorted(Comparator.comparingLong(i -> id(i.stockId())))
 					.toList()) {
@@ -64,15 +73,19 @@ public class WmsSpecialStockPostingService implements WmsSpecialStockPosting {
 								.eq(WmsLiveStockEntity::getWarehouseCode, scope.warehouse())
 								.eq(WmsLiveStockEntity::getId, id(key)).last("FOR UPDATE"), false));
 			}
+			var returnMoves = protectedReturn ? custody.stageReturns(scope, order, command, sourceFlows, selected)
+					: Map.<String, Staged>of();
 			var details = new ArrayList<WmsOutBillDetailEntity>();
+			var protectedDetails = new IdentityHashMap<WmsOutBillDetailEntity, Staged>();
 			var expectedBalances = new LinkedHashMap<String, BigDecimal>();
 			for (var item : command.lines()) {
 				var line = line(order, item.lineId());
 				var stock = selected.get(item.stockId());
+				var movement = item.sourceFlowId() == null ? null : returnMoves.get(item.sourceFlowId());
 				require(stock != null && Objects.equals(stock.getTenantId(), scope.tenant()) &&
 						Objects.equals(stock.getFactoryCode(), scope.factory()) &&
 						Objects.equals(stock.getWarehouseCode(), scope.warehouse()) &&
-						WmsStockAvailability.isUsable(stock) &&
+						(movement != null || WmsStockAvailability.isUsable(stock)) &&
 						Objects.equals(stock.getMatCode(), line.materialCode()) &&
 						Objects.equals(stock.getMatUnit(), line.unit()), "所选库存不属于原仓、原物料或已不可用");
 				require(stock.getInTime() != null && stock.getMatNum() != null &&
@@ -96,7 +109,9 @@ public class WmsSpecialStockPostingService implements WmsSpecialStockPosting {
 				require(remaining.signum() >= 0 && Double.isFinite(remaining.doubleValue()) &&
 								BigDecimal.valueOf(remaining.doubleValue()).compareTo(remaining) == 0,
 						"本次数量无法在现有库存计量精度下精确扣减，请调整计量单位或拆分来源库存");
-				expectedBalances.put(item.stockId(), remaining);
+				if (movement == null) {
+					expectedBalances.put(item.stockId(), remaining);
+				}
 				WmsSerialStockGuard.requireWhole(stock, quantity(item.quantity()));
 				var source = item.sourceFlowId() == null ? null : sourceFlows.get(item.sourceFlowId());
 				if (source != null) {
@@ -110,6 +125,9 @@ public class WmsSpecialStockPostingService implements WmsSpecialStockPosting {
 				detail.setBillType(type);
 				detail.setExpansion(proof.detailStamp(item));
 				details.add(detail);
+				if (movement != null) {
+					protectedDetails.put(detail, movement);
+				}
 				if (source != null) {
 					sources.put(detail, source);
 				}
@@ -127,12 +145,18 @@ public class WmsSpecialStockPostingService implements WmsSpecialStockPosting {
 			bill.setRemark(remark(order, command));
 			bill.setDetails(details);
 			require(Boolean.TRUE.equals(WmsSpecialExecutionContext.execute(id(order.id()), type, sources,
-					() -> ((AbstractWmsOutBillHandler) WmsOutBillFactory.getHandler(type)).addAndPass(bill))) &&
+					() -> WmsOutsourceMoveContext.execute(bill, protectedDetails,
+							() -> WmsOutBillFactory.getHandler(type).addAndPass(bill)))) &&
 					bill.getId() != null, "实际出库未完成，整笔操作已回滚");
 			verifyOutboundBalances(scope, selected, expectedBalances);
+			for (var movement : returnMoves.values()) {
+				custody.finish(scope, movement, bill);
+			}
 			billId = bill.getId().toString();
 		} else {
 			require(warehouse != null, "实际仓库信息无法读取");
+			boolean outsourceInspection = command.action() == Action.RECEIVE_OUTPUT
+					&& repository.requiresOutsourceInspection(scope, order);
 			var details = new ArrayList<WmsInBillDetailEntity>();
 			for (var item : command.lines()) {
 				require(item.stockId() == null, "入库请填写实际收货身份，不指定现存库存");
@@ -155,7 +179,10 @@ public class WmsSpecialStockPostingService implements WmsSpecialStockPosting {
 				detail.setStockOwnerType("OWNED");
 				detail.setStockOwnerCode("");
 				detail.setSourceBusinessNo("SF" + order.id());
-				detail.setIsQualityTest("0");
+				detail.setIsQualityTest(outsourceInspection ? "1" : "0");
+				if (outsourceInspection) {
+					detail.setSupplierCode(order.plan().partyCode());
+				}
 				if (source != null) {
 					require(order.rule().quarantineReturns() ||
 									Boolean.TRUE.equals(item.originalConditionConfirmed()),
@@ -195,9 +222,12 @@ public class WmsSpecialStockPostingService implements WmsSpecialStockPosting {
 			bill.setExpansion(proof.stamp(scope, order, command));
 			bill.setRemark(remark(order, command));
 			bill.setDetails(details);
+			if (outsourceInspection) {
+				bill.setSupplierCode(order.plan().partyCode());
+			}
 			require(Boolean.TRUE.equals(
 					WmsSpecialExecutionContext.execute(id(order.id()), type, sources,
-							order.rule().quarantineReturns(),
+							order.rule().quarantineReturns(), outsourceInspection,
 							() -> ((AbstractWmsInBillHandler) WmsInBillFactory.getHandler(type)).addAndPass(
 									bill))) &&
 					bill.getId() != null, "实际入库未完成，整笔操作已回滚");

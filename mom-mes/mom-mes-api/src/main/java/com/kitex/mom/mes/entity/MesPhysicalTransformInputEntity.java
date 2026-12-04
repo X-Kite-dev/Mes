@@ -23,7 +23,14 @@ public class MesPhysicalTransformInputEntity extends BaseEntity<MesPhysicalTrans
     private String factoryCode;
     private Long executionId;
     private Long stockId;
+    /** 原报工来源主键。正式放行子库存以质量回执作为直接来源，此字段为空。 */
     private Long sourceReportId;
+    /** 原质量处置案件主键。普通报工投入为空。 */
+    private Long qualityOriginCaseId;
+    /** 本库存实际放行回执主键，与自己的出生流水同属一份放行。 */
+    private Long qualityReleaseReceiptId;
+    /** 放行子库存的实际出生流水主键。普通报工投入为空。 */
+    private Long sourceBirthFlowId;
     private String materialCode;
     private String unit;
     private BigDecimal quantity;

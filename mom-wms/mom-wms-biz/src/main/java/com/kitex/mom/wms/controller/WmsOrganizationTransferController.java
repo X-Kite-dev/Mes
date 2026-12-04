@@ -66,6 +66,12 @@ public class WmsOrganizationTransferController {
 		return R.ok(service.detail(warehouseCode, id));
 	}
 
+	/** 按当前仓和原调拨单读取分侧实物核验凭证。 */
+	@GetMapping("/{id}/stock-evidence")
+	public R<OrganizationTransferView> stockEvidence(@PathVariable Long id, @RequestParam String warehouseCode) {
+		return R.ok(service.stockEvidence(warehouseCode, id));
+	}
+
 	@GetMapping("/{id}/history")
 	public R<List<History>> history(@PathVariable Long id, @RequestParam String warehouseCode,
 	                                @RequestParam(defaultValue = "1") int page) {

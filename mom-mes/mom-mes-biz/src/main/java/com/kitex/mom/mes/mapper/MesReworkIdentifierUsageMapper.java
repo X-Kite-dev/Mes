@@ -1,5 +1,6 @@
 package com.kitex.mom.mes.mapper;
 
+import com.baomidou.mybatisplus.annotation.InterceptorIgnore;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.kitex.mom.mes.dto.MesReworkIdentifierCandidateDTO;
 import com.kitex.mom.mes.entity.MesReworkIdentifierUsageEntity;
@@ -18,9 +19,23 @@ import java.util.List;
 @Mapper
 public interface MesReworkIdentifierUsageMapper extends BaseMapper<MesReworkIdentifierUsageEntity> {
 
+	/** 未安装逐件退回章节时，沿用原动态实例一次使用约定。 */
+	@Select("SELECT to_regprocedure('mom_mes.rework_identifier_usage_reusable_458(bigint,text,bigint,bigint)') IS NOT NULL")
+	boolean pieceReturnInstalled();
+
+	/** 在原标识与派工锁内判断使用链末端，只有已登记的整件退回能开放重新报工。 */
+	@InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+	@Select("""
+			SELECT mom_mes.rework_identifier_usage_reusable_458(
+				#{tenant}, #{factory}, #{reworkTask}, #{binding})
+			""")
+	boolean reusableAfterReturn(@Param("tenant") Long tenant, @Param("factory") String factory,
+			@Param("reworkTask") Long reworkTask, @Param("binding") Long binding);
+
     /**
      * 查询指定租户、工厂及原工序任务的绑定履历。操作上的工序编码取自原派工，
-     * 报工单用报工主键、派工号和实际任务号关联。返回同一绑定的匹配数，供审批拒绝歧义。
+     * 报工单用报工主键、派工号和实际任务号关联。逐件返工只读取已判退件的原报工。
+     * 返回同一绑定的匹配数，供审批拒绝歧义。
      */
     @Select("""
             SELECT b.id AS binding_id,
@@ -63,6 +78,7 @@ public interface MesReworkIdentifierUsageMapper extends BaseMapper<MesReworkIden
                AND b.task_id=#{sourceTaskId} AND b.task_code=#{sourceTaskCode}
                AND r.task_code=#{sourceTaskCode}
                AND r.produce_task_code=#{sourceProduceTaskCode}
+               AND (CAST(#{pieceReportId,jdbcType=BIGINT} AS bigint) IS NULL OR r.id=#{pieceReportId,jdbcType=BIGINT})
                AND b.status IN ('ACTIVE','RELEASED') AND b.del_flag='0'
                AND NOT EXISTS (
                     SELECT 1 FROM "mom_mes".mes_identifier_binding_operation inverse
@@ -75,5 +91,6 @@ public interface MesReworkIdentifierUsageMapper extends BaseMapper<MesReworkIden
                                                            @Param("factoryCode") String factoryCode,
                                                            @Param("sourceTaskId") Long sourceTaskId,
                                                            @Param("sourceTaskCode") String sourceTaskCode,
-                                                           @Param("sourceProduceTaskCode") String sourceProduceTaskCode);
+                                                           @Param("sourceProduceTaskCode") String sourceProduceTaskCode,
+                                                           @Param("pieceReportId") Long pieceReportId);
 }

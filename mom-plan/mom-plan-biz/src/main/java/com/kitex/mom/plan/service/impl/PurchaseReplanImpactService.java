@@ -144,8 +144,8 @@ public class PurchaseReplanImpactService {
                 .eq(PlnSchedulingTaskEntity::getTenantId, tenant).eq(PlnSchedulingTaskEntity::getFactoryCode, factory)
                 .in(PlnSchedulingTaskEntity::getId, rows.stream().map(PlnShortageReplanCaseEntity::getProposalTaskId).toList()))
                 .stream().collect(Collectors.toMap(PlnSchedulingTaskEntity::getId, Function.identity()));
-        var candidates = rows.stream().map(row -> candidate(event, material, headers.get(row.getScenarioId()), row, taskMap)).toList();
         LocalDateTime now = LocalDateTime.now();
+        var candidates = rows.stream().map(row -> candidate(event, material, headers.get(row.getScenarioId()), row, taskMap, now)).toList();
         var decisions = ids.stream().map(id -> PurchaseReplanDecision.from(headers.get(id), byScenario.get(id), taskMap, now)).toList();
         return new GroupResults(candidates, decisions);
     }
@@ -155,7 +155,7 @@ public class PurchaseReplanImpactService {
     }
 
     private Candidate candidate(PlnAutomationEventEntity event, String material, PlnSchedulingScenarioEntity header,
-                                PlnShortageReplanCaseEntity row, Map<Long, PlnSchedulingTaskEntity> taskMap) {
+                                PlnShortageReplanCaseEntity row, Map<Long, PlnSchedulingTaskEntity> taskMap, LocalDateTime now) {
         var task = taskMap.get(row.getProposalTaskId());
         require(row.getMrpId() != null && row.getIssueId() != null && material.equals(row.getMaterialCode())
                         && ("AUTO:" + event.getEventNo() + ':' + row.getMrpId()).equals(header.getRequestId())
@@ -166,18 +166,10 @@ public class PurchaseReplanImpactService {
         Long delayMinutes = row.getOriginalCompletionTime() == null || row.getProposedCompletionTime() == null ? null
                 : Math.max(0L, Duration.between(row.getOriginalCompletionTime(), row.getProposedCompletionTime()).toMinutes());
         return new Candidate(row.getId().toString(), row.getCaseNo(), version, header.getScenarioNo(), row.getIssueNo(),
-                task.getCandidateName(), task.getCandidateFeasible(), effectiveStatus(row), row.getOriginalCompletionTime(),
+                task.getCandidateName(), task.getCandidateFeasible(), PurchaseReplanDecision.effectiveCandidateStatus(row, now),
+                row.getExpiresTime(), row.getOriginalCompletionTime(),
                 row.getProposedCompletionTime(), row.getMovedOperationCount(), row.getDeliveryRisk(),
                 task.getCandidateRank(), delayMinutes, row.getMaxDelayMinutes());
-    }
-
-    /** 到期时按求解窗口标记待选方案，无需借分页查询刷新状态或写库。 */
-    private String effectiveStatus(PlnShortageReplanCaseEntity row) {
-        if ("PROPOSED".equals(row.getStatus()) && row.getExpiresTime() != null
-                && !row.getExpiresTime().isAfter(LocalDateTime.now())) {
-            return "EXPIRED";
-        }
-        return row.getStatus();
     }
 
     private static void require(boolean valid, String message) {
@@ -219,6 +211,7 @@ public class PurchaseReplanImpactService {
      * @param strategy 求解任务的策略名称
      * @param feasible 求解结果是否满足硬约束
      * @param status 候选所处业务状态，含有效期判断
+     * @param validUntil 原候选发布时限，历史缺失时为空
      * @param originalFinish 调整前预计完工时间
      * @param proposedFinish 调整后预计完工时间
      * @param movedOperations 调整涉及的工序数
@@ -228,7 +221,7 @@ public class PurchaseReplanImpactService {
      * @param allowedDelayMinutes 本次预演允许延后的最大分钟数
      */
     public record Candidate(String id, String caseNo, String sourceVersion, String scenarioNo, String issueNo, String strategy,
-                            Boolean feasible, String status, LocalDateTime originalFinish, LocalDateTime proposedFinish,
+                            Boolean feasible, String status, LocalDateTime validUntil, LocalDateTime originalFinish, LocalDateTime proposedFinish,
                             Integer movedOperations, String deliveryRisk, Integer rank, Long delayMinutes, Integer allowedDelayMinutes) {
     }
 }

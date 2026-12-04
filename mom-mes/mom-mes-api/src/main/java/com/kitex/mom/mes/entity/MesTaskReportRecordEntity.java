@@ -94,6 +94,11 @@ public class MesTaskReportRecordEntity extends BaseEntity<MesTaskReportRecordEnt
     @Schema(description = "派工单号")
     private String arrangeCode;
 
+    /** 当前工厂、同工单同工序的唯一原派工主键，只有已授权的分页回执才会返回。 */
+    @TableField(exist = false)
+    @Schema(description = "已核原派工ID文本，缺证时为空", accessMode = Schema.AccessMode.READ_ONLY)
+    private String arrangeId;
+
     /**
      * 任务单号
      */

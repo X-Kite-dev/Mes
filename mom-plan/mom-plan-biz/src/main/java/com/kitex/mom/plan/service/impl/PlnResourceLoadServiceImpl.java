@@ -19,6 +19,7 @@ import com.kitex.mom.plan.mapper.PlnSchedulingOperationMapper;
 import com.kitex.mom.plan.service.PlnResourceLoadService;
 import com.kitex.mom.plan.vo.PlnResourceLoadOperationVO;
 import com.kitex.mom.plan.vo.PlnResourceLoadVO;
+import com.kitex.mom.plan.vo.PlnToolingWindowReview.Window;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.BeanUtils;
@@ -211,6 +212,21 @@ public class PlnResourceLoadServiceImpl implements PlnResourceLoadService {
         }
         return new WorkingCapacityCalendar(start, end, shifts, workDays,
                 shiftsVerified && calendarVerified);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public List<Window> verifiedWorkingWindows(
+            LocalDate start, LocalDate end) {
+        WorkingCapacityCalendar calendar = loadCapacityCalendar(start, end);
+        if (!calendar.verified) {
+            throw new CheckedException("工厂班次或工作日历暂不可核对");
+        }
+        List<TimeWindow> shifts = new ArrayList<>();
+        start.datesUntil(end.plusDays(1)).forEach(date -> shifts.addAll(calendar.windows(date)));
+        return mergeWindows(shifts).stream()
+                .map(window -> new Window(window.start, window.end))
+                .toList();
     }
 
     private List<ResourceRef> resourcesOf(PlnSchedulingOperationEntity operation,

@@ -6,8 +6,10 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kitex.common.core.exception.CheckedException;
+import com.kitex.mom.mdm.support.MdmPhysicalTransformStandardCodec;
 import com.kitex.mom.mes.dto.MesPhysicalTransformCommandDTO;
 import com.kitex.mom.mes.dto.MesPhysicalTransformDTO;
+import com.kitex.mom.mes.dto.MesPhysicalTransformTraceDTO.ReleasedInput;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
@@ -24,10 +26,18 @@ import java.util.*;
 public class MesPhysicalTransformCodec {
 
     public static final String POLICY_VERSION = "MES_PHYSICAL_TRANSFORM_POLICY_V1";
+	public static final String POLICY_VERSION_V2 = "MES_PHYSICAL_TRANSFORM_POLICY_V2";
     public static final String SOURCE_VERSION = "MES_PHYSICAL_SOURCE_V1";
     public static final String PREVIEW_VERSION = "MES_PHYSICAL_PREVIEW_V1";
+	public static final String PREVIEW_VERSION_V2 = "MES_PHYSICAL_PREVIEW_V2";
     public static final String COMMAND_VERSION = "MES_PHYSICAL_TRANSFORM_COMMAND_V1";
     public static final String COMMAND_VERSION_V2 = "MES_PHYSICAL_TRANSFORM_COMMAND_V2";
+	public static final String COMMAND_VERSION_V3 = "MES_PHYSICAL_TRANSFORM_COMMAND_V3";
+	/** 放行子库存作为真实投入，目标派工和原放行回执与原命令一同冻结。 */
+	public static final String COMMAND_VERSION_V4 = "MES_PHYSICAL_TRANSFORM_COMMAND_V4";
+	public static final String RELEASE_SOURCE_VERSION = "MES_PHYSICAL_TRANSFORM_RELEASE_SOURCE_V1";
+	private static final String RELEASE_DESCENDANT_VERSION = "MES_TRANSFORM_RELEASE_DESCENDANT_V1";
+	private static final int MAX_RELEASE_LEVELS = 32;
     /**
      * 永久原号锁保持旧字面域；升级命令算法不能释放同一tenant/requestId。
      */
@@ -53,7 +63,8 @@ public class MesPhysicalTransformCodec {
         fields(root, Set.of("expectedTenantId", "expectedFactoryCode", "expectedActorUserId",
                 "policyDraft", "inputs", "outputs", "allocations", "reason"));
         texts(root, "expectedTenantId", "expectedFactoryCode", "expectedActorUserId", "policyDraft", "reason");
-        planItems(root);
+		var policy = tree(root.path("policyDraft").textValue(), 256 * 1024);
+		planItems(root, POLICY_VERSION_V2.equals(policy.path("version").textValue()));
         var result = convert(root, MesPhysicalTransformDTO.Plan.class);
         reason(result.getReason());
         return result;
@@ -66,20 +77,39 @@ public class MesPhysicalTransformCodec {
         JsonNode root = tree(rawJson, 16 * 1024 * 1024);
         require(root.isObject() && root.path("version").isTextual(), "永久转换版本必须是明确文本字段");
         String version = root.path("version").textValue();
-        require(Set.of(COMMAND_VERSION, COMMAND_VERSION_V2).contains(version), "永久转换原命令版本未知");
-        boolean v2 = COMMAND_VERSION_V2.equals(version);
-        fields(root, v2 ? Set.of("version", "expectedSourceVersion", "expectedTenantId", "expectedFactoryCode", "expectedActorUserId",
+		require(isCommandVersion(version), "永久转换原命令版本未知");
+		boolean v3 = COMMAND_VERSION_V3.equals(version);
+		boolean v4 = COMMAND_VERSION_V4.equals(version);
+		boolean versionedSource = !COMMAND_VERSION.equals(version);
+		var permitted = versionedSource ? Set.of("version", "expectedSourceVersion", "expectedTenantId", "expectedFactoryCode", "expectedActorUserId",
                 "inputs", "outputs", "allocations", "reason") : Set.of("version", "expectedTenantId", "expectedFactoryCode",
-                "expectedActorUserId", "inputs", "outputs", "allocations", "reason"));
+                "expectedActorUserId", "inputs", "outputs", "allocations", "reason");
+		if (v4) {
+			permitted = new HashSet<>(permitted);
+			permitted.addAll(Set.of("targetArrangeId", "qualityReleaseReceiptId", "outputPolicyVersion"));
+		}
+		fields(root, permitted);
         texts(root, "version", "expectedTenantId", "expectedFactoryCode", "expectedActorUserId", "reason");
-        if (v2) {
+        if (versionedSource) {
             texts(root, "expectedSourceVersion");
-            require(MesPhysicalTransformSourceFreezeService.SOURCE_VERSION.equals(root.get("expectedSourceVersion").textValue()),
-                    "V2原命令必须明确使用MES_PHYSICAL_SOURCE_V2，不能按旧观察指纹猜版本");
+			String expected = v4 ? RELEASE_SOURCE_VERSION : MesPhysicalTransformSourceFreezeService.SOURCE_VERSION;
+            require(expected.equals(root.get("expectedSourceVersion").textValue()), "正式原命令与观察协议版本不一致");
         }
-        planItems(root);
-        MesPhysicalTransformCommandDTO.Body result = v2 ? convert(root, MesPhysicalTransformCommandDTO.BodyV2.class)
-                : convert(root, MesPhysicalTransformCommandDTO.Body.class);
+		planItems(root, v3 || v4);
+		Class<? extends MesPhysicalTransformCommandDTO.Body> type = switch (version) {
+			case COMMAND_VERSION_V4 -> MesPhysicalTransformCommandDTO.BodyV4.class;
+			case COMMAND_VERSION_V3 -> MesPhysicalTransformCommandDTO.BodyV3.class;
+			case COMMAND_VERSION_V2 -> MesPhysicalTransformCommandDTO.BodyV2.class;
+			default -> MesPhysicalTransformCommandDTO.Body.class;
+		};
+		if (v4) {
+			validateReleasedCommand(root);
+		}
+		var result = convert(root, type);
+		if (result instanceof MesPhysicalTransformCommandDTO.BodyV4 released && !usesJointOutputs(released)) {
+			// 原传输仍保存空规格文本。同物料计算内部沿用原先的未指定规格语义。
+			result.getOutputs().forEach(output -> output.setOutputSpecKey(null));
+		}
         id(result.getExpectedTenantId());
         id(result.getExpectedActorUserId());
         code(result.getExpectedFactoryCode(), "观察工厂", 100);
@@ -87,6 +117,36 @@ public class MesPhysicalTransformCodec {
         commandItems(result);
         return result;
     }
+
+	/** 旧版永久原号仍可查询、恢复及封存。 */
+	public boolean isCommandVersion(String version) {
+		return version != null && Set.of(COMMAND_VERSION, COMMAND_VERSION_V2, COMMAND_VERSION_V3, COMMAND_VERSION_V4)
+				.contains(version);
+	}
+
+	/** 放行来源协议明确独立的目标派工、放行事实及计量版本。 */
+	private void validateReleasedCommand(JsonNode root) {
+		texts(root, "targetArrangeId", "qualityReleaseReceiptId", "outputPolicyVersion");
+		id(root.path("targetArrangeId").textValue());
+		id(root.path("qualityReleaseReceiptId").textValue());
+		String policy = root.path("outputPolicyVersion").textValue();
+		require(Set.of(POLICY_VERSION, POLICY_VERSION_V2).contains(policy), "放行再次转换缺明确工程计量版本");
+		require(root.path("inputs").size() == 1, "请一次选择一条完整放行子库存");
+		for (JsonNode output : root.path("outputs")) {
+			require(output.path("positionCode").textValue().isEmpty() && !"MISSING".equals(output.path("disposition").textValue()),
+					"放行实物转换沿实际库存对象，不能登记未经采集的板位或缺位");
+			if (POLICY_VERSION.equals(policy)) {
+				require(output.path("outputSpecKey").textValue().isEmpty(), "同物料政策没有联产规格");
+			}
+		}
+	}
+
+	/** 执行、冻结和原号回执使用相同计量版本判定。 */
+	public boolean usesJointOutputs(MesPhysicalTransformCommandDTO.Body body) {
+		return body instanceof MesPhysicalTransformCommandDTO.BodyV3
+				|| body instanceof MesPhysicalTransformCommandDTO.BodyV4 released
+						&& POLICY_VERSION_V2.equals(released.getOutputPolicyVersion());
+	}
 
     /**
      * 原号封存请求也是严格文本协议，避免DTO读取时number到字符串的隐式转换。
@@ -104,7 +164,7 @@ public class MesPhysicalTransformCodec {
     /**
      * 两种协议共用字段形状检查，但不混用政策草案与正式命令权限。
      */
-    private void planItems(JsonNode root) {
+    private void planItems(JsonNode root, boolean jointOutput) {
         array(root, "inputs", 1, MAX_SOURCES);
         array(root, "outputs", 1, MAX_OUTPUTS);
         array(root, "allocations", 1, MAX_ALLOCATIONS);
@@ -112,10 +172,16 @@ public class MesPhysicalTransformCodec {
             fields(input, Set.of("stockId", "expectedFingerprint", "quantity"));
             texts(input, "stockId", "expectedFingerprint", "quantity");
         }
-        for (JsonNode output : root.get("outputs")) {
-            fields(output, Set.of("outputKey", "identifier", "objectType", "quantity", "disposition", "positionCode"));
-            texts(output, "outputKey", "identifier", "objectType", "quantity", "disposition", "positionCode");
-        }
+		for (JsonNode output : root.get("outputs")) {
+			Set<String> outputFields = jointOutput
+					? Set.of("outputKey", "identifier", "objectType", "quantity", "disposition", "positionCode", "outputSpecKey")
+					: Set.of("outputKey", "identifier", "objectType", "quantity", "disposition", "positionCode");
+			fields(output, outputFields);
+			texts(output, "outputKey", "identifier", "objectType", "quantity", "disposition", "positionCode");
+			if (jointOutput) {
+				texts(output, "outputSpecKey");
+			}
+		}
         for (JsonNode edge : root.get("allocations")) {
             fields(edge, Set.of("stockId", "outputKey", "quantity"));
             texts(edge, "stockId", "outputKey", "quantity");
@@ -126,6 +192,10 @@ public class MesPhysicalTransformCodec {
      * 登记阶段仅核传输完整性及输出分配；投入当量/工艺/原事实须后续锁内再核。
      */
     private void commandItems(MesPhysicalTransformCommandDTO.Body body) {
+		boolean jointOutput = usesJointOutputs(body);
+		boolean jointDepanel = isJointDepanel(body);
+		require(!jointOutput || body.getInputs().size() == 1 && (jointDepanel || body.getOutputs().size() >= 2),
+				"联产须有一条实际投入，拆分时须有至少两条产出");
         Set<String> inputIds = new HashSet<>();
         for (var input : body.getInputs()) {
             id(input.getStockId());
@@ -141,9 +211,16 @@ public class MesPhysicalTransformCodec {
             code(output.getOutputKey(), "输出键", 100);
             require(!outputQuantities.containsKey(output.getOutputKey()), "输出键不能重复");
             require(Set.of("BATCH", "SN", "TRAVELER").contains(output.getObjectType()), "产出对象未知");
-            require(Set.of("GOOD", "SCRAP", "MISSING").contains(output.getDisposition()), "产出处置未知");
+            require(Set.of("GOOD", "NG", "SCRAP", "MISSING").contains(output.getDisposition()), "产出处置未知");
             boolean absent = "MISSING".equals(output.getDisposition());
             BigDecimal amount = quantity(output.getQuantity(), absent, "产出量");
+			if (jointOutput) {
+				code(output.getOutputSpecKey(), "产出规格键", 100);
+				require(jointDepanel
+								? !output.getPositionCode().isEmpty() && "SN".equals(output.getObjectType())
+								: !absent && output.getPositionCode().isEmpty(),
+						"联产拆板须逐行指定 SN 板位，联产拆分使用无板位的实物");
+			}
             if (absent) {
                 require(amount.signum() == 0 && output.getIdentifier().isEmpty() && "SN".equals(output.getObjectType()),
                         "缺位须零量/空标识/SN位置，不产生实物");
@@ -172,8 +249,15 @@ public class MesPhysicalTransformCodec {
             allocatedOutputs.merge(edge.getOutputKey(), amount, BigDecimal::add);
         }
         require(allocatedInputs.equals(inputIds), "每一来源必须有分配，不能漏源");
-        outputQuantities.forEach((key, amount) -> require(amount.compareTo(allocatedOutputs.getOrDefault(key, BigDecimal.ZERO)) == 0,
-                "产出" + key + "的全部来源分配不完整"));
+		// 登记只证明原命令完整。V3 实物量不能直接与当量比较，待原派工工程锁内计算。
+		if (jointOutput) {
+			var produced = new HashSet<>(outputQuantities.keySet());
+			produced.removeAll(missing);
+			require(allocatedOutputs.keySet().equals(produced), "联产各实际输出须有完整正量分配");
+		} else {
+			outputQuantities.forEach((key, amount) -> require(amount.compareTo(
+					allocatedOutputs.getOrDefault(key, BigDecimal.ZERO)) == 0, "产出" + key + "的全部来源分配不完整"));
+		}
     }
 
     /**
@@ -213,6 +297,44 @@ public class MesPhysicalTransformCodec {
         return result;
     }
 
+	/**
+	 * 读取同一工程定义的联产计量结构。调用方另行验证其来自草案或实际冻结派工。
+	 * @param rawJson 原数学政策草案正文
+	 * @return 按政策版本校验的计算合同，跨单位记录身份仍由工程实际核验
+	 */
+	public MesPhysicalTransformDTO.Policy previewPolicy(String rawJson) {
+		JsonNode draft = tree(rawJson, 256 * 1024);
+		if (!POLICY_VERSION_V2.equals(draft.path("version").textValue())) {
+			return policy(rawJson);
+		}
+		String normalized = MdmPhysicalTransformStandardCodec.policy(rawJson);
+		return convert(tree(normalized, 256 * 1024), MesPhysicalTransformDTO.Policy.class);
+	}
+
+	/** 从 V3 严格命令的逐位结构识别拆板。实际动作还须与锁内原派工政策完全一致。 */
+	public boolean isJointDepanel(MesPhysicalTransformCommandDTO.Body body) {
+		return body instanceof MesPhysicalTransformCommandDTO.BodyV3
+				&& body.getOutputs().stream().anyMatch(output -> !output.getPositionCode().isEmpty());
+	}
+
+	/** 正式联产沿冻结派工核对动作，不能将逐位拆板命令按普通拆分受理。 */
+	public MesPhysicalTransformDTO.Policy commandPolicy(MesPhysicalTransformCommandDTO.BodyV2 body, String configuration) {
+		if (body instanceof MesPhysicalTransformCommandDTO.BodyV4 released) {
+			var frozen = previewPolicy(configuration);
+			require(released.getOutputPolicyVersion().equals(frozen.getVersion()), "放行实物计量版本与所选派工冻结工程不一致");
+			require(Set.of("SPLIT", "REBATCH").contains(frozen.getOperationType()), "目标派工须冻结拆分或转批工程");
+			return frozen;
+		}
+		if (!(body instanceof MesPhysicalTransformCommandDTO.BodyV3)) {
+			return policy(configuration);
+		}
+		var policy = previewPolicy(configuration);
+		String operation = isJointDepanel(body) ? "DEPANEL" : "SPLIT";
+		require(POLICY_VERSION_V2.equals(policy.getVersion()) && operation.equals(policy.getOperationType()),
+				"正式联产命令动作须与原派工冻结的联产工程一致");
+		return policy;
+	}
+
     /**
      * 精确正Long文本，拒绝前导零、超界与浮点转换。
      */
@@ -234,6 +356,15 @@ public class MesPhysicalTransformCodec {
         BigDecimal result = new BigDecimal(value);
         require(result.precision() <= 28 && result.scale() <= 8 && (allowZero ? result.signum() >= 0 : result.signum() > 0),
                 label + "须满足28位有效数字/8位小数及有效正量规则");
+        return result;
+    }
+
+    /** 共同当量由实物量与冻结系数相乘得到，最多保留两者合计的16位小数。 */
+    public BigDecimal derivedEquivalent(String value, String label) {
+        require(value != null && value.matches("(0|[1-9][0-9]{0,27})(\\.[0-9]{1,16})?"),
+                label + "须为精确十进制文本，最多28位整数、16位小数");
+        BigDecimal result = new BigDecimal(value);
+        require(result.signum() > 0, label + "须大于零");
         return result;
     }
 
@@ -334,6 +465,76 @@ public class MesPhysicalTransformCodec {
         require(result != null && result.isObject(), "原转换配置/契约必须是完整JSON对象");
         return result;
     }
+
+	/**
+	 * 读取真实放行原件里的上一层投入。
+	 *
+	 * @param origin 同厂库存的冻结放行原件
+	 * @return 仅多代转换包含上一级放行投入
+	 */
+	public ReleasedInput releasedParent(JsonNode origin) {
+		JsonNode parent = origin.get("releasedInput");
+		JsonNode version = origin.get("lineageVersion");
+		if (parent == null && version == null) {
+			return null;
+		}
+		require(version != null && RELEASE_DESCENDANT_VERSION.equals(version.textValue())
+				&& parent != null && parent.isObject(), "再次转换冻结原件缺上一层放行或协议不完整");
+		return convert(parent, ReleasedInput.class);
+	}
+
+	/**
+	 * 对照各层自己的放行量和分配边，检查实际投入关联、报工身份和循环。
+	 *
+	 * @param released 当前转换直接使用的放行链
+	 */
+	public void verifyReleasedAncestry(ReleasedInput released) {
+		var releases = new HashSet<String>();
+		var executions = new HashSet<String>();
+		var stocks = new HashSet<String>();
+		int level = 0;
+		for (ReleasedInput input = released; input != null; input = input.parent()) {
+			ReleasedInput parent = input.parent();
+			require(++level <= MAX_RELEASE_LEVELS && releases.add(input.qualityReleaseReceiptId())
+					&& executions.add(input.sourceExecutionId()), "多层放行来源超过深度或存在重复");
+			id(input.qualityOriginCaseId());
+			id(input.qualityReleaseReceiptId());
+			id(input.sourceBirthFlowId());
+			id(input.sourceExecutionId());
+			id(input.sourceOutputId());
+			id(input.sourceOutputStockId());
+			if (level > 1 || parent != null || input.sourceStockId() != null) {
+				id(input.sourceStockId());
+				require(stocks.add(input.sourceStockId()) && !input.sourceStockId().equals(input.sourceOutputStockId()),
+						"多层放行投入库存重复或指向原隔离库存");
+			}
+			code(input.unit(), "原放行实物单位", 100);
+			quantity(input.quantity(), false, "原放行实物量");
+			code(input.equivalentUnit(), "原放行共同当量单位", 100);
+			BigDecimal expected = derivedEquivalent(input.equivalentQuantity(), "原放行共同当量");
+			var shares = input.shares();
+			require(shares != null && !shares.isEmpty() && shares.size() <= MAX_SOURCES
+					&& (parent == null || shares.size() == 1), "放行来源缺对应的实际分配");
+			var allocations = new HashSet<String>();
+			BigDecimal total = BigDecimal.ZERO;
+			for (var share : shares) {
+				require(share != null && allocations.add(share.allocationId()), "上游放行分配缺失或重复");
+				id(share.allocationId());
+				id(share.sourceStockId());
+				id(share.outFlowId());
+				code(share.sourceUnit(), "上游投入库存单位", 100);
+				if (parent == null) {
+					id(share.sourceReportId());
+				} else {
+					require(share.sourceReportId() == null && share.sourceStockId().equals(parent.sourceStockId())
+							&& share.sourceUnit().equals(parent.unit()) && !share.outFlowId().equals(parent.sourceBirthFlowId()),
+							"多层转换的直接投入与上一层放行库存或扣料流水不一致");
+				}
+				total = total.add(derivedEquivalent(share.equivalentQuantity(), "本层放行分配当量"));
+			}
+			require(total.compareTo(expected) == 0, "上游放行分配与本层原共同当量不一致");
+		}
+	}
 
     private void fields(JsonNode value, Set<String> expected) {
         require(value != null && value.isObject() && value.size() == expected.size(), "转换正文缺字段或包含未声明字段");

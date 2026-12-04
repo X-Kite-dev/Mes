@@ -2,6 +2,8 @@ package com.kitex.mom.mes.mapper;
 
 import com.kitex.mom.mes.dto.MesDispatchHistoryDTO.Query;
 import com.kitex.mom.mes.dto.MesDispatchReportOutputDTO;
+import com.kitex.mom.mes.dto.MesReworkPieceSource;
+import com.baomidou.mybatisplus.annotation.InterceptorIgnore;
 import com.kitex.mom.mes.entity.MesDispatchHistoryNoteEntity;
 import com.kitex.mom.mes.entity.MesInspectionGenRecordEntity;
 import com.kitex.mom.mes.entity.MesStationPassRecordEntity;
@@ -17,6 +19,39 @@ import java.util.List;
 
 @Mapper
 public interface MesDispatchHistoryMapper {
+	/** 只认原报工唯一的实物余额；质量事件须已在同工单工序应用，实物仍处于质量锁定。 */
+	@InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+	@Select("""
+			WITH candidates AS (
+			    SELECT s.* FROM mom_mes.mes_warehouse_live_stock s
+			    WHERE s.tenant_id=#{origin.tenantId} AND s.factory_code=#{origin.factoryCode}
+			      AND s.source_report_id=#{report} AND s.del_flag='0' AND s.num IS DISTINCT FROM 0
+			    LIMIT 2
+			)
+			SELECT s.id::text AS id, s.warehouse_code, s.site_code
+			FROM candidates s
+			JOIN mom_mes.mes_task_report r ON r.id=s.source_report_id AND r.tenant_id=s.tenant_id
+			  AND r.factory_code=s.factory_code AND r.del_flag='0' AND r.task_code=#{origin.taskCode}
+			  AND r.produce_task_code=s.produce_task_code AND r.transfer_code=s.mat_barcode
+			JOIN mom_mes.mes_production_good_stock_birth b ON b.stock_id=s.id AND b.tenant_id=s.tenant_id
+			  AND b.factory_code=s.factory_code AND b.source_report_id=r.id
+			JOIN mom_mes.mes_inspection_event_application a ON a.id=#{event} AND a.tenant_id=s.tenant_id
+			  AND a.factory_code=s.factory_code AND a.inspection_id=#{origin.inspectionId}
+			  AND a.event_fingerprint=#{fingerprint}
+			JOIN mom_mes.mes_inspection_event_state c ON c.id=a.gen_record_id AND c.last_event_id=a.id
+			  AND c.tenant_id=a.tenant_id AND c.factory_code=a.factory_code AND c.inspection_id=a.inspection_id
+			  AND c.last_fingerprint=a.event_fingerprint AND c.last_sequence=a.sequence_no
+			  AND c.task_code=r.task_code AND c.produce_task_code=r.produce_task_code AND c.status='ACTIVE'
+			WHERE (SELECT count(*) FROM candidates)=1 AND s.num=1 AND s.status='1'
+			  AND s.inspection_status='PENDING' AND s.quality_case_id IS NULL AND s.disposition_hold_id IS NULL
+			  AND s.mat_code=#{origin.materialCode} AND s.produce_task_code=#{origin.operationCode}
+			  AND s.mat_barcode=#{canonical} AND s.mat_unit=#{unit}
+			  AND r.quality_pending_num=1 AND r.quality_released_num=0 AND r.quality_rejected_num=0
+			""")
+	MesReworkPieceSource.Stock pendingReworkStock(@Param("origin") MesReworkPieceSource.Query origin,
+			@Param("event") long event, @Param("fingerprint") String fingerprint, @Param("report") long report,
+			@Param("canonical") String canonical, @Param("unit") String unit);
+
 	/** 原报工及其派工班次的只读查询结果，保留全部质量证据以便逐笔核验。 */
 	@Getter
 	@Setter
@@ -29,14 +64,63 @@ public interface MesDispatchHistoryMapper {
 
 		/** 本次单件查询的所有命中是否都把输入码记为规范码，含已冲销的同码旧报工。 */
 		private Boolean canonicalMatchOnly;
+
+		/** 权威查询已证明本笔报工和后生成末检属于同一冻结份额。 */
+		private Boolean lateLast;
 	}
 
 	/** 按派工的原组织、工单及工序精确读取一笔报工留存的质量依据。 */
 	MesTaskReportEntity reportQualitySource(@Param("a") MesTaskArrangeEntity arrange, @Param("reportId") long reportId);
 
+	/** 返回当前 MES 连接有权调用的后生成末检取证章节号，均不可用时为 0。 */
+	int lateLastInstalledVersion();
+
+	/** 校验运行角色的原账读取目录，仅在第 551 节已安装并有执行权时调用。 */
+	boolean lateLastSourceReady();
+
+	/** 核当前连接的取证版本与原账读取权；缺任一条件时仍可查已写入原报工的任务引用。 */
+	default int lateLastProofVersion() {
+		int version = lateLastInstalledVersion();
+		return version > 0 && lateLastSourceReady() ? version : 0;
+	}
+
+	/**
+	 * 从已授权的派工和原报工核唯一的后生成末检任务。
+	 * @param arrange 当前工厂内已核实的唯一派工
+	 * @param reportId 该派工的原有效报工主键
+	 * @param proofVersion 已核安装和执行权限的取证章节号
+	 * @return 带正式报检记录主键和申请号的任务，来源未核实时为空
+	 */
+	MesInspectionGenRecordEntity lateLastInspection(@Param("a") MesTaskArrangeEntity arrange,
+			@Param("reportId") long reportId, @Param("proofVersion") int proofVersion);
+
+	/**
+	 * 核对已授权派工所属的稳定工艺节点及原工单性质。稳定节点必须由同一工单内的唯一实际工序证明。
+	 * @param arrange 已核对实际组织及唯一来源的原派工
+	 * @return 原生产归属，缺少原工单或实际工序时为空
+	 */
+	HandoverProductionBasis handoverProductionBasis(@Param("a") MesTaskArrangeEntity arrange);
+
+	/**
+	 * @param routeNodeCode 冻结节点编码，旧派工缺失或原工序不一致时为空
+	 * @param ordinaryOrder 原工单没有返工来源标记
+	 */
+	record HandoverProductionBasis(String routeNodeCode, boolean ordinaryOrder) {
+	}
+
 	/** 从同组织、工单和实际工序任务按报工主键翻页；原报检及证据指纹由服务逐行核实。 */
 	List<InspectionCandidate> inspectionReports(@Param("a") MesTaskArrangeEntity arrange,
-			@Param("idPattern") String idPattern, @Param("after") long after, @Param("limit") int limit);
+			@Param("idPattern") String idPattern, @Param("after") long after, @Param("limit") int limit,
+			@Param("late") LateLastOrigin late);
+
+	/**
+	 * @param inspectionId 已定位的唯一 QMS 末检任务主键
+	 * @param recordId 与本次末检匹配的 MES 生成记录主键
+	 * @param requestId 已核实的原建单请求号
+	 * @param proofVersion 已核安装和执行权限的取证章节号
+	 */
+	record LateLastOrigin(long inspectionId, long recordId, String requestId, int proofVersion) {
+	}
 
 	/** 反查本厂已成功建立该 QMS 任务的原报检，最多两行以识别歧义。 */
 	List<MesInspectionGenRecordEntity> inspectionOrigins(@Param("tenant") Long tenant, @Param("factory") String factory,
@@ -44,10 +128,15 @@ public interface MesDispatchHistoryMapper {
 
 	/** 普通检验任务从已核实的原报检进入，沿相同的工单和实际工序取一页候选。 */
 	List<InspectionCandidate> inspectionTaskCandidates(@Param("a") MesInspectionGenRecordEntity origin,
-			@Param("idPattern") String idPattern, @Param("after") long after, @Param("limit") int limit);
+			@Param("idPattern") String idPattern, @Param("after") long after, @Param("limit") int limit,
+			@Param("late") LateLastOrigin late);
 
 	/** 入库下钻按主键直接核本工序报工，随后仍须匹配冻结质量凭证。 */
 	MesTaskReportEntity inspectionTaskReport(@Param("a") MesInspectionGenRecordEntity origin, @Param("reportId") long reportId);
+
+	/** 从入库和计划下钻的原报工主键校验后生成末检关联，复用列表的同一份额核对。 */
+	boolean inspectionTaskLateLastReport(@Param("a") MesInspectionGenRecordEntity origin,
+			@Param("reportId") long reportId, @Param("late") LateLastOrigin late);
 
 	/** 在本次送检的整个工序中按原报工规范码或当次提交码精确查找，最多两行用于识别歧义。 */
 	List<InspectionCandidate> inspectionPieceReports(@Param("a") MesInspectionGenRecordEntity origin,

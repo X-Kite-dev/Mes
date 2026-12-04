@@ -2,8 +2,10 @@ package com.kitex.mom.plan.controller;
 
 import com.kitex.common.core.util.R;
 import com.kitex.common.log.annotation.SysLog;
+import com.kitex.mom.plan.dto.PlnApsInboundFeedbackDTO;
 import com.kitex.mom.plan.dto.PlnApsMesDispatchDTO;
 import com.kitex.mom.plan.service.PlnApsDispatchService;
+import com.kitex.mom.plan.service.impl.PlnApsInboundFeedbackService;
 import com.kitex.mom.plan.task.PlnApsMesDispatchWorker;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
@@ -24,6 +26,7 @@ import org.springframework.web.bind.annotation.*;
 public class PlnApsDispatchController {
 
     private final PlnApsDispatchService dispatchService;
+    private final PlnApsInboundFeedbackService inboundFeedback;
     private final PlnApsMesDispatchWorker worker;
 
     /** 查询当前实名工厂内指定下达原单及接单回执，两个编号只选其一。 */
@@ -33,6 +36,14 @@ public class PlnApsDispatchController {
     public R<PlnApsMesDispatchDTO.OriginalDispatch> original(@RequestParam(required = false) String publishRequestId,
             @RequestParam(required = false) Long outboxId) {
         return R.ok(dispatchService.readOriginal(publishRequestId, outboxId));
+    }
+
+    /** 查询原发布中所选计划的成品回写，由服务端核对实际工厂和原接单范围。 */
+    @GetMapping("/original/inbound-feedback")
+    @Operation(summary = "按原发布下达单和来源计划核对 PLAN 成品回写")
+    @PreAuthorize("@pms.hasPermission('plan_plnSchedulingRule_view') && @pms.hasPermission('pln_plnIssue_view')")
+    public R<PlnApsInboundFeedbackDTO> inboundFeedback(@RequestParam Long outboxId, @RequestParam Long issueId) {
+        return R.ok(inboundFeedback.read(outboxId, issueId));
     }
 
     @GetMapping("/case/{caseId}")

@@ -15,6 +15,26 @@ import java.time.LocalDateTime;
  */
 @Mapper
 public interface MesPhysicalPositionSurveyMapper extends BaseMapper<MesPhysicalPositionSurveyEntity> {
+	/** 一次读取原采集及全部已保存子账，各子账仍由服务核对实际工厂。 */
+	String COMPLETE_LEDGER = """
+			SELECT s.*, jsonb_build_object(
+			    'sources', coalesce((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.stock_id)
+			        FROM mom_mes.mes_physical_position_source c WHERE c.survey_id = s.id AND c.tenant_id = s.tenant_id), '[]'::jsonb),
+			    'positions', coalesce((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.position_code)
+			        FROM mom_mes.mes_physical_position_slot c WHERE c.survey_id = s.id AND c.tenant_id = s.tenant_id), '[]'::jsonb),
+			    'allocations', coalesce((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.position_code, c.stock_id)
+			        FROM mom_mes.mes_physical_position_allocation c WHERE c.survey_id = s.id AND c.tenant_id = s.tenant_id), '[]'::jsonb),
+			    'operations', coalesce((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.revision)
+			        FROM mom_mes.mes_physical_position_operation c WHERE c.survey_id = s.id AND c.tenant_id = s.tenant_id), '[]'::jsonb)
+			)::text AS ledger_snapshot
+			FROM mom_mes.mes_physical_position_survey s
+			""";
+
+	/** 历史拼板追溯按真实工厂和明确原采集 ID 读原件，无需业务写锁。 */
+	@InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+	@Select(COMPLETE_LEDGER + "WHERE (s.id, s.tenant_id, s.factory_code) = (#{survey}, #{tenant}, #{factory})")
+	MesPhysicalPositionSurveyEntity traceById(@Param("tenant") long tenant, @Param("factory") String factory,
+			@Param("survey") long survey);
     /**
      * 永久原号采用独立版本域；try锁不等待另一端或旧未知事务。
      */
@@ -26,15 +46,7 @@ public interface MesPhysicalPositionSurveyMapper extends BaseMapper<MesPhysicalP
      * 不经逻辑删除或工厂改写隐藏同租户原号，服务核实际原工厂后才交付原文。
      */
     @InterceptorIgnore(dataPermission = "true")
-    @Select("SELECT s.*, jsonb_build_object('sources',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.stock_id) "
-            + "FROM mes_physical_position_source c WHERE c.survey_id=s.id AND c.tenant_id=s.tenant_id),'[]'::jsonb),"
-            + "'positions',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.position_code) FROM mes_physical_position_slot c "
-            + "WHERE c.survey_id=s.id AND c.tenant_id=s.tenant_id),'[]'::jsonb),"
-            + "'allocations',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.position_code,c.stock_id) "
-            + "FROM mes_physical_position_allocation c WHERE c.survey_id=s.id AND c.tenant_id=s.tenant_id),'[]'::jsonb),"
-            + "'operations',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.revision) FROM mes_physical_position_operation c "
-            + "WHERE c.survey_id=s.id AND c.tenant_id=s.tenant_id),'[]'::jsonb))::text AS ledger_snapshot "
-            + "FROM mes_physical_position_survey s WHERE s.tenant_id=#{tenantId} AND s.request_id=#{requestId}")
+    @Select(COMPLETE_LEDGER + "WHERE s.tenant_id = #{tenantId} AND s.request_id = #{requestId}")
     MesPhysicalPositionSurveyEntity permanent(@Param("tenantId") Long tenantId, @Param("requestId") String requestId);
 
     /**
@@ -48,16 +60,8 @@ public interface MesPhysicalPositionSurveyMapper extends BaseMapper<MesPhysicalP
      * 正式转换按精确主键锁已确认原账，不按母码或最近时间猜位置记录。
      */
     @InterceptorIgnore(dataPermission = "true")
-    @Select("SELECT s.*, jsonb_build_object('sources',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.stock_id) "
-            + "FROM mes_physical_position_source c WHERE c.survey_id=s.id AND c.tenant_id=s.tenant_id),'[]'::jsonb),"
-            + "'positions',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.position_code) FROM mes_physical_position_slot c "
-            + "WHERE c.survey_id=s.id AND c.tenant_id=s.tenant_id),'[]'::jsonb),"
-            + "'allocations',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.position_code,c.stock_id) "
-            + "FROM mes_physical_position_allocation c WHERE c.survey_id=s.id AND c.tenant_id=s.tenant_id),'[]'::jsonb),"
-            + "'operations',COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.revision) FROM mes_physical_position_operation c "
-            + "WHERE c.survey_id=s.id AND c.tenant_id=s.tenant_id),'[]'::jsonb))::text AS ledger_snapshot "
-            + "FROM mes_physical_position_survey s WHERE s.id=#{surveyId} AND s.tenant_id=#{tenantId} "
-            + "AND s.factory_code=#{factoryCode} FOR UPDATE NOWAIT")
+    @Select(COMPLETE_LEDGER + "WHERE s.id = #{surveyId} AND s.tenant_id = #{tenantId} "
+            + "AND s.factory_code = #{factoryCode} FOR UPDATE NOWAIT")
     MesPhysicalPositionSurveyEntity lockedById(@Param("tenantId") Long tenantId, @Param("factoryCode") String factoryCode,
                                                @Param("surveyId") Long surveyId);
 
@@ -96,4 +100,18 @@ public interface MesPhysicalPositionSurveyMapper extends BaseMapper<MesPhysicalP
     @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
     @Select("SELECT \"mom_mes\".mom_physical_position_ready()")
     Boolean ready();
+
+    /**
+     * 独立探测联产板位守卫；未升级的库仍能读取原观察及办理 V1。
+     */
+    @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+    @Select("SELECT to_regprocedure('mom_mes.physical_transform_coproduct_survey_ready_489()') IS NOT NULL")
+    Boolean jointReadinessAvailable();
+
+    /**
+     * 当前联产板位采集、原件和异岗确认的完整实际目录。
+     */
+    @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+    @Select("SELECT mom_mes.physical_transform_coproduct_survey_ready_489()")
+    Boolean jointReady();
 }

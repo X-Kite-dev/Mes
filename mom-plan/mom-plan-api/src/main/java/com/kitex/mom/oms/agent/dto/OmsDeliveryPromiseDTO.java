@@ -102,6 +102,8 @@ public final class OmsDeliveryPromiseDTO {
     @Data
     @Accessors(chain = true)
     public static class LineAssessment {
+        /** 销售交付行精确主键，跨浏览器和调查 JSON 保留长整型精度。 */
+        @com.fasterxml.jackson.databind.annotation.JsonSerialize(using = com.fasterxml.jackson.databind.ser.std.ToStringSerializer.class)
         private Long orderDetailId;
         private String productCode;
         private String productName;
@@ -123,12 +125,37 @@ public final class OmsDeliveryPromiseDTO {
          * HIGH、MEDIUM、LOW。
          */
         private String confidence;
+        /** 当前交付行有返工事实时，按正式成品计划展示本次取证余额与交期风险。 */
+        private ReworkReview reworkReview;
         private String overallFulfillmentStatus;
         private String riskLevel;
         private List<Scenario> scenarios = new ArrayList<>();
         private List<String> blockers = new ArrayList<>();
         private List<String> evidenceRefs = new ArrayList<>();
     }
+
+    /**
+     * @param scopeState VERIFIED 已核原计划，PARTIAL 数量或覆盖范围待核，SOURCE_GAP 归属待核
+     * @param needsReview 本行依靠生产补足时，是否还须核实返工、拒绝或待核数量
+     * @param totalPlans 本次已识别的返工计划总数
+     * @param plans 本次冻结的计划明细，最多八项，单位同交付行成品
+     */
+    public record ReworkReview(String scopeState, boolean needsReview, int totalPlans, List<ReworkPlan> plans) {}
+
+    /**
+     * @param planId 原生产计划主键文本
+     * @param planNo 原生产计划号
+     * @param scheduledEnd 原计划排程结束日期
+     * @param daysFromPromise 排程结束日减当前承诺日的自然日数，正数为晚
+     * @param sent 原计划归属的累计送返量，以下数量均采用十进制文本
+     * @param completed 累计返工完工
+     * @param released 累计复检放行
+     * @param rejected 累计复检拒绝
+     * @param inWork 送返减完工
+     * @param awaitingInspection 完工减放行、拒绝，未知时为空
+     */
+    public record ReworkPlan(String planId, String planNo, LocalDate scheduledEnd, Long daysFromPromise,
+            String sent, String completed, String released, String rejected, String inWork, String awaitingInspection) {}
 
     @Data
     @Accessors(chain = true)

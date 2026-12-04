@@ -5,9 +5,11 @@ import static com.kitex.mom.qms.service.impl.QmsReworkResultCodec.require;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.kitex.common.core.util.R;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.kitex.common.data.orgFilter.FactoryContextHolder;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.mom.mes.api.feign.RemoteMesTaskService;
+import com.kitex.mom.mes.dto.MesPieceReworkEpochResultDTO;
 import com.kitex.mom.mes.dto.MesReworkInspectionDeliveryDTO;
 import com.kitex.mom.mes.dto.MesReworkInspectionResultDTO;
 import com.kitex.mom.qms.entity.QmsReworkOrderEntity;
@@ -48,6 +50,9 @@ public class QmsReworkResultWorker {
                         TenantContextHolder.getTenantId(),
                         FactoryContextHolder.getFactoryCode());
         require(order != null, "复检协调单已不存在，禁止投递");
+        if (orders.isTerminalPieceRework(order)) {
+            return false;
+        }
         // 与生产写入同序：先协调单，再队列；未确认旧件不被后续结果越过。
         var row =
                 outbox.selectOne(
@@ -115,6 +120,46 @@ public class QmsReworkResultWorker {
                 null,
                 now);
         return true;
+    }
+
+    /**
+     * 发送指定新完工的不可变复检结果。等待 MES 确认，同号状态未知保留至后续重试。
+     */
+    @Transactional(rollbackFor = Exception.class, propagation = Propagation.REQUIRES_NEW)
+    public boolean deliverEpoch(Long eventId) {
+        scope();
+        require(outbox.epochInstalled(), "新复检发送队列未就绪");
+        Long tenant = TenantContextHolder.getTenantId();
+        String factory = FactoryContextHolder.getFactoryCode();
+        String locked = outbox.lockEpoch(tenant, factory, eventId);
+        if (locked == null) {
+            return false;
+        }
+        var envelope = QmsInspectionBasisJson.read(locked, JsonNode.class);
+        String original = envelope.path("payload").asText();
+        String fingerprint = envelope.path("fingerprint").asText();
+        var facts = QmsInspectionBasisJson.read(original, JsonNode.class);
+        require(QmsInspectionBasisJson.sha(original).equals(fingerprint)
+                && facts.path("tenantId").asText().equals(tenant.toString())
+                && facts.path("factoryCode").asText().equals(factory)
+                && facts.path("eventId").asText().equals(eventId.toString()), "新复检投递原件身份不一致");
+        var command = new MesPieceReworkEpochResultDTO(
+                facts.path("caseRequestId").asText(), facts.path("completionRequestId").asText(),
+                facts.path("completionVersion").asInt(), facts.path("reportId").asText(),
+                facts.path("completionReceiptId").asText(), facts.path("inspectionId").asText(),
+                eventId.toString(), facts.path("sequence").asInt(), fingerprint,
+                facts.path("conclusion").asText(), facts.path("total").asInt(),
+                facts.path("usable").asInt(), facts.path("handled").asInt());
+        boolean delivered;
+        try {
+            R<Boolean> response = mes.syncPieceReworkEpochResult(command);
+            delivered = response != null && response.isOk() && Boolean.TRUE.equals(response.getData());
+        } catch (RuntimeException unavailable) {
+            delivered = false;
+        }
+        String outcome = outbox.confirmEpoch(tenant, factory, eventId, delivered);
+        require(outcome != null, "新复检发送回执保存失败");
+        return "DELIVERED".equals(outcome);
     }
 
     private void failure(

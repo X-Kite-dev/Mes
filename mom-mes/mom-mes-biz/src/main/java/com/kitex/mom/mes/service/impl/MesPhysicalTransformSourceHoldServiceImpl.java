@@ -4,11 +4,13 @@ import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.mes.dto.MesPhysicalTransformCommandDTO;
+import com.kitex.mom.mes.dto.MesPhysicalTransformSourceBundleDTO;
 import com.kitex.mom.mes.dto.MesPhysicalTransformSourceHoldDTO;
 import com.kitex.mom.mes.entity.MesPhysicalTransformCommandEntity;
 import com.kitex.mom.mes.entity.MesPhysicalTransformSourceClaimEntity;
 import com.kitex.mom.mes.entity.MesPhysicalTransformSourceHoldEntity;
 import com.kitex.mom.mes.mapper.MesPhysicalTransformCommandMapper;
+import com.kitex.mom.mes.mapper.MesPhysicalTransformExecutionMapper;
 import com.kitex.mom.mes.mapper.MesPhysicalTransformSourceClaimMapper;
 import com.kitex.mom.mes.mapper.MesPhysicalTransformSourceHoldMapper;
 import com.kitex.mom.mes.service.MesPhysicalTransformSourceHoldService;
@@ -38,9 +40,11 @@ public class MesPhysicalTransformSourceHoldServiceImpl
         implements MesPhysicalTransformSourceHoldService {
     private final MesPhysicalTransformCommandMapper commands;
     private final MesPhysicalTransformSourceClaimMapper claims;
+    private final MesPhysicalTransformExecutionMapper executionLedger;
     private final MesPhysicalTransformCodec codec;
     private final MesPhysicalTransformSourceHoldCodec holdCodec;
     private final MesPhysicalTransformSourceFreezeService sources;
+    private final MesPhysicalTransformReleasedSourceService releasedSources;
     private final MesPhysicalTransformSourceScopeLock scope;
     private final MesActualFactoryAccessService factoryAccess;
     private final PlatformTransactionManager transactionManager;
@@ -69,7 +73,24 @@ public class MesPhysicalTransformSourceHoldServiceImpl
             requireReady(); // SUE目录保护锁内再次核验，不能信锁前可能被禁用的typed守卫。
             // 原号锁后取原命令NOWAIT行锁，避免外部事务持父行时FK隐性无限等待。
             assertCommand(commands.locked(owner.tenantId(), requestId), owner);
-            var bundle = sources.lockAndRead(body.getInputs().stream().map(row -> row.getStockId()).toList());
+			if (body instanceof MesPhysicalTransformCommandDTO.BodyV3) {
+				require(executionLedger.supportsJointOutput(), "正式联产保护尚未部署，未占用投入库存");
+				if (codec.isJointDepanel(body)) {
+					require(executionLedger.supportsJointDepanel(), "联产拆板保护尚未部署，未占用投入库存");
+				}
+			}
+            // 滚动部署失去 NG 入库及建案保护时，本次不能新冻结来源。已有占用仍可按原号查或取消。
+            if (body.getOutputs().stream().anyMatch(output -> "NG".equals(output.getDisposition()))) {
+                require(executionLedger.supportsNgOutput(), "转换 NG 隔离尚未启用，未占用本次投入库存");
+            }
+            MesPhysicalTransformSourceBundleDTO bundle;
+            if (body instanceof MesPhysicalTransformCommandDTO.BodyV4 released) {
+                require(executionLedger.supportsReleasedSourceTransform(), "放行实物再次转换保护尚未部署，未占用投入库存");
+                bundle = releasedSources.lockAndRead(body.getInputs().get(0).getStockId(), released.getTargetArrangeId(),
+                        released.getQualityReleaseReceiptId());
+            } else {
+                bundle = sources.lockAndRead(body.getInputs().stream().map(row -> row.getStockId()).toList());
+            }
             var frozen = holdCodec.freeze(command.getId().toString(), requestId, fingerprint,
                     (MesPhysicalTransformCommandDTO.BodyV2) body, bundle);
             var row = new MesPhysicalTransformSourceHoldEntity().setFactoryCode(owner.factoryCode())

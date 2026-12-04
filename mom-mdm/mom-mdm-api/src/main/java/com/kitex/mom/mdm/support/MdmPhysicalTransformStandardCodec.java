@@ -8,12 +8,14 @@ import com.fasterxml.jackson.databind.module.SimpleModule;
 import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.mom.mdm.dto.MdmPhysicalTransformStandardDTO;
+import com.kitex.mom.mdm.entity.MdmProcessRouteWorkingEntity;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -21,6 +23,9 @@ import java.util.Set;
  */
 public final class MdmPhysicalTransformStandardCodec {
     public static final String VERSION = "MES_PHYSICAL_ENGINEERING_V1";
+    public static final String CO_PRODUCT_POLICY_VERSION = "MES_PHYSICAL_TRANSFORM_POLICY_V2";
+    private static final Set<String> OUTPUT_SPECIFICATION_FIELDS = Set.of("outputSpecKey", "role", "materialCode", "unit",
+            "objectType", "equivalenceFactor", "unitConversionId", "qualityMode", "positionCodes");
     private static final ObjectMapper JSON = JsonMapper.builder(JsonFactory.builder()
                     .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build())
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
@@ -110,16 +115,18 @@ public final class MdmPhysicalTransformStandardCodec {
     }
 
     /**
-     * 九字段与MES数学政策一致；当前不将NONE登记为工程标准。
+     * 核对旧同物料或联产转换政策，按文本归一精确系数。联产规格保留材料、原生单位与共同当量。
      */
     public static String policy(String raw) {
         JsonNode root = object(raw, 256 * 1024);
         Set<String> stringKeys = Set.of("version", "operationType", "inputObjectType", "outputObjectType",
                 "inputUnit", "outputUnit", "equivalenceFactor");
-        require(root.size() == 9 && root.has("partialInputAllowed") && root.has("positionCodes"), "转换政策字段不完整或含未知字段");
+        boolean coProduct = CO_PRODUCT_POLICY_VERSION.equals(root.path("version").textValue());
+        require(root.size() == (coProduct ? 10 : 9) && root.has("partialInputAllowed") && root.has("positionCodes"),
+                "转换政策字段不完整或含未知字段");
         for (String key : stringKeys) require(root.path(key).isTextual(), "转换政策必须是文本：" + key);
         require(root.path("partialInputAllowed").isBoolean() && root.path("positionCodes").isArray(), "部分投入/位置集合类型不正确");
-        require("MES_PHYSICAL_TRANSFORM_POLICY_V1".equals(root.path("version").textValue()), "转换数学政策版本未知");
+        require(coProduct || "MES_PHYSICAL_TRANSFORM_POLICY_V1".equals(root.path("version").textValue()), "转换数学政策版本未知");
         require(Set.of("SPLIT", "MERGE", "REBATCH", "DEPANEL").contains(root.path("operationType").textValue()), "转换动作未知");
         require(Set.of("BATCH", "SN", "TRAVELER", "PANEL").contains(root.path("inputObjectType").textValue())
                 && Set.of("BATCH", "SN", "TRAVELER").contains(root.path("outputObjectType").textValue()), "转换对象类型未知");
@@ -138,15 +145,76 @@ public final class MdmPhysicalTransformStandardCodec {
             require(position.isTextual(), "工程位置编码必须是文本");
             require(positions.add(code(position.textValue(), 100, "工程位置")), "工程位置不能重复");
         }
-        if (panel)
+        // 已有同物料拆板以 SN 件数为当量，V2 改由各板位自己的规格声明守恒计量。
+        if (panel && !coProduct) {
             require(factor.stripTrailingZeros().scale() <= 0 && factor.compareTo(BigDecimal.valueOf(positions.size())) <= 0,
                     "拆板一母单位须为完整SN当量且不超过完整位置数量");
+        }
         require(!"SN".equals(root.path("inputObjectType").textValue()) || !root.path("partialInputAllowed").booleanValue(),
                 "SN不允许部分投入");
-        require(!panel || !root.path("partialInputAllowed").booleanValue() || factor.compareTo(BigDecimal.ONE) == 0,
+        require(coProduct || !panel || !root.path("partialInputAllowed").booleanValue() || factor.compareTo(BigDecimal.ONE) == 0,
                 "部分拆板须沿同单位位置余额，不能投入分数面板");
         ((com.fasterxml.jackson.databind.node.ObjectNode) root).put("equivalenceFactor", amount(factor));
+        if (coProduct) {
+            normalizeOutputSpecifications(root, positions, panel);
+        }
         return snapshot(root);
+    }
+
+    /**
+     * 每个现场产出引用自己的工程规格。共同单位仅用于守恒，逐条库存保留规格约定的原生单位。
+     * 布局为拼板时，每个位置归唯一规格，回查时可分辨同板的不同成品和零量缺位。
+     */
+    private static void normalizeOutputSpecifications(JsonNode policy, Set<String> positions, boolean panel) {
+        require(panel || "SPLIT".equals(policy.path("operationType").textValue()), "联产工程只接受拆分或拆板动作");
+        JsonNode specifications = policy.path("outputSpecifications");
+        require(specifications.isArray() && specifications.size() >= 2 && specifications.size() <= 100,
+                "联产须登记2至100条产出规格");
+
+        Set<String> keys = new HashSet<>();
+        Set<String> materials = new HashSet<>();
+        Set<String> assignedPositions = new HashSet<>();
+        int primaryCount = 0;
+        for (JsonNode specification : specifications) {
+            require(specification.isObject() && specification.size() == OUTPUT_SPECIFICATION_FIELDS.size()
+                    && OUTPUT_SPECIFICATION_FIELDS.stream().allMatch(specification::has), "联产产出规格字段不完整或含未知字段");
+            require(OUTPUT_SPECIFICATION_FIELDS.stream().filter(key -> !"positionCodes".equals(key))
+                    .allMatch(key -> specification.path(key).isTextual()), "联产产出规格的编码、单位与比例须为文本");
+            String key = code(specification.path("outputSpecKey").textValue(), 100, "产出规格编码");
+            require(keys.add(key), "产出规格编码重复：" + key);
+            materials.add(code(specification.path("materialCode").textValue(), 100, "产出物料编码"));
+            String unit = code(specification.path("unit").textValue(), 100, "产出原生单位");
+            String role = specification.path("role").textValue();
+            String objectType = specification.path("objectType").textValue();
+            String qualityMode = specification.path("qualityMode").textValue();
+            require(Set.of("PRIMARY", "CO_PRODUCT", "BY_PRODUCT", "RESIDUAL").contains(role), "产出角色无效：" + key);
+            require(Set.of("BATCH", "SN", "TRAVELER").contains(objectType) && (!panel || "SN".equals(objectType)),
+                    "产出对象与动作不匹配：" + key);
+            require(Set.of("DIRECT", "INSPECTION").contains(qualityMode), "产出质量模式无效：" + key);
+            if ("PRIMARY".equals(role)) {
+                primaryCount++;
+                require(objectType.equals(policy.path("outputObjectType").textValue()), "主产出对象与联产政策摘要不一致");
+            }
+
+            BigDecimal factor = quantity(specification.path("equivalenceFactor").textValue());
+            String conversion = specification.path("unitConversionId").textValue();
+            if (unit.equals(policy.path("outputUnit").textValue())) {
+                require(conversion.isEmpty() && factor.compareTo(BigDecimal.ONE) == 0, "同单位产出须按1计量且无换算行：" + key);
+            } else {
+                id(conversion);
+            }
+            ((com.fasterxml.jackson.databind.node.ObjectNode) specification).put("equivalenceFactor", amount(factor));
+
+            JsonNode assigned = specification.path("positionCodes");
+            require(assigned.isArray() && (panel ? !assigned.isEmpty() && assigned.size() <= positions.size() : assigned.isEmpty()),
+                    "产出规格的板位与动作不匹配：" + key);
+            for (JsonNode position : assigned) {
+                require(position.isTextual() && positions.contains(position.textValue()) && assignedPositions.add(position.textValue()),
+                        "板位须属于完整布局且只能归一个产出规格：" + key);
+            }
+        }
+        require(primaryCount == 1 && materials.size() >= 2, "须明确一个主产出规格及至少两种实际产出物料");
+        require(assignedPositions.equals(positions), "联产规格须覆盖实际完整板位布局");
     }
 
     /**
@@ -208,6 +276,18 @@ public final class MdmPhysicalTransformStandardCodec {
         } catch (Exception exception) {
             throw new CheckedException("无法生成完整工程正文");
         }
+    }
+
+    /**
+     * 转换工程冻结实际路线节点。画布会话键和新增意图没有数据库列，不能参与原依赖比较。
+     *
+     * @param working 已从实际节点表读取的路线工序
+     * @return 可与实际节点表逐列校验的原工程快照
+     */
+    public static JsonNode routeWorkingDependency(MdmProcessRouteWorkingEntity working) {
+        var row = entityFacts(working);
+        row.remove(List.of("clientNodeKey", "newNode"));
+        return row;
     }
 
     /**

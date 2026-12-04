@@ -2,6 +2,7 @@ package com.kitex.mom.wms.service.outBill;
 
 import com.kitex.mom.wms.service.impl.externalinventory.ExternalLossContext;
 import cn.hutool.core.bean.BeanUtil;
+import com.kitex.mom.wms.service.special.WmsOutsourceMoveContext;
 import com.kitex.mom.wms.service.special.WmsSpecialExecutionContext;
 import cn.hutool.core.bean.copier.CopyOptions;
 import cn.hutool.core.collection.CollUtil;
@@ -354,6 +355,7 @@ public abstract class AbstractWmsOutBillHandler implements WmsOutBillHandler<Wms
 
 	@Override
 	public void checkData(WmsOutBillEntity entity) {
+		WmsOutsourceMoveContext.checkBill(entity);
 		// 1. 校验必填数据
 		if (entity == null || CollUtil.isEmpty(entity.getDetails())) {
 			throw new CheckedException("明细数据不能为空");
@@ -455,7 +457,8 @@ public abstract class AbstractWmsOutBillHandler implements WmsOutBillHandler<Wms
 		detail.setBillType(bill.getBillType());
 		WmsOutboundStockIdentity.requireMatches(detail, stock, tenantId, factoryCode);
 		WmsStockOwnership.validateOutbound(bill.getBillType(), detail, stock);
-		requireOutbound(WmsStockAvailability.isPhysicallyUsable(stock),
+		requireOutbound(WmsOutsourceMoveContext.permits(detail, stock)
+						|| WmsStockAvailability.isPhysicallyUsable(stock),
 				"所选来源库存已被锁定、过期、待检或质量隔离，请重新选择库存");
 	}
 
@@ -874,6 +877,7 @@ public abstract class AbstractWmsOutBillHandler implements WmsOutBillHandler<Wms
 		ExternalLossContext.guardHead(outBill);
 		WmsSpecialExecutionContext.check(outBill.getBillType(), outBill.getDocumentId(),
 				outBill.getDocumentTable());
+		WmsOutsourceMoveContext.checkBill(outBill);
 		checkOutboundPlacements(outBill);
 		Assert.isTrue(Boolean.TRUE.equals(checkWarehouse(outBill.getWarehouseCode(), outBill.getBillType())),
 				"仓库不支持当前业务");
@@ -907,6 +911,7 @@ public abstract class AbstractWmsOutBillHandler implements WmsOutBillHandler<Wms
 				inoutFlow.setBillType(outBill.getBillType());
 				inoutFlow.setOperateType(InOutEnum.OUT.getCode());
 				WmsSpecialExecutionContext.markOutboundFlow(detail, inoutFlow);
+				WmsOutsourceMoveContext.markFlow(detail, inoutFlow);
 				inoutFlow.setStockInTime(stock.getInTime());
 				inoutFlow.setExpirationStatus(stock.getExpirationStatus());
 				inoutFlow.setSlowMaterialStatus(stock.getSlowMaterialStatus());

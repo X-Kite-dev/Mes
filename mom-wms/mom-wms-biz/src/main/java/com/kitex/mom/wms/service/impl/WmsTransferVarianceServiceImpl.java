@@ -135,6 +135,7 @@ public class WmsTransferVarianceServiceImpl implements WmsTransferVarianceServic
         MdmWarehouseEntity target = requireWarehouse(bill.getNewWarehouseCode(), bill.getFactoryCode());
         Map<Long, BigDecimal> acceptedThisReceipt = new HashMap<>();
         Map<Long, BigDecimal> overThisReceipt = new HashMap<>();
+        flowMapper.markAllocationBirthWarehouse(target.getWarehouseCode());
         for (Map.Entry<Long, WmsTransferReceiptDTO.Line> entry : requested.entrySet()) {
             WmsInoutFlowEntity issue = issueById.get(entry.getKey());
             WmsTransferReceiptDTO.Line input = entry.getValue();
@@ -145,18 +146,21 @@ public class WmsTransferVarianceServiceImpl implements WmsTransferVarianceServic
             BigDecimal over = actual.subtract(accepted);
             require(Boolean.TRUE.equals(command.getFinalReceipt()) || over.signum() == 0,
                     "溢收只能在最终接收时申报，避免在途数量和隔离实物失配");
+            // 同一个实际容器落入库存、入流和接收明细；快照仍使用原命令。
+            String targetContainerCode = StrUtil.trimToNull(input.getTargetContainerCode());
             MdmWarehouseLocationEntity site = null;
             if (actual.signum() > 0) {
                 site = requireLocation(input.getTargetSiteCode(), target.getWarehouseCode(), bill.getFactoryCode());
-                requireContainer(input.getTargetContainerCode(), target);
+                requireContainer(targetContainerCode, target);
             }
             if (accepted.signum() > 0) {
                 WmsInoutFlowEntity acceptedSource = quantityCopy(issue, accepted);
-                liveStockService.transferIn(acceptedSource, target.getWarehouseCode(), target.getWarehouseName(),
-                        site.getLocationCode(), site.getLocationName(), input.getTargetContainerCode());
-                WmsInoutFlowEntity flow = inboundFlow(bill, acceptedSource, issue.getId(),
+                Long targetStockId = liveStockService.transferInWithEvidence(acceptedSource, target.getWarehouseCode(),
+                        target.getWarehouseName(),
+                        site.getLocationCode(), site.getLocationName(), targetContainerCode);
+                WmsInoutFlowEntity flow = inboundFlow(bill, acceptedSource, targetStockId,
                         target.getWarehouseCode(), target.getWarehouseName(), site.getLocationCode(),
-                        site.getLocationName(), input.getTargetContainerCode(), "RECEIVE", requestId);
+                        site.getLocationName(), targetContainerCode, "RECEIVE", requestId);
                 flow.setTransferReceiptId(receipt.getId());
                 require(flowMapper.insert(flow) == 1, "调拨分批接收入库流水保存失败");
             }
@@ -171,12 +175,13 @@ public class WmsTransferVarianceServiceImpl implements WmsTransferVarianceServic
                     .setTargetWarehouseCode(target.getWarehouseCode())
                     .setTargetSiteCode(site == null ? null : site.getLocationCode())
                     .setTargetSiteName(site == null ? null : site.getLocationName())
-                    .setTargetContainerCode(StrUtil.trim(input.getTargetContainerCode()))
+                    .setTargetContainerCode(targetContainerCode)
                     .setFactoryCode(bill.getFactoryCode());
             require(receiptLineMapper.insert(receiptLine) == 1, "调拨分批接收明细保存失败");
             acceptedThisReceipt.put(issue.getId(), accepted);
             overThisReceipt.put(issue.getId(), over);
         }
+        flowMapper.markAllocationBirthWarehouse("");
 
         Map<Long, BigDecimal> receivedAfter = new HashMap<>(receivedBefore);
         acceptedThisReceipt.forEach((key, value) -> receivedAfter.merge(key, value, BigDecimal::add));
@@ -462,7 +467,7 @@ public class WmsTransferVarianceServiceImpl implements WmsTransferVarianceServic
             for (WmsTransferVarianceDTO.SourceAdjustment adjustment : adjustments) {
                 require(stockIds.add(adjustment.getSourceStockId()), "同一源库存行不能在溢收补扣中重复使用");
                 WmsLiveStockEntity stock = liveStockService.transferOut(adjustment.getSourceStockId(),
-                        adjustment.getQuantity().doubleValue(), original.getWarehouseCode());
+                        stockQuantity(adjustment.getQuantity()), original.getWarehouseCode());
                 require(sameTraceAttributes(original, stock), "源仓补扣库存与溢收物料的批次、供应商、效期或质量属性不一致");
                 WmsInoutFlowEntity flow = outboundAdjustmentFlow(entity, line, stock,
                         adjustment.getSourceStockId(), command.getRequestId());
@@ -564,15 +569,17 @@ public class WmsTransferVarianceServiceImpl implements WmsTransferVarianceServic
 				MdmWarehouseLocationEntity site = requireLocation(line.getTargetSiteCode(), target.getWarehouseCode(),
 						bill.getFactoryCode());
 				requireContainer(line.getTargetContainerCode(), target);
-				liveStockService.transferIn(adjustment, target.getWarehouseCode(), target.getWarehouseName(),
+				flowMapper.markAllocationBirthWarehouse(target.getWarehouseCode());
+				Long targetStockId = liveStockService.transferInWithEvidence(adjustment, target.getWarehouseCode(),
+						target.getWarehouseName(),
 						site.getLocationCode(), site.getLocationName(), line.getTargetContainerCode());
-				WmsInoutFlowEntity inbound = inboundFlow(bill, adjustment, adjustment.getId(),
-						target.getWarehouseCode(),
+				WmsInoutFlowEntity inbound = inboundFlow(bill, adjustment, targetStockId, target.getWarehouseCode(),
 						target.getWarehouseName(), site.getLocationCode(), site.getLocationName(),
 						line.getTargetContainerCode(), "OVER_ACCEPT", command.getRequestId());
 				inbound.setVarianceCaseId(entity.getId());
 				inbound.setVarianceLineId(line.getId());
 				require(flowMapper.insert(inbound) == 1, "溢收批准入库流水保存失败");
+				flowMapper.markAllocationBirthWarehouse("");
 				liveStockService.releaseTransferSourceContainer(adjustment);
 			} else {
 				throw new CheckedException("首次溢收退回请使用确认退回发出入口");
@@ -809,22 +816,36 @@ public class WmsTransferVarianceServiceImpl implements WmsTransferVarianceServic
         return percentage.max(value(absolute));
     }
 
+    /** 正向实收和溢收补扣都要与库存使用的十进制表示完全一致。 */
+    private double stockQuantity(BigDecimal quantity) {
+        double stockQuantity = quantity.doubleValue();
+        require(Double.isFinite(stockQuantity) && BigDecimal.valueOf(stockQuantity).compareTo(quantity) == 0,
+                "调拨数量超出现有库存可精确记账的范围");
+        return stockQuantity;
+    }
+
     private WmsInoutFlowEntity quantityCopy(WmsInoutFlowEntity source, BigDecimal quantity) {
         WmsInoutFlowEntity copy = new WmsInoutFlowEntity();
         BeanUtils.copyProperties(source, copy);
-        copy.setMatNum(quantity.doubleValue());
+        copy.setMatNum(stockQuantity(quantity));
         return copy;
     }
 
-    private WmsInoutFlowEntity inboundFlow(WmsAllocationBillEntity bill, WmsInoutFlowEntity source, Long sourceFlowId,
+    /** 分批实收对应原发出，溢收对应实际补扣；两者均关联本事务新建的目标库存。 */
+    private WmsInoutFlowEntity inboundFlow(WmsAllocationBillEntity bill, WmsInoutFlowEntity source, Long targetStockId,
                                            String warehouseCode, String warehouseName, String siteCode, String siteName,
                                            String containerCode, String action, String requestId) {
+        require(source.getId() != null && source.getId() > 0
+                        && source.getSourceStockId() != null && source.getSourceStockId() > 0
+                        && targetStockId != null && targetStockId > 0 && !Objects.equals(targetStockId, source.getSourceStockId()),
+                "调拨实收缺少实际发出、补扣或本次新库存的身份");
         WmsInoutFlowEntity flow = new WmsInoutFlowEntity();
         BeanUtils.copyProperties(source, flow);
         clearIdentity(flow);
         flow.setBillId(bill.getId());
         flow.setBillNo(bill.getBillNo());
-        flow.setSourceFlowId(sourceFlowId);
+        flow.setSourceFlowId(source.getId());
+        flow.setTargetStockId(targetStockId);
         flow.setWarehouseCode(warehouseCode);
         flow.setWarehouseName(warehouseName);
         flow.setSiteCode(siteCode);

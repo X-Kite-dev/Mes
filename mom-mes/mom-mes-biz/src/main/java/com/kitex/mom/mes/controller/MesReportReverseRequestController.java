@@ -7,6 +7,7 @@ import com.kitex.common.log.annotation.SysLog;
 import com.kitex.mom.mes.dto.MesReportReverseRequestDTO;
 import com.kitex.mom.mes.entity.MesReportReverseRequestEntity;
 import com.kitex.mom.mes.service.MesReportReverseRequestService;
+import com.kitex.mom.mes.service.impl.MesPieceReworkRecallCoordinator;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
@@ -23,6 +24,7 @@ import org.springframework.web.bind.annotation.*;
 public class MesReportReverseRequestController {
 
     private final MesReportReverseRequestService service;
+    private final MesPieceReworkRecallCoordinator recall;
 
     @Operation(summary = "冲销申请分页")
     @GetMapping("/page")
@@ -61,7 +63,7 @@ public class MesReportReverseRequestController {
     @PostMapping("/review")
     @PreAuthorize("@pms.hasPermission('mesTaskReportReverse:review')")
     public R<MesReportReverseRequestEntity> review(@RequestBody MesReportReverseRequestDTO.ReviewCommand command) {
-        return R.ok(service.review(command));
+        return R.ok(recall.review(command));
     }
 
     @Operation(summary = "原申请人撤回待审冲销申请")

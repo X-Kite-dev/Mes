@@ -1,6 +1,7 @@
 package com.kitex.mom.qms.agent.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.component.PermissionService;
@@ -21,11 +22,13 @@ import com.kitex.mom.qms.service.QmsBadOperationService;
 import com.kitex.mom.qms.service.QmsCapaService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.LocalDateTime;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
@@ -120,35 +123,11 @@ public class QmsAgentNcrReferralService {
      */
     @Transactional(readOnly = true)
     public QmsAgentNcrReferralDTO.ClosureReceipt closure(QmsAgentNcrReferralDTO.Accept query) {
-        require(query != null && query.agentRunId() != null && query.agentRunId() > 0
-                        && query.ncrId() != null && query.ncrId() > 0
-                        && query.requestId() != null
-                        && query.requestId().matches("PDEV-QMS-[1-9][0-9]{0,18}-[0-9a-f]{16}")
-                        && query.factFingerprint() != null && query.factFingerprint().matches("[0-9a-f]{64}")
-                        && query.workOrderCode() != null && !query.workOrderCode().isBlank(),
-                "质量关联查询缺少可信请求号、运行、NCR或原事实摘要");
-        String factory = factoryAccess.requireRead(query.factoryCode());
-        require(permissionService.hasPermission("bad:show"), "当前岗位无权查看原NCR");
-        QmsBadInfoEntity ncr = badInfoService.getById(query.ncrId());
-        require(ncr != null && Objects.equals(ncr.getTenantId(), TenantContextHolder.getTenantId())
-                        && factory.equals(ncr.getFactoryCode()), "原NCR不存在或跨租户工厂");
-        require(permissionService.hasPermission("PROCEDURE".equals(ncr.getResourceType())
-                        ? "procedureTask:show" : "productTask:show"), "当前岗位无权查看原检验任务");
-        Source source = inspectionSource(ncr, factory);
-        require(query.workOrderCode().equals(source.workOrderCode())
-                        && InspectionTaskResultEnum.UN_QUALIFIED.name().equals(source.result())
-                        && Objects.equals(ncr.getMatCode(), source.materialCode())
-                        && Objects.equals(ncr.getBatchNo(), source.batchNo()),
-                "原NCR的检验来源、工单、物料或批次已变化");
-        QmsBadOperationEntity referral = operationService.getOne(new LambdaQueryWrapper<QmsBadOperationEntity>()
-                .eq(QmsBadOperationEntity::getRequestId, query.requestId())
-                .eq(QmsBadOperationEntity::getFactoryCode, factory), false);
-        require(referral != null && Objects.equals(referral.getTenantId(), ncr.getTenantId())
-                        && Objects.equals(referral.getBadId(), ncr.getId())
-                        && "AGENT_REFER".equals(referral.getOperationType())
-                        && Objects.equals(referral.getContent(), referralContent(query, ncr))
-                        && referral.getOperationTime() != null,
-                "原QMS未找到与本次调查一致的实名关联回执");
+        VerifiedReferral verified = verifiedReferral(query);
+        QmsBadInfoEntity ncr = verified.ncr();
+        QmsBadOperationEntity referral = verified.operation();
+        String factory = ncr.getFactoryCode();
+        Source source = verified.source();
 
         List<String> gaps = new ArrayList<>();
         List<String> refs = new ArrayList<>(List.of("QMS:qms_bad_info:" + ncr.getId(),
@@ -217,6 +196,94 @@ public class QmsAgentNcrReferralService {
                 closedAt, capa == null ? null : capa.getStatus(),
                 capa == null ? null : capa.getEffectivenessResult(), gaps.isEmpty(), digest(facts.toString()),
                 List.copyOf(gaps), List.copyOf(refs));
+    }
+
+    /** 在同一数据库快照中读取原单、明细页和当前岗位可看的 CAPA。 */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public QmsAgentNcrReferralDTO.Progress progress(QmsAgentNcrReferralDTO.ProgressQuery command) {
+        require(command != null && command.current() > 0, "请选择有效的处置明细页");
+        VerifiedReferral verified = verifiedReferral(command.referral());
+        QmsBadInfoEntity ncr = verified.ncr();
+        var page = detailService.page(new Page<>(command.current(), 10),
+                new LambdaQueryWrapper<QmsBadInfoDetailEntity>()
+                        .eq(QmsBadInfoDetailEntity::getTenantId, ncr.getTenantId())
+                        .eq(QmsBadInfoDetailEntity::getFactoryCode, ncr.getFactoryCode())
+                        .eq(QmsBadInfoDetailEntity::getBadId, ncr.getId())
+                        .orderByAsc(QmsBadInfoDetailEntity::getId));
+        var lines = page.getRecords().stream().map(row -> new QmsAgentNcrReferralDTO.DispositionLine(
+                row.getId().toString(), row.getDetailNo(), row.getStatus(), quantity(row.getJudgeNum()),
+                row.getQuantityUnit(), row.getHandleResult(), row.getHandlePersonName(), row.getVerificationResult(),
+                row.getVerifierName(), row.getVerificationTime())).toList();
+        CapaLink link = capaProgress(ncr);
+        return new QmsAgentNcrReferralDTO.Progress(
+                receipt(verified.operation(), ncr, verified.source().workOrderCode()), ncr.getMatCode(),
+                ncr.getBatchNo(), ncr.getQuantityUnit(), quantity(ncr.getNum()), quantity(ncr.getDisposedNum()),
+                quantity(ncr.getClosedNum()), link.status(), link.capa(), page.getTotal(),
+                Math.toIntExact(page.getCurrent()), lines);
+    }
+
+    private CapaLink capaProgress(QmsBadInfoEntity ncr) {
+        if (ncr.getCapaId() == null) {
+            boolean required = ncr.getCapaRequiredReason() != null && !ncr.getCapaRequiredReason().isBlank();
+            return new CapaLink(required ? "PENDING" : "NONE", null);
+        }
+        if (!permissionService.hasPermission("capa:show")) {
+            return new CapaLink("RESTRICTED", null);
+        }
+        QmsCapaEntity capa = capaService.getById(ncr.getCapaId());
+        if (capa == null || !Objects.equals(ncr.getTenantId(), capa.getTenantId())
+                || !Objects.equals(ncr.getFactoryCode(), capa.getFactoryCode())
+                || !"NCR".equals(capa.getSourceType()) || !Objects.equals(ncr.getId(), capa.getSourceId())) {
+            return new CapaLink("UNCONFIRMED", null);
+        }
+        return new CapaLink("LINKED", new QmsAgentNcrReferralDTO.CapaProgress(
+                capa.getId().toString(), capa.getCapaNo(), capa.getStatus(), capa.getCoordinatorName(),
+                capa.getDueTime(), capa.getEffectivenessResult(), capa.getClosedTime()));
+    }
+
+    private static String quantity(BigDecimal value) {
+        return value == null ? null : value.stripTrailingZeros().toPlainString();
+    }
+
+    private record CapaLink(String status, QmsAgentNcrReferralDTO.CapaProgress capa) {
+    }
+
+    private record VerifiedReferral(QmsBadInfoEntity ncr, QmsBadOperationEntity operation, Source source) {
+    }
+
+    /** 进度回看和最终效果评价共用同一套原始检验及实名转交校验。 */
+    private VerifiedReferral verifiedReferral(QmsAgentNcrReferralDTO.Accept query) {
+        require(query != null && query.agentRunId() != null && query.agentRunId() > 0
+                        && query.ncrId() != null && query.ncrId() > 0
+                        && query.requestId() != null
+                        && query.requestId().matches("PDEV-QMS-[1-9][0-9]{0,18}-[0-9a-f]{16}")
+                        && query.factFingerprint() != null && query.factFingerprint().matches("[0-9a-f]{64}")
+                        && query.workOrderCode() != null && !query.workOrderCode().isBlank(),
+                "质量关联查询缺少可信请求号、运行、NCR或原事实摘要");
+        String factory = factoryAccess.requireRead(query.factoryCode());
+        require(permissionService.hasPermission("bad:show"), "当前岗位无权查看原NCR");
+        QmsBadInfoEntity ncr = badInfoService.getById(query.ncrId());
+        require(ncr != null && Objects.equals(ncr.getTenantId(), TenantContextHolder.getTenantId())
+                        && factory.equals(ncr.getFactoryCode()), "原NCR不存在或跨租户工厂");
+        require(permissionService.hasPermission("PROCEDURE".equals(ncr.getResourceType())
+                        ? "procedureTask:show" : "productTask:show"), "当前岗位无权查看原检验任务");
+        Source source = inspectionSource(ncr, factory);
+        require(query.workOrderCode().equals(source.workOrderCode())
+                        && InspectionTaskResultEnum.UN_QUALIFIED.name().equals(source.result())
+                        && Objects.equals(ncr.getMatCode(), source.materialCode())
+                        && Objects.equals(ncr.getBatchNo(), source.batchNo()),
+                "原NCR的检验来源、工单、物料或批次已变化");
+        QmsBadOperationEntity referral = operationService.getOne(new LambdaQueryWrapper<QmsBadOperationEntity>()
+                .eq(QmsBadOperationEntity::getRequestId, query.requestId())
+                .eq(QmsBadOperationEntity::getFactoryCode, factory), false);
+        require(referral != null && Objects.equals(referral.getTenantId(), ncr.getTenantId())
+                        && Objects.equals(referral.getBadId(), ncr.getId())
+                        && "AGENT_REFER".equals(referral.getOperationType())
+                        && Objects.equals(referral.getContent(), referralContent(query, ncr))
+                        && referral.getOperationTime() != null,
+                "原QMS未找到与本次调查一致的实名关联回执");
+
+        return new VerifiedReferral(ncr, referral, source);
     }
 
     private String referralContent(QmsAgentNcrReferralDTO.Accept command, QmsBadInfoEntity ncr) {

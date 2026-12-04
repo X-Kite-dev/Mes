@@ -195,6 +195,23 @@ public class MesSourceQuantityPlanOutbox {
                 "已有来源数量事实缺少同一PLAN待发原件，禁止补造");
     }
 
+    /** 正式不良原件须可逐计划复核；缺少原待发记录不得猜测正向是否已回写。 */
+    public void requireUnqualifiedOriginal(
+            MesTaskEntity task, String request, String fingerprint, List<OmsOrderLifeCycleDTO> expected) {
+        installed();
+        var rows = outboxes.original(task.getTenantId(), task.getFactoryCode(), request);
+        require(rows.size() == 1, "不良来源缺少唯一的原PLAN待发凭证");
+        var row = rows.get(0);
+        require(Objects.equals(row.getTaskId(), task.getId())
+                && Objects.equals(row.getTaskCode(), task.getCode())
+                && Objects.equals(row.getRequestFingerprint(), fingerprint)
+                && row.getPayload() != null
+                && row.getPayload().getBytes(StandardCharsets.UTF_8).length <= 1048576
+                && Objects.equals(MesInspectionEventProjection.hash(row.getPayload()), row.getPayloadFingerprint()),
+                "不良来源PLAN原件身份或原文指纹不一致");
+        MesSourcePlanPayload.checkUnqualified(task, row, expected);
+    }
+
     @Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class)
     public boolean deliver(Long id) {
         return deliver(id, false);
@@ -227,6 +244,11 @@ public class MesSourceQuantityPlanOutbox {
                                 .contains(Objects.toString(row.getStatus(), "")),
                 "PLAN待发进度结构无效");
         if (row.getNextAttemptAt().after(now())) return false;
+        // 正向回包未知时，保留本笔逆向待发及尝试次数。待正向已确认才允许标记本次投递。
+        if (!rework && row.getRequestId().startsWith("UNQUALIFIED-REVERSE:")
+                && !outboxes.unqualifiedReverseReady(row.getTenantId(), row.getFactoryCode(), row.getId())) {
+            return false;
+        }
         long previous = row.getAttemptCount();
         row.setAttemptCount(Math.addExact(previous, 1));
         try {

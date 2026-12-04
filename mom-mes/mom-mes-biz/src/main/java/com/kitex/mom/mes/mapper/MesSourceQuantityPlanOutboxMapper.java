@@ -14,6 +14,28 @@ import java.util.List;
 @Mapper
 public interface MesSourceQuantityPlanOutboxMapper
         extends BaseMapper<MesSourceQuantityPlanOutboxEntity> {
+    /** 只有相同真实原报工的正向通知已在 MES 确认，才开放独立逆向投递。 */
+    String UNQUALIFIED_REVERSE_READY = """
+            EXISTS (
+                SELECT 1 FROM mom_mes.mes_task_report_unqualified report
+                JOIN mom_mes.mes_source_quantity_plan_outbox positive
+                    ON (positive.tenant_id, positive.factory_code, positive.request_id)
+                        = (report.tenant_id, report.factory_code, 'UNQUALIFIED-REPORT:' || report.request_id)
+                WHERE report.tenant_id = candidate.tenant_id
+                  AND report.factory_code = candidate.factory_code
+                  AND report.task_code = candidate.task_code
+                  AND report.id = CASE
+                      WHEN candidate.request_id ~ '^UNQUALIFIED-REVERSE:[1-9][0-9]{0,18}:[1-9][0-9]{0,18}$'
+                           AND (length(split_part(candidate.request_id, ':', 2)) < 19
+                                OR split_part(candidate.request_id, ':', 2) <= '9223372036854775807')
+                      THEN CAST(split_part(candidate.request_id, ':', 2) AS bigint)
+                  END
+                  AND report.del_flag = '0'
+                  AND positive.task_id = candidate.task_id AND positive.task_code = candidate.task_code
+                  AND positive.status = 'RECEIVED' AND positive.received_at IS NOT NULL
+            )
+            """;
+
     @Select("SELECT mom_mes.mom_source_quantity_plan_outbox_ready_v1()")
     Integer schemaVersion();
 
@@ -31,12 +53,30 @@ public interface MesSourceQuantityPlanOutboxMapper
     MesSourceQuantityPlanOutboxEntity locked(
             @Param("tenant") Long tenant, @Param("factory") String factory, @Param("id") Long id);
 
+    /** 候选过滤避免一批尚待正向确认的逆向消息挤占其他工单。 */
     @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
-    @Select(
-            "SELECT id,tenant_id,factory_code FROM mom_mes.mes_source_quantity_plan_outbox WHERE"
-                    + " status IN ('PENDING','RETRY_WAIT') AND next_attempt_at<=#{now} ORDER BY"
-                    + " next_attempt_at,id LIMIT 50")
+    @Select("""
+            SELECT candidate.id, candidate.tenant_id, candidate.factory_code
+            FROM mom_mes.mes_source_quantity_plan_outbox candidate
+            WHERE candidate.status IN ('PENDING','RETRY_WAIT') AND candidate.next_attempt_at <= #{now}
+              AND (candidate.request_id NOT LIKE 'UNQUALIFIED-REVERSE:%' OR
+            """ + UNQUALIFIED_REVERSE_READY + """
+              )
+            ORDER BY candidate.next_attempt_at, candidate.id LIMIT 50
+            """)
     List<MesSourceQuantityPlanOutboxEntity> due(@Param("now") Date now);
+
+    /** 工作线程锁定逆向待发后再次核正向结果，覆盖直接重试及独立调度。 */
+    @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+    @Select("""
+            SELECT EXISTS (
+                SELECT 1 FROM mom_mes.mes_source_quantity_plan_outbox candidate
+                WHERE candidate.tenant_id = #{tenant} AND candidate.factory_code = #{factory}
+                  AND candidate.id = #{id} AND candidate.request_id LIKE 'UNQUALIFIED-REVERSE:%'
+                  AND
+            """ + UNQUALIFIED_REVERSE_READY + ")")
+    boolean unqualifiedReverseReady(
+            @Param("tenant") Long tenant, @Param("factory") String factory, @Param("id") Long id);
 
     @Update(
             "UPDATE mom_mes.mes_source_quantity_plan_outbox SET"

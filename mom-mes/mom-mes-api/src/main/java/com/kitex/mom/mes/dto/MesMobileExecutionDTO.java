@@ -214,6 +214,9 @@ public final class MesMobileExecutionDTO {
          * 五种永久账状态；ABSENT仅表示本次未观察到原号。
          */
         private String status;
+        /** 查询原回执时，当前实名可显式续办同一正轮次工装完工的标记。 */
+        @Schema(description = "已核实可按原号恢复返工工装完工")
+        private boolean finishRecoveryAvailable;
         /**
          * 精确原结果JSON；不得用当前页面状态代替。
          */

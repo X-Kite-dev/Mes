@@ -65,6 +65,14 @@ public class MesDispatchHistoryController {
 		return R.ok(service.handoverSource(arrangeId, reportId));
 	}
 
+	/** QMS提交岗按原任务取一笔已关联的数量报工，不授予 MES 派工查询权限。 */
+	@GetMapping("/{arrangeId}/report-output/{reportId}/quantity-inspection-original")
+	@PreAuthorize("@pms.hasPermission('procedureTask:submit')")
+	public R<MesDispatchReportOutputDTO.HandoverSource> quantityInspectionOriginal(@PathVariable String arrangeId,
+			@PathVariable String reportId, @RequestParam String inspectionId, @RequestParam String sourceRequestId) {
+		return R.ok(service.quantityInspectionOriginal(arrangeId, reportId, inspectionId, sourceRequestId));
+	}
+
     @GetMapping("/{arrangeId}/notes")
     public R<Map<String, Object>> notes(@PathVariable String arrangeId,
                                         @RequestParam(defaultValue = "1") int current, @RequestParam(defaultValue = "20") int size) {

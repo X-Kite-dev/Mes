@@ -41,6 +41,7 @@ import com.kitex.mom.wms.service.WmsIdentifierPolicyService;
 import com.kitex.mom.wms.service.WmsMaterialReservationService;
 import com.kitex.mom.wms.service.WmsSalesStockReservationService;
 import com.kitex.mom.wms.service.WmsStockMoveSlice;
+import com.kitex.mom.wms.service.special.WmsOutsourceMoveContext;
 import com.kitex.mom.wms.util.WmsQuantityMath;
 import com.kitex.mom.wms.util.WmsOutboundStockIdentity;
 import com.kitex.mom.wms.util.WmsStockAvailability;
@@ -378,21 +379,42 @@ public class WmsLiveStockServiceImpl extends ServiceImpl<WmsLiveStockMapper, Wms
 		WmsOutboundStockIdentity.requireMatches(detail, stock,
 				TenantContextHolder.getTenantId(), FactoryContextHolder.getFactoryCode());
 		WmsStockOwnership.validateOutbound(detail.getBillType(), detail, stock);
-		if (!WmsStockAvailability.isPhysicallyUsable(stock)) {
+		boolean outsource = WmsOutsourceMoveContext.permits(detail, stock);
+		if (!outsource && !WmsStockAvailability.isPhysicallyUsable(stock)) {
 			throw new CheckedException("冻结库存行已被锁定、过期、待检或质量隔离，禁止出库");
 		}
 		double requested = Optional.ofNullable(detail.getMatNum()).orElse(0d);
 		// 锁内可用量保持十进制精度，避免大数量转Double向上舍入后消耗活动预留。
-		if (requested <= 0 || unreservedQuantity(stock).compareTo(BigDecimal.valueOf(requested)) < 0) {
+		BigDecimal available = unreservedQuantity(stock);
+		BigDecimal amount = BigDecimal.valueOf(requested);
+		if (requested <= 0 || available.compareTo(amount) < 0) {
 			throw new CheckedException("冻结库存行扣除生产和销售预留后的可用数量不足");
 		}
-		WmsSerialStockGuard.requireWhole(stock, BigDecimal.valueOf(requested));
+		WmsSerialStockGuard.requireWhole(stock, amount);
 		WmsLiveStockEntity proof = new WmsLiveStockEntity();
 		BeanUtils.copyProperties(stock, proof);
 		proof.setMatNum(requested);
-		double balance = BigDecimal.valueOf(stock.getMatNum()).subtract(BigDecimal.valueOf(requested))
-				.doubleValue();
-		if (BigDecimal.valueOf(balance).compareTo(BigDecimal.ZERO) == 0) {
+		BigDecimal physical = BigDecimal.valueOf(stock.getMatNum());
+		double balance = physical.subtract(amount).doubleValue();
+		if (outsource) {
+			// 隔离原行具有入库原件外键。结清时同一次写入清零并逻辑删除，部分出库保留原隔离。
+			if (available.compareTo(physical) != 0
+					|| BigDecimal.valueOf(balance).compareTo(physical.subtract(amount)) != 0
+					|| baseMapper.update(new LambdaUpdateWrapper<WmsLiveStockEntity>()
+							.set(WmsLiveStockEntity::getMatNum, balance)
+							.set(balance == 0D, WmsLiveStockEntity::getDelFlag, "1")
+							.eq(WmsLiveStockEntity::getId, stock.getId())
+							.eq(WmsLiveStockEntity::getTenantId, stock.getTenantId())
+							.eq(WmsLiveStockEntity::getFactoryCode, stock.getFactoryCode())
+							.eq(WmsLiveStockEntity::getWarehouseCode, stock.getWarehouseCode())
+							.eq(WmsLiveStockEntity::getMatNum, stock.getMatNum())) != 1) {
+				throw new CheckedException("委外原件余额或活动预留已变化，实物出库整体回滚");
+			}
+			if (balance == 0D) {
+				unUsedContainer(stock);
+			}
+		}
+		else if (BigDecimal.valueOf(balance).compareTo(BigDecimal.ZERO) == 0) {
 			if (baseMapper.deleteById(stock.getId()) != 1) {
 				throw new CheckedException("冻结出库源库存删除未确认");
 			}
@@ -487,10 +509,12 @@ public class WmsLiveStockServiceImpl extends ServiceImpl<WmsLiveStockMapper, Wms
                 || Boolean.TRUE.equals(FactoryContextHolder.getFactorySkip()) || StrUtil.isBlank(factory)
                 || sourceFlow == null || !Objects.equals(tenant, sourceFlow.getTenantId())
                 || !Objects.equals(factory, sourceFlow.getFactoryCode())) {
-            throw new CheckedException("组织调拨接收必须绑定本侧实际租户和工厂");
+            throw new CheckedException("调拨入库必须绑定本侧实际租户和工厂");
         }
         Long stockId = insertTransferStock(sourceFlow, warehouseCode, warehouseName, siteCode, siteName, containerCode);
-        if (stockId == null || stockId <= 0) throw new CheckedException("组织调拨未返回实际入库标识");
+        if (stockId == null || stockId <= 0) {
+            throw new CheckedException("调拨入库未返回实际库存行主键");
+        }
         return stockId;
     }
 

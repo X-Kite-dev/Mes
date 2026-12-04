@@ -1,5 +1,6 @@
 package com.kitex.mom.mes.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.Data;
 
@@ -52,5 +53,13 @@ public class MesTaskReportUnqualifiedVO {
 
     @Schema(description = "类型 手动 自动")
     private String type;
+
+    /**
+     * 本人选择的实际委外前序签收原件。数组项的 transferId 和 quantity 均为文本，数量按原物料基本单位。
+     * 仅当前租户工厂、当前派工及其实际工位的原件有效；无委外前序时为空。
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @Schema(description = "委外签收原件选择的 JSON 数组原文，每项包含文本 transferId 和 quantity")
+    private String outsourceSourcesJson;
 
 }

@@ -1,6 +1,7 @@
 package com.kitex.mom.wms.controller;
 
 import com.kitex.common.core.util.R;
+import com.kitex.mom.wms.dto.WmsWorkOrderReceiptAttainment;
 import com.kitex.mom.wms.dto.WmsWorkOrderReceiptTrace;
 import com.kitex.mom.wms.service.bill.WmsWorkOrderReceiptTraceService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -25,6 +26,13 @@ public class WmsWorkOrderReceiptTraceController {
 			@RequestParam(defaultValue = "1") int noticePage, @RequestParam(defaultValue = "1") int movementPage,
 			@RequestParam(required = false) Long expectedNoticeId, @RequestParam(required = false) Long noticeId) {
 		return R.ok(receipts.read(taskId, factoryCode, noticePage, movementPage, expectedNoticeId, noticeId));
+	}
+
+	/** 以原工单核同一仓库快照内的成品通知和委外末序实收，授权或证据不足时标记汇总待核。 */
+	@GetMapping("/work-order-receipts/attainment")
+	@Operation(summary = "按生产工单核对成品净实收及过账原件")
+	public R<WmsWorkOrderReceiptAttainment> attainment(@RequestParam Long taskId, @RequestParam String factoryCode) {
+		return R.ok(receipts.attainment(taskId, factoryCode));
 	}
 
 	/** 车间按报工原申请打开授权仓通知，按需核对收货容器及实录条码的整单净实收。 */

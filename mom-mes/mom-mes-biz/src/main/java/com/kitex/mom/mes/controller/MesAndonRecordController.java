@@ -120,13 +120,13 @@ public class MesAndonRecordController {
     }
 
     /**
-     * 新增安灯信息处理记录
+     * 发起安灯呼叫，受理时核定当前工厂的异常类型和故障分类。
      *
-     * @param mesAndonRecord 安灯信息处理记录
-     * @return R
+     * @param mesAndonRecord 发起信息及原请求号
+     * @return 已受理的安灯原记录
      */
-    @Operation(summary = "新增安灯信息处理记录", description = "新增安灯信息处理记录")
-    @SysLog("新增安灯异常类型配置")
+    @Operation(summary = "发起安灯呼叫")
+    @SysLog("发起安灯呼叫")
     @PostMapping("/add")
     @PreAuthorize("@pms.hasPermission('andonRecord:add')")
     public R<MesAndonRecordEntity> save(@RequestBody MesAndonRecordEntity mesAndonRecord) {

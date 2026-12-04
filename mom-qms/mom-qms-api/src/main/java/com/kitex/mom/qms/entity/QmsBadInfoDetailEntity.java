@@ -70,6 +70,11 @@ public class QmsBadInfoDetailEntity extends BaseEntity<QmsBadInfoDetailEntity> {
     @JsonSerialize(using = ToStringSerializer.class)
     private BigDecimal judgeNum;
 
+    /** 逐件处置分类选择的原工序样本主键，普通批级 NCR 为空。 */
+    @JsonSerialize(using = ToStringSerializer.class)
+    @Schema(description = "处置对应的原工序单件样本")
+    private Long procedurePieceId;
+
     @Schema(description = "不合格类型")
     private String badType;
 

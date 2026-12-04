@@ -36,7 +36,6 @@ import com.kitex.mom.mes.entity.*;
 import com.kitex.mom.mes.enums.MesDeviceGateStageEnum;
 import com.kitex.mom.mes.enums.MesProduceTaskStatusEnum;
 import com.kitex.mom.mes.enums.MesTaskStatusEnum;
-import com.kitex.mom.mes.enums.WorksiteTypeEnum;
 import com.kitex.mom.mes.enums.ReportModeEnum;
 import com.kitex.mom.mes.mapper.*;
 import com.kitex.mom.mes.service.*;
@@ -54,15 +53,20 @@ import com.kitex.mom.tpm.dto.TpmDevicePauseReceipt;
 import com.kitex.mom.mes.vo.MesDispatchAllocationVO;
 import lombok.AllArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.function.Consumer;
 
@@ -95,6 +99,7 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
     private final RemotePlnIssueService remotePlnIssueService;
     private final RemoteMdmToolingService remoteMdmToolingService;
     private final MesToolingExecutionMapper toolingExecutionMapper;
+    private final MesPieceReworkTooling pieceReworkTooling;
     private final MesQualityGateService qualityGateService;
     private final MesQualityQuantityService qualityQuantityService;
     private final MesDeviceGateService deviceGateService;
@@ -122,8 +127,14 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
 	private final MesSplitToolingSettlement splitToolingSettlement;
 	private final PermissionService permissionService;
 	private final MesDispatchWorksites worksites;
-	private final MesPredecessorReportQuantity predecessorQuantity;
+	private final MesOutsourceReportInput outsourceReportInput;
 	private final MesPackagingExecutionService packagingExecution;
+	private final MesBatchReworkDispatchAuthority batchReworkDispatches;
+	private final MesBatchReworkExecutionHold batchReworkExecutionHold;
+	private final MesBatchReworkStationAuthority batchReworkStations;
+	private final MesBatchReworkStartAuthority batchReworkStarts;
+	private final MesBatchReworkFinishAuthority batchReworkFinishes;
+	private final PlatformTransactionManager transactionManager;
 
     private static String workbenchFilter(String value, int maxLength, String label) {
         String normalized = StrUtil.trimToNull(value);
@@ -162,7 +173,7 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
                 .like(StrUtil.isNotBlank(matCode), MesTaskEntity::getMatCode, matCode)
                 .eq(StrUtil.isNotBlank(workshopCode), MesTaskEntity::getWorkshopCode, workshopCode)
                 .eq(StrUtil.isNotBlank(status), MesTaskEntity::getStatus, status)
-                .select(MesTaskEntity::getCode, MesTaskEntity::getStatus,
+                .select(MesTaskEntity::getId, MesTaskEntity::getCode, MesTaskEntity::getStatus, MesTaskEntity::getReworkRequestId,
                         MesTaskEntity::getMatCode, MesTaskEntity::getMatName,
                         MesTaskEntity::getWorkshopCode, MesTaskEntity::getWorkshopName,
                         MesTaskEntity::getNoticeNum, MesTaskEntity::getCompleteNum,
@@ -182,12 +193,21 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         Map<String, MesDispatchWorkbenchDTO.DispatchSummary> dispatches = baseMapper
                 .summarizeDispatches(tenant, factory, codes).stream()
                 .collect(Collectors.toMap(MesDispatchWorkbenchDTO.DispatchSummary::getTaskCode, item -> item));
+		List<Long> batchCandidates = orders.getRecords().stream()
+				.filter(order -> "ISSUE".equals(order.getStatus()) && MesBatchReworkPlanAuthority.owns(order))
+				.map(MesTaskEntity::getId)
+				.toList();
+		Set<Long> readyBatches = batchReworkDispatches.readyWorkOrders(tenant, factory, batchCandidates);
         List<MesDispatchWorkbenchDTO> rows = new ArrayList<>(orders.getRecords().size());
         for (MesTaskEntity order : orders.getRecords()) {
             MesDispatchWorkbenchDTO.ProcessCount process = processes.get(order.getCode());
             MesDispatchWorkbenchDTO.DispatchSummary dispatch = dispatches.get(order.getCode());
+			boolean nativeBatchRework = MesBatchReworkPlanAuthority.owns(order);
             rows.add(new MesDispatchWorkbenchDTO()
                     .setTaskCode(order.getCode()).setStatus(order.getStatus())
+					.setTaskId(order.getId().toString())
+					.setNativeBatchRework(nativeBatchRework)
+					.setDispatchBlocked(nativeBatchRework && !readyBatches.contains(order.getId()))
                     .setMatCode(order.getMatCode()).setMatName(order.getMatName())
                     .setWorkshopCode(order.getWorkshopCode()).setWorkshopName(order.getWorkshopName())
                     .setNoticeNum(order.getNoticeNum()).setCompleteNum(order.getCompleteNum())
@@ -222,7 +242,7 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
 	@Transactional(propagation = Propagation.MANDATORY, isolation = Isolation.READ_COMMITTED,
 			rollbackFor = Exception.class)
 	public List<MesTaskArrangeEntity> arrangeAllocated(String taskCode, List<MesDispatchAllocationDTO.Line> lines,
-			Consumer<List<MesTaskArrangeEntity>> beforeSave) {
+			Consumer<List<MesTaskArrangeEntity>> beforeSave, boolean batchReworkAuthorized) {
 		if (lines == null || lines.isEmpty() || lines.size() > 200 || beforeSave == null) {
 			throw new CheckedException("派工分配必须有1至200行及同事务永久出生回调");
 		}
@@ -243,18 +263,19 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
 		dto.setShiftCode(lines.get(0).getShiftCode());
 		dto.setShiftName(lines.get(0).getShiftName());
 		dto.setTaskArrangeList(entries);
-		return arrangeInternal(dto, null, lines, beforeSave);
+		return arrangeInternal(dto, null, lines, beforeSave, batchReworkAuthorized);
 	}
 
 	@Override
 	@Transactional(rollbackFor = Exception.class)
 	public void arrangeCorrection(MesTaskArrangeDTO dto, Long correctionId) {
 		if (correctionId == null) throw new CheckedException("修正补派必须提供精确申请");
-		arrangeInternal(dto, correctionId, null, null);
+		arrangeInternal(dto, correctionId, null, null, false);
 	}
 
 	private List<MesTaskArrangeEntity> arrangeInternal(MesTaskArrangeDTO dto, Long correctionId,
-			List<MesDispatchAllocationDTO.Line> allocationLines, Consumer<List<MesTaskArrangeEntity>> beforeSave) {
+			List<MesDispatchAllocationDTO.Line> allocationLines, Consumer<List<MesTaskArrangeEntity>> beforeSave,
+			boolean batchReworkAuthorized) {
 		String factory = actualFactoryAccess.require("write");
 		Long tenant = TenantContextHolder.getTenantId();
 		if (dto == null || StrUtil.isBlank(dto.getCode()) || StrUtil.isBlank(dto.getShiftCode())) {
@@ -312,6 +333,11 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
 			throw new CheckedException("当前实际组织的生产工单不存在或编码不唯一，派工失败");
 		}
 		MesTaskEntity mainTask = mainTasks.get(0);
+		if (MesBatchReworkPlanAuthority.owns(mainTask)
+				&& (!batchReworkAuthorized || allocationLines == null || allocationLines.size() != 1
+				|| correctionId != null || !"ISSUE".equals(mainTask.getStatus()))) {
+			throw new CheckedException("批返工仅可按原工单核实已下达实物后整批派工");
+		}
 		if (terminalParent(mainTask.getStatus())) {
 			throw new CheckedException("已关闭或完工的生产工单不能重新派工");
 		}
@@ -532,10 +558,39 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
 
     @Override
     public IPage<MesTaskArrangeEntity> padPage(Page<MesTaskArrangeEntity> pageParam, MesTaskArrangeEntity query) {
-        if (pageParam == null || query == null) throw new CheckedException("现场任务查询条件不能为空");
-        return page(pageParam, padTaskQuery(query.getShiftCode(), query.getWorkshopCode(), query.getWorksiteCodes())
+        if (pageParam == null || query == null) {
+            throw new CheckedException("现场任务查询条件不能为空");
+        }
+        IPage<MesTaskArrangeEntity> result = page(pageParam,
+                padTaskQuery(query.getShiftCode(), query.getWorkshopCode(), query.getWorksiteCodes())
                 .eq(StrUtil.isNotBlank(query.getStatus()), "status", query.getStatus()).orderByDesc("create_time"));
+        batchReworkExecutionHold.mark(result.getRecords());
+        return result;
     }
+
+	@Override
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesTaskArrangeEntity observeScopedDetail(Long id) {
+		MesTaskArrangeEntity row = readScopedArrange(id);
+		batchReworkExecutionHold.mark(List.of(row));
+		return row;
+	}
+
+	/** 通过实际工厂权限及准确派工ID定位，不依赖调用方所见工厂或派工编码。 */
+	private MesTaskArrangeEntity readScopedArrange(Long id) {
+		if (id == null || id <= 0) {
+			throw new CheckedException("请选择有效的实际派工");
+		}
+		String factory = actualFactoryAccess.require("read");
+		MesTaskArrangeEntity row = baseMapper.selectOne(new LambdaQueryWrapper<MesTaskArrangeEntity>()
+				.eq(MesTaskArrangeEntity::getId, id)
+				.eq(MesTaskArrangeEntity::getTenantId, TenantContextHolder.getTenantId())
+				.eq(MesTaskArrangeEntity::getFactoryCode, factory));
+		if (row == null) {
+			throw new CheckedException("当前租户工厂未找到实际派工");
+		}
+		return row;
+	}
 
     private QueryWrapper<MesTaskArrangeEntity> padTaskQuery(String shiftCode, String workshopCode, String worksiteCode) {
         String factory = actualFactoryAccess.require("read");
@@ -667,12 +722,9 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
 		result.setCompleteNum(currentProduceTask.getCompleteNum());
 		// 累计完成用于展示前序产出，前序可用量另扣未放行和本节点已占用数量。
 		List<MesProduceTaskEntity> predecessorTasks = frozenGraph(currentProduceTask).predecessors(currentProduceTask);
-		if (!predecessorTasks.isEmpty()) {
-			predecessorTasks.stream().map(row -> Optional.ofNullable(row.getCompleteNum()).orElse(BigDecimal.ZERO))
-					.min(BigDecimal::compareTo).ifPresent(result::setLastPassNum);
-		}
-		BigDecimal available = predecessorQuantity.available(ReportModeEnum.fromCodes(contract.getReportMode(),
-				arrange.getRouteType()), currentProduceTask, predecessorTasks);
+		result.setLastPassNum(MesOperationProgress.minimumKnownCompleted(predecessorTasks));
+		var reportMode = ReportModeEnum.fromCodes(contract.getReportMode(), arrange.getRouteType());
+		BigDecimal available = outsourceReportInput.combinedAvailable(arrange, reportMode, currentProduceTask, predecessorTasks);
 		if (available != null) {
 			result.setPredecessorAvailableQuantity(available.stripTrailingZeros().toPlainString());
 		}
@@ -1018,12 +1070,17 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         if (dto == null || dto.getArrangeId() == null) {
             throw new CheckedException("派工任务不能为空");
         }
-        MesTaskArrangeEntity task = lockedForStateChange(dto.getArrangeId());
+        MesTaskArrangeEntity task = lockArrangeForStateChange(dto.getArrangeId());
         terminalExecutionGuard.assertUnoccupied(task);
         assertAssignedWorker(task);
-        if (!Set.of(MesProduceTaskStatusEnum.UN_RECEIVE.name(), MesProduceTaskStatusEnum.RECEIVE.name(),
-                MesProduceTaskStatusEnum.PAUSE.name()).contains(task.getStatus())) {
+        verifyBatchToolingCheckIn(task);
+        var toolingScope = pieceReworkTooling.scope(task);
+        pieceReworkTooling.assertExpected(toolingScope, dto.getCompletionVersion());
+        if (!toolingCheckInState(task, toolingScope)) {
             throw new CheckedException("只有待接收、已接收或暂停任务可以领用工装");
+        }
+        if (toolingScope.successor() && !permissionService.hasPermission("mesProduceTask:start")) {
+            throw new CheckedException("本轮工装领用需要派工开工权限");
         }
         LinkedHashSet<String> planned = new LinkedHashSet<>(splitCsv(task.getPlannedToolingCodes()));
         LinkedHashSet<String> scanned = Optional.ofNullable(dto.getToolingCodes()).orElse(List.of()).stream()
@@ -1039,6 +1096,10 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         MesProduceTaskEntity produceTask = frozenParent(task);
         if (produceTask == null || StrUtil.isBlank(produceTask.getProcessRouteCode())) {
             throw new CheckedException("工序任务缺少工艺路线，无法复核工装");
+        }
+        if (toolingScope.successor()) {
+            requireExecutionSite(mainTaskForArrange(task), produceTask, task, task.getActualWorksiteCode());
+            pieceReworkTooling.verifyFixedForCheckIn(produceTask, task, toolingScope);
         }
         LocalDateTime checkStart = LocalDateTime.now();
         LocalDateTime checkEnd = task.getPlannedEndTime() != null && task.getPlannedEndTime().isAfter(checkStart)
@@ -1079,11 +1140,14 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         if (candidateNodes.size() != 1) {
             throw new CheckedException("旧工装主工序不能唯一对应节点，禁止猜选");
         }
-        Map<String, BigDecimal> lifeUsage = MesDispatchToolingBudget.checkedShare(produceTask, task);
+        if (toolingScope.successor()) {
+            candidates = MesDispatchToolingBudget.matchFrozenCandidates(produceTask, candidates);
+        }
+        Map<String, BigDecimal> lifeUsage = pieceReworkTooling.expectedUsage(produceTask, task, toolingScope);
         if (!lifeUsage.keySet().equals(planned)) {
             throw new CheckedException("APS预占寿命与派工计划工装不一致，请核对原排程");
         }
-        Map<String, BigDecimal> requiredLife = MesDispatchToolingBudget.hasShare(task)
+        Map<String, BigDecimal> requiredLife = !toolingScope.successor() && MesDispatchToolingBudget.hasShare(task)
                 ? splitToolingSettlement.checkInUsage(produceTask, task, lifeUsage, candidates) : lifeUsage;
         Map<Long, List<MdmToolingCandidateDTO>> byRequirement = candidates.stream()
                 .collect(Collectors.groupingBy(MdmToolingCandidateDTO::getRequirementId));
@@ -1125,10 +1189,7 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         MomUser currentUser = SecurityUtils.getUser();
         for (String toolingCode : planned) {
             MesToolingExecutionEntity execution = toolingExecutionMapper.selectOne(
-                    new LambdaQueryWrapper<MesToolingExecutionEntity>()
-                            .eq(MesToolingExecutionEntity::getTenantId, task.getTenantId())
-                            .eq(MesToolingExecutionEntity::getFactoryCode, task.getFactoryCode())
-                            .eq(MesToolingExecutionEntity::getArrangeCode, task.getCode())
+                    pieceReworkTooling.current(task, toolingScope)
                             .eq(MesToolingExecutionEntity::getToolingCode, toolingCode));
             if (execution == null) {
                 MdmToolingCandidateDTO candidate = selectedCandidates.get(toolingCode);
@@ -1142,6 +1203,9 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
                 execution.setToolingName(names.getOrDefault(toolingCode, candidate.getToolingName()));
                 execution.setToolingType(candidate.getToolingType());
                 execution.setStatus("CHECKED_IN");
+                if (toolingScope.successor()) {
+                    execution.setCompletionVersion(toolingScope.version());
+                }
                 execution.setPlannedLifeUsage(lifeUsage.get(toolingCode));
                 execution.setCheckInWorkerCode(currentUser.getUsername());
                 execution.setCheckInWorkerName(currentUser.getName());
@@ -1149,13 +1213,14 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
                 if (toolingExecutionMapper.insert(execution) != 1) {
                     throw new CheckedException("工装领用事实保存失败，完整集合已本地回滚");
                 }
-            } else if ("RELEASED".equals(execution.getStatus()) && execution.getActualLifeUsage() == null
+            } else if (!toolingScope.successor() && "RELEASED".equals(execution.getStatus()) && execution.getActualLifeUsage() == null
                     && StrUtil.isBlank(execution.getLifeConsumptionRequestId())) {
                 // 显式置空旧使用/释放时间，不能由updateById的忽略null策略保留旧事实。
                 int updated = toolingExecutionMapper.update(null, new LambdaUpdateWrapper<MesToolingExecutionEntity>()
                         .eq(MesToolingExecutionEntity::getId, execution.getId())
                         .eq(MesToolingExecutionEntity::getTenantId, task.getTenantId())
                         .eq(MesToolingExecutionEntity::getFactoryCode, task.getFactoryCode())
+                        .eq(toolingScope.installed(), MesToolingExecutionEntity::getCompletionVersion, toolingScope.version())
                         .eq(MesToolingExecutionEntity::getStatus, "RELEASED")
                         .set(MesToolingExecutionEntity::getStatus, "CHECKED_IN")
                         .set(MesToolingExecutionEntity::getCheckInWorkerCode, currentUser.getUsername())
@@ -1178,6 +1243,34 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
 
     @Override
     public List<MesToolingExecutionEntity> listToolingExecutions(Long arrangeId) {
+        var task = toolingDetailArrange(arrangeId);
+        var scope = pieceReworkTooling.scope(task);
+        var rows = toolingExecutionMapper.selectList(pieceReworkTooling.current(task, scope)
+                .orderByAsc(MesToolingExecutionEntity::getToolingCode));
+        markFixedReconciliation(task, scope, rows);
+        return rows;
+    }
+
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public MesToolingCheckInDTO.ExecutionScope toolingExecutionScope(Long arrangeId) {
+        var task = toolingDetailArrange(arrangeId);
+        var scope = pieceReworkTooling.scope(task);
+        var rows = scope.installed() ? toolingExecutionMapper.attemptHistory(task.getTenantId(), task.getFactoryCode(),
+                task.getTaskCode(), task.getProduceTaskCode(), task.getCode())
+                : toolingExecutionMapper.selectList(pieceReworkTooling.current(task, scope)
+                        .orderByAsc(MesToolingExecutionEntity::getToolingCode));
+        if (!scope.installed()) {
+            rows.forEach(row -> row.setCompletionVersion(0));
+        }
+        markFixedReconciliation(task, scope, rows);
+        return new MesToolingCheckInDTO.ExecutionScope(scope.version(), task.getTenantId().toString(), task.getFactoryCode(),
+                task.getId().toString(), task.getCode(), task.getStatus(), toolingCheckInState(task, scope)
+                        && isAssignedWorker(task) && permissionService.hasPermission("mesProduceTask:start"), rows);
+    }
+
+    /** 原领用界面和轮次界面共享当前认证工厂的派工读取。 */
+    private MesTaskArrangeEntity toolingDetailArrange(Long arrangeId) {
         String factory = actualFactoryAccess.require("read");
         MesTaskArrangeEntity task = arrangeId == null ? null : this.getOne(new LambdaQueryWrapper<MesTaskArrangeEntity>()
                 .eq(MesTaskArrangeEntity::getTenantId, TenantContextHolder.getTenantId())
@@ -1186,14 +1279,19 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         if (task == null) {
             throw new CheckedException("当前工厂未找到派工任务");
         }
-        var rows = toolingExecutionMapper.selectList(new LambdaQueryWrapper<MesToolingExecutionEntity>()
-                .eq(MesToolingExecutionEntity::getTenantId, task.getTenantId())
-                .eq(MesToolingExecutionEntity::getFactoryCode, task.getFactoryCode())
-                .eq(MesToolingExecutionEntity::getTaskCode, task.getTaskCode())
-                .eq(MesToolingExecutionEntity::getProduceTaskCode, task.getProduceTaskCode())
-                .eq(MesToolingExecutionEntity::getArrangeCode, task.getCode())
-                .orderByAsc(MesToolingExecutionEntity::getToolingCode));
-        if ("FINISH".equals(task.getStatus()) && task.getStartTime() != null
+        return task;
+    }
+
+    /** 再次领用只在实际退回后的原暂停派工，复工后使用本轮已扫描的实物。 */
+    private boolean toolingCheckInState(MesTaskArrangeEntity task, MesPieceReworkTooling.Scope scope) {
+        return scope.successor() ? "PAUSE".equals(task.getStatus())
+                : task.getStatus() != null && Set.of("UN_RECEIVE", "RECEIVE", "PAUSE").contains(task.getStatus());
+    }
+
+    /** 首轮的旧固定扣账可核回，历史和本轮复用指针仍可查询。 */
+    private void markFixedReconciliation(MesTaskArrangeEntity task, MesPieceReworkTooling.Scope scope,
+            List<MesToolingExecutionEntity> rows) {
+        if (!scope.successor() && "FINISH".equals(task.getStatus()) && task.getStartTime() != null
                 && rows.stream().anyMatch(row -> "RELEASED".equals(row.getStatus()) && row.getFixedChargeArrangeCode() == null)
                 && isAssignedWorker(task) && permissionService.hasPermission("mesProduceTask:finish")) {
             // 工艺快照损坏仍可查看原流水。补核操作必须能从冻结工序辨认实际的固定计量实物。
@@ -1205,10 +1303,9 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
                             .forEach(row -> row.setFixedReconciliationAvailable(true));
                 }
             } catch (CheckedException exception) {
-                log.warn("无法识别派工 " + arrangeId + " 的固定用量：" + exception.getMessage());
+                log.warn("无法识别派工 " + task.getId() + " 的固定用量：" + exception.getMessage());
             }
         }
-        return rows;
     }
 
     @Override
@@ -1218,13 +1315,41 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         var task = lockedForStateChange(arrangeId);
         terminalExecutionGuard.assertUnoccupied(task);
         assertAssignedWorker(task);
+        if (pieceReworkTooling.scope(task).successor()) {
+            throw new CheckedException("本轮固定工装沿正式完工原号核账，请查看原扣减指针");
+        }
         splitToolingSettlement.reconcileFinished(task);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public void receive(Long id, String worksiteCode) {
-        MesTaskArrangeEntity task = lockedForStateChange(id);
+        receiveLocked(lockedForStateChange(id), worksiteCode, false);
+    }
+
+	@Override
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesBatchReworkStationDTO.View readBatchStationReceipt(Long id, String actionId) {
+		MesTaskArrangeEntity arrange = readScopedArrange(id);
+		return batchReworkStations.read(mainTaskForArrange(arrange), arrange, actionId);
+	}
+
+	@Override
+	@Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
+	public MesBatchReworkStationDTO.View receiveBatchStation(Long id, String raw) {
+		MesTaskArrangeEntity arrange = lockArrangeForStateChange(id);
+		MesTaskEntity order = mainTaskForArrange(arrange);
+		MesBatchReworkStationDTO.View prepared = batchReworkStations.begin(order, arrange, raw);
+		if (prepared.state() == MesBatchReworkStationDTO.State.RECEIVED) {
+			return prepared;
+		}
+		// 存在同事务的实物指派后，沿正常接收校验完成真实派工状态，不进入开工。
+		receiveLocked(arrange, prepared.worksiteCode(), true);
+		return batchReworkStations.finish(order, arrange, prepared);
+	}
+
+    /** 共用已锁派工的人员、工位、设备及工程条件；批返工另有同事务原件和状态守卫。 */
+    private void receiveLocked(MesTaskArrangeEntity task, String worksiteCode, boolean preparedBatch) {
         terminalExecutionGuard.assertUnoccupied(task);
         if (!MesProduceTaskStatusEnum.UN_RECEIVE.name().equals(task.getStatus())) {
             throw new RuntimeException(MesProduceTaskStatusEnum.CLOSE.name().equals(task.getStatus())
@@ -1236,7 +1361,10 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         var order = mainTaskForArrange(task);
         var operation = frozenParent(task);
         var actualSite = requireExecutionSite(order, operation, task, worksiteCode);
-        assertToolingsCheckedIn(task, operation);
+        // 原件到站只转接保管责任，批返工的工装领用与寿命校验仍由受控开工核对。
+        if (!preparedBatch) {
+            assertToolingsCheckedIn(task, operation);
+        }
 
         requireStationFree(task, worksiteCode, true);
         MesDeviceGateDecision deviceDecision = deviceGateService.check(
@@ -1266,14 +1394,39 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         // 同原工单事务锁内永久记录标准工时采用来源，保存失败须整体回滚接收。
         manualLaborChanges.freezeForReceive(task);
         planLaborStandards.freezeForReceive(task);
+        boolean useStationWorkshop = StrUtil.isBlank(task.getWorkshopCode());
         task.setStatus(MesProduceTaskStatusEnum.RECEIVE.name());
         task.setActualWorksiteCode(worksiteCode);
-        if (StrUtil.isBlank(task.getWorkshopCode())) {
+        if (useStationWorkshop) {
             task.setWorkshopCode(actualSite.workshopCode());
             task.setWorkshopName(actualSite.workshopName());
         }
-        if (!this.updateById(task)) throw new CheckedException("派工接收事实保存失败");
+        if (preparedBatch) {
+            finishBatchReceive(task, useStationWorkshop);
+        } else if (!this.updateById(task)) {
+            throw new CheckedException("派工接收事实保存失败");
+        }
     }
+
+	/** 受控批返工只写同一派工的接收状态、实际工位及必要的接收车间和审计字段。 */
+	private void finishBatchReceive(MesTaskArrangeEntity task, boolean useStationWorkshop) {
+		var update = new LambdaUpdateWrapper<MesTaskArrangeEntity>()
+				.eq(MesTaskArrangeEntity::getTenantId, task.getTenantId())
+				.eq(MesTaskArrangeEntity::getFactoryCode, task.getFactoryCode())
+				.eq(MesTaskArrangeEntity::getId, task.getId())
+				.eq(MesTaskArrangeEntity::getTaskCode, task.getTaskCode())
+				.eq(MesTaskArrangeEntity::getProduceTaskCode, task.getProduceTaskCode())
+				.eq(MesTaskArrangeEntity::getStatus, MesProduceTaskStatusEnum.UN_RECEIVE.name())
+				.set(MesTaskArrangeEntity::getStatus, MesProduceTaskStatusEnum.RECEIVE.name())
+				.set(MesTaskArrangeEntity::getActualWorksiteCode, task.getActualWorksiteCode())
+				.set(useStationWorkshop, MesTaskArrangeEntity::getWorkshopCode, task.getWorkshopCode())
+				.set(useStationWorkshop, MesTaskArrangeEntity::getWorkshopName, task.getWorkshopName())
+				.set(MesTaskArrangeEntity::getUpdateBy, SecurityUtils.getUser().getUsername())
+				.set(MesTaskArrangeEntity::getUpdateTime, LocalDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS));
+		if (baseMapper.update(null, update) != 1) {
+			throw new CheckedException("批返工派工状态已变化，到站接收未保存");
+		}
+	}
 
     /**
      * 任务开工
@@ -1317,6 +1470,21 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         return executionSites(mainTaskForArrange(arrange), frozenParent(arrange), arrange, StrUtil.trimToNull(selected));
     }
 
+    /** 工装领用仅在批返工原员工已实际接收后办理，共用原有扫码、寿命和设备校验。 */
+    private void verifyBatchToolingCheckIn(MesTaskArrangeEntity arrange) {
+        if (batchReworkExecutionHold.reason(arrange) == null) {
+            return;
+        }
+        MesTaskEntity order = mainTaskForArrange(arrange);
+        MesBatchReworkStationDTO.View station = batchReworkStations.read(order, arrange, null);
+        if (station == null || station.state() != MesBatchReworkStationDTO.State.RECEIVED
+                || !MesProduceTaskStatusEnum.RECEIVE.name().equals(arrange.getStatus())
+                || !permissionService.hasPermission("mesProduceTask:start")) {
+            throw new CheckedException("批返工工装领用须由原派工员工在实际工位接收后，按原开工权限办理");
+        }
+        requireExecutionSite(order, frozenParent(arrange), arrange, station.worksiteCode());
+    }
+
     /** 可选列表与提交共用派工车间约束；工位移至其他车间后须重新核定。 */
     private List<MesDispatchAllocationVO.Worksite> executionSites(MesTaskEntity order, MesProduceTaskEntity operation,
             MesTaskArrangeEntity arrange, String selected) {
@@ -1342,7 +1510,37 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
 
     /** 在原派工及父工单锁内核对接收位置，位置失效时不会打开新工时段。 */
     private void startInternal(Long id, List<Long> selectedFeedIds, String expectedWorksite) {
-        MesTaskArrangeEntity task = lockedForStateChange(id);
+        startLocked(lockedForStateChange(id), selectedFeedIds, expectedWorksite, null);
+    }
+
+	@Override
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesBatchReworkStartDTO.View readBatchStart(Long id, String actionId) {
+		MesTaskArrangeEntity arrange = readScopedArrange(id);
+		MesTaskEntity order = mainTaskForArrange(arrange);
+		if (!MesBatchReworkPlanAuthority.owns(order)) {
+			return null;
+		}
+		return batchReworkStarts.read(order, frozenParent(arrange), arrange, actionId);
+	}
+
+	@Override
+	@Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
+	public MesBatchReworkStartDTO.View startBatch(Long id, String raw, boolean mobile) {
+		MesTaskArrangeEntity arrange = lockArrangeForStateChange(id);
+		MesTaskEntity order = mainTaskForArrange(arrange, true);
+		MesProduceTaskEntity operation = frozenParent(arrange, true);
+		MesBatchReworkStartDTO.View prepared = batchReworkStarts.begin(order, operation, arrange, raw, mobile);
+		if (prepared.state() == MesBatchReworkStartDTO.State.STARTED) {
+			return batchReworkStarts.outcome(prepared, arrange);
+		}
+		MesTaskExecutionSegmentEntity first = startLocked(arrange, null, prepared.worksiteCode(), prepared);
+		return batchReworkStarts.finish(order, operation, arrange, first, prepared);
+	}
+
+    /** 共用实际开工检查和生产首段构造；批返工已有同事务原实物接收授权。 */
+    private MesTaskExecutionSegmentEntity startLocked(MesTaskArrangeEntity task, List<Long> selectedFeedIds,
+            String expectedWorksite, MesBatchReworkStartDTO.View preparedBatch) {
         terminalExecutionGuard.assertUnoccupied(task);
         if (!(task.getStatus().equals(MesProduceTaskStatusEnum.RECEIVE.name())
                 || task.getStatus().equals(MesProduceTaskStatusEnum.PAUSE.name()))) {
@@ -1353,6 +1551,11 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         dispatchReturnService.assertExecutionAllowed(task);
         MesProduceTaskEntity produceTask = frozenParent(task, true);
         MesTaskEntity mainTask = mainTaskForArrange(task, true);
+        if (preparedBatch != null && (resuming || task.getStartTime() != null || produceTask.getStartTime() != null
+                || !MesProduceTaskStatusEnum.UN_RECEIVE.name().equals(produceTask.getStatus())
+                || !MesTaskStatusEnum.DISPATCH.name().equals(mainTask.getStatus()))) {
+            throw new CheckedException("批返工须从原工位接收和首次派工状态开工");
+        }
         if (terminalParent(produceTask.getStatus()) || terminalParent(mainTask.getStatus())) {
             throw new CheckedException("父工序或工单已经关闭/完工，派工不能重新开工");
         }
@@ -1361,11 +1564,12 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         }
         requireExecutionSite(mainTask, produceTask, task, task.getActualWorksiteCode());
         startContractGuard.assertToolingBound(task);
-        assertToolingsCheckedIn(task, produceTask);
+        var toolingScope = pieceReworkTooling.scope(task);
+        assertToolingsCheckedIn(task, produceTask, toolingScope);
         sopExecutionService.assertStartAllowed(task);
         andonProductionReleaseService.assertAllowed(task, "开工/复工");
         repairProductionReleaseService.assertAllowed(task, "开工/复工");
-        assertPredecessorsFinished(produceTask);
+        assertPredecessorsFinished(task, produceTask, resuming);
         changePointHandleService.assertStartAllowed(task);
 
         startContractGuard.assertDeviceBound(task);
@@ -1376,13 +1580,12 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         }
 
         requireStationFree(task, task.getActualWorksiteCode(), false);
-        materialStartGate.assertStart(task, selectedFeedIds);
-
-        // TODO 自动/手动 区别判断处理
-        String type = task.getWorksiteTypes();
-        if (WorksiteTypeEnum.AUTO.name().equals(type)) {
-
+        if (preparedBatch == null) {
+            materialStartGate.assertStart(task, selectedFeedIds);
+        } else {
+            materialStartGate.assertBatchStart(task, preparedBatch.stationActionId());
         }
+
         task.setStatus(MesProduceTaskStatusEnum.PRODUCT.name());
         // 同一次开工的派工、工序和首段使用同一数据库微秒精度时刻，避免分别取now产生假缺口。
         LocalDateTime executionTime = LocalDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
@@ -1400,41 +1603,100 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
                 .eq(MesToolingExecutionEntity::getTenantId, task.getTenantId())
                 .eq(MesToolingExecutionEntity::getFactoryCode, task.getFactoryCode())
                 .eq(MesToolingExecutionEntity::getArrangeCode, task.getCode())
+                .eq(toolingScope.installed(), MesToolingExecutionEntity::getCompletionVersion, toolingScope.version())
                 .eq(MesToolingExecutionEntity::getStatus, "CHECKED_IN")
                 .set(MesToolingExecutionEntity::getStatus, "IN_USE")
-                .set(MesToolingExecutionEntity::getStartTime, task.getStartTime()));
+                .set(MesToolingExecutionEntity::getStartTime, toolingScope.successor()
+                        ? resumedSegment.getStartTime() : task.getStartTime()));
 
-        if (!this.updateById(task)) throw new CheckedException("派工开工事实保存失败");
-
-
-        // 更新工序任务
-        produceTask.setStatus(MesProduceTaskStatusEnum.PRODUCT.name());
-        if (Objects.isNull(produceTask.getStartTime())) {
-            produceTask.setStartTime(task.getStartTime());
-        }
-        if (!produceTaskService.updateById(produceTask)) throw new CheckedException("工序开工事实保存失败");
-        // 真实开工/复工与派工、工序同事务推进原主工单；不补写历史开始时间或数量。
-        if (!MesTaskStatusEnum.PRODUCT.name().equals(mainTask.getStatus())
-                && !mesTaskService.update(new LambdaUpdateWrapper<MesTaskEntity>()
-                .eq(MesTaskEntity::getId, mainTask.getId())
-                .eq(MesTaskEntity::getTenantId, task.getTenantId())
-                .eq(MesTaskEntity::getFactoryCode, task.getFactoryCode())
-                .eq(MesTaskEntity::getCode, task.getTaskCode())
-                .eq(MesTaskEntity::getStatus, mainTask.getStatus())
-                .notIn(MesTaskEntity::getStatus, MesTaskStatusEnum.CLOSE.name(), MesTaskStatusEnum.FINISH.name())
-                .set(MesTaskEntity::getStatus, MesTaskStatusEnum.PRODUCT.name()))) {
-            throw new CheckedException("生产工单开工状态保存失败，整笔开工回滚");
+        if (preparedBatch != null) {
+            publishBatchStart(task, produceTask, mainTask, executionTime);
+        } else {
+            if (!this.updateById(task)) {
+                throw new CheckedException("派工开工事实保存失败");
+            }
+            // 工序与主工单同事务进入生产，复工保留其首次实际开工原时刻。
+            produceTask.setStatus(MesProduceTaskStatusEnum.PRODUCT.name());
+            if (Objects.isNull(produceTask.getStartTime())) {
+                produceTask.setStartTime(task.getStartTime());
+            }
+            if (!produceTaskService.updateById(produceTask)) {
+                throw new CheckedException("工序开工事实保存失败");
+            }
+            if (!MesTaskStatusEnum.PRODUCT.name().equals(mainTask.getStatus())
+                    && !mesTaskService.update(new LambdaUpdateWrapper<MesTaskEntity>()
+                    .eq(MesTaskEntity::getId, mainTask.getId())
+                    .eq(MesTaskEntity::getTenantId, task.getTenantId())
+                    .eq(MesTaskEntity::getFactoryCode, task.getFactoryCode())
+                    .eq(MesTaskEntity::getCode, task.getTaskCode())
+                    .eq(MesTaskEntity::getStatus, mainTask.getStatus())
+                    .notIn(MesTaskEntity::getStatus, MesTaskStatusEnum.CLOSE.name(), MesTaskStatusEnum.FINISH.name())
+                    .set(MesTaskEntity::getStatus, MesTaskStatusEnum.PRODUCT.name()))) {
+                throw new CheckedException("生产工单开工状态保存失败，整笔开工回滚");
+            }
         }
         repairResumeEventService.recordActualResume(task, resumedSegment);
+        return resumedSegment;
     }
 
+	/** 同一微秒时刻登记待接收工序和已接收派工，主工单只更新状态和审计。 */
+	private void publishBatchStart(MesTaskArrangeEntity arrange, MesProduceTaskEntity operation, MesTaskEntity order,
+			LocalDateTime startTime) {
+		String worker = SecurityUtils.getUser().getUsername();
+		var arrangeUpdate = new LambdaUpdateWrapper<MesTaskArrangeEntity>()
+				.eq(MesTaskArrangeEntity::getTenantId, arrange.getTenantId())
+				.eq(MesTaskArrangeEntity::getFactoryCode, arrange.getFactoryCode())
+				.eq(MesTaskArrangeEntity::getId, arrange.getId())
+				.eq(MesTaskArrangeEntity::getTaskCode, order.getCode())
+				.eq(MesTaskArrangeEntity::getProduceTaskCode, operation.getCode())
+				.eq(MesTaskArrangeEntity::getStatus, MesProduceTaskStatusEnum.RECEIVE.name())
+				.isNull(MesTaskArrangeEntity::getStartTime)
+				.set(MesTaskArrangeEntity::getStatus, MesProduceTaskStatusEnum.PRODUCT.name())
+				.set(MesTaskArrangeEntity::getStartTime, startTime)
+				.set(MesTaskArrangeEntity::getMaterialGateRecordId, arrange.getMaterialGateRecordId())
+				.set(MesTaskArrangeEntity::getUpdateBy, worker)
+				.set(MesTaskArrangeEntity::getUpdateTime, startTime);
+		if (baseMapper.update(null, arrangeUpdate) != 1) {
+			throw new CheckedException("批返工派工开工状态变化，已回滚");
+		}
+		var operationUpdate = new LambdaUpdateWrapper<MesProduceTaskEntity>()
+				.eq(MesProduceTaskEntity::getTenantId, arrange.getTenantId())
+				.eq(MesProduceTaskEntity::getFactoryCode, arrange.getFactoryCode())
+				.eq(MesProduceTaskEntity::getId, operation.getId())
+				.eq(MesProduceTaskEntity::getTaskCode, order.getCode())
+				.eq(MesProduceTaskEntity::getStatus, MesProduceTaskStatusEnum.UN_RECEIVE.name())
+				.isNull(MesProduceTaskEntity::getStartTime)
+				.set(MesProduceTaskEntity::getStatus, MesProduceTaskStatusEnum.PRODUCT.name())
+				.set(MesProduceTaskEntity::getStartTime, startTime)
+				.set(MesProduceTaskEntity::getUpdateBy, worker)
+				.set(MesProduceTaskEntity::getUpdateTime, startTime);
+		if (!produceTaskService.update(operationUpdate)) {
+			throw new CheckedException("批返工原工序开工状态变化，已回滚");
+		}
+		var orderUpdate = new LambdaUpdateWrapper<MesTaskEntity>()
+				.eq(MesTaskEntity::getTenantId, arrange.getTenantId())
+				.eq(MesTaskEntity::getFactoryCode, arrange.getFactoryCode())
+				.eq(MesTaskEntity::getId, order.getId())
+				.eq(MesTaskEntity::getCode, order.getCode())
+				.eq(MesTaskEntity::getStatus, MesTaskStatusEnum.DISPATCH.name())
+				.set(MesTaskEntity::getStatus, MesTaskStatusEnum.PRODUCT.name())
+				.set(MesTaskEntity::getUpdateBy, worker)
+				.set(MesTaskEntity::getUpdateTime, startTime);
+		if (!mesTaskService.update(orderUpdate)) {
+			throw new CheckedException("批返工原工单开工状态变化，已回滚");
+		}
+	}
+
     /**
-     * 并行分支独立执行，汇合工序等待全部直接前序达到冻结转移条件及转移时刻。
+     * 汇合工序分别校验普通前序的冻结放行和委外前序的实际到件。接收和开工之间仍须复核库存现状。
      */
-    private void assertPredecessorsFinished(MesProduceTaskEntity current) {
+    private void assertPredecessorsFinished(MesTaskArrangeEntity arrange, MesProduceTaskEntity current, boolean resuming) {
         MesFrozenExecutionGraph graph = frozenGraph(current);
+        var predecessors = graph.predecessors(current);
+        var physicallyReceived = outsourceReportInput.requireStart(arrange, predecessors, resuming);
         LocalDateTime now = LocalDateTime.now();
-        List<String> blocking = graph.predecessors(current).stream()
+        List<String> blocking = predecessors.stream()
+                .filter(predecessor -> !physicallyReceived.contains(predecessor.getCode()))
                 .filter(predecessor -> !predecessorReleased(predecessor, now))
                 .map(predecessor -> graph.key(predecessor) + "/" + predecessor.getRouteName()
                         + "（" + transferWaitReason(predecessor) + "）")
@@ -1497,15 +1759,17 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
 
     /** 接收、开工及完工均核对同一派工的实物与冻结份额，返回可用于完工结算的用量。 */
     private Map<String, BigDecimal> assertToolingsCheckedIn(MesTaskArrangeEntity task, MesProduceTaskEntity produceTask) {
+        return assertToolingsCheckedIn(task, produceTask, pieceReworkTooling.scope(task));
+    }
+
+    private Map<String, BigDecimal> assertToolingsCheckedIn(MesTaskArrangeEntity task, MesProduceTaskEntity produceTask,
+            MesPieceReworkTooling.Scope scope) {
         Set<String> planned = new LinkedHashSet<>(splitCsv(task.getPlannedToolingCodes()));
         if (planned.isEmpty()) {
             return Map.of();
         }
         List<MesToolingExecutionEntity> records = toolingExecutionMapper.selectList(
-                new LambdaQueryWrapper<MesToolingExecutionEntity>()
-                        .eq(MesToolingExecutionEntity::getTenantId, task.getTenantId())
-                        .eq(MesToolingExecutionEntity::getFactoryCode, task.getFactoryCode())
-                        .eq(MesToolingExecutionEntity::getArrangeCode, task.getCode())
+                pieceReworkTooling.current(task, scope)
                         .in(MesToolingExecutionEntity::getStatus, List.of("CHECKED_IN", "IN_USE")));
         Set<String> checked = records.stream().map(MesToolingExecutionEntity::getToolingCode)
                 .collect(Collectors.toSet());
@@ -1513,12 +1777,12 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
             throw new CheckedException("APS锁定工装尚未全部扫码领用，计划[" + String.join(",", planned)
                     + "]，已领用[" + String.join(",", checked) + "]");
         }
-        Map<String, BigDecimal> lifeUsage = MesDispatchToolingBudget.checkedShare(produceTask, task);
+        Map<String, BigDecimal> lifeUsage = pieceReworkTooling.expectedUsage(produceTask, task, scope);
         if (!lifeUsage.keySet().equals(planned)) {
             throw new CheckedException("APS工装寿命预占与锁定工装不一致，请核对原派工");
         }
         boolean finishingSplit = MesProduceTaskStatusEnum.PRODUCT.name().equals(task.getStatus())
-                && MesDispatchToolingBudget.hasShare(task);
+                && (scope.successor() || MesDispatchToolingBudget.hasShare(task));
         for (var record : records) {
             if (finishingSplit && (!"IN_USE".equals(record.getStatus()) || record.getStartTime() == null
                     || record.getCheckInTime() == null || task.getStartTime() == null)) {
@@ -1533,9 +1797,17 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
     }
 
     /** 拆派固定实物沿工序原号扣减，其余正用量沿本派工完工原号结算。 */
-    private void consumeToolingLife(MesTaskArrangeEntity task, MesProduceTaskEntity produceTask) {
-        Map<String, BigDecimal> lifeUsage = assertToolingsCheckedIn(task, produceTask);
-        if (lifeUsage.isEmpty() || splitToolingSettlement.settle(produceTask, task, lifeUsage)) {
+    private void consumeToolingLife(MesTaskArrangeEntity task, MesProduceTaskEntity produceTask, LocalDateTime finishedAt) {
+        var scope = pieceReworkTooling.scope(task);
+        Map<String, BigDecimal> lifeUsage = assertToolingsCheckedIn(task, produceTask, scope);
+        if (lifeUsage.isEmpty()) {
+            return;
+        }
+        if (scope.successor()) {
+            pieceReworkTooling.settle(produceTask, task, scope, lifeUsage, finishedAt);
+            return;
+        }
+        if (splitToolingSettlement.settle(produceTask, task, lifeUsage)) {
             return;
         }
         String requestId = "MES_FINISH:" + task.getCode();
@@ -1552,7 +1824,7 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         }).toList());
         // 零份额仍要真实扫码、归还；没有正数用量时，本地归还即可完成整笔结算。
         if (request.getLines().isEmpty()) {
-            confirmToolingSettlement(task, requestId, lifeUsage, List.of());
+            confirmToolingSettlement(task, scope, requestId, lifeUsage, List.of());
             return;
         }
         terminalExecutionGuard.beforeProductionRemoteWrite();
@@ -1560,11 +1832,11 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
         if (response == null || !response.isOk() || response.getData() == null) {
             throw new CheckedException("MDM未确认工装寿命扣减，请按原派工重试完工");
         }
-        confirmToolingSettlement(task, requestId, lifeUsage, response.getData());
+        confirmToolingSettlement(task, scope, requestId, lifeUsage, response.getData());
     }
 
     /** 先逐件核完远端回执，再将真实用量写回本派工；部分回包或本地失败可按完工原号恢复。 */
-    private void confirmToolingSettlement(MesTaskArrangeEntity task, String requestId,
+    private void confirmToolingSettlement(MesTaskArrangeEntity task, MesPieceReworkTooling.Scope scope, String requestId,
             Map<String, BigDecimal> expected, List<MdmToolingUsageResultDTO> receipts) {
         Set<String> confirmed = new HashSet<>();
         for (var receipt : receipts) {
@@ -1583,6 +1855,7 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
                     .eq(MesToolingExecutionEntity::getTenantId, task.getTenantId())
                     .eq(MesToolingExecutionEntity::getFactoryCode, task.getFactoryCode())
                     .eq(MesToolingExecutionEntity::getArrangeCode, task.getCode())
+                    .eq(scope.installed(), MesToolingExecutionEntity::getCompletionVersion, scope.version())
                     .eq(MesToolingExecutionEntity::getToolingCode, entry.getKey())
                     .eq(MesToolingExecutionEntity::getPlannedLifeUsage, entry.getValue())
                     .in(MesToolingExecutionEntity::getStatus, List.of("CHECKED_IN", "IN_USE"))
@@ -1602,7 +1875,16 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
      * 接收也须读取锁内状态，禁止旧UN_RECEIVE实体覆盖已关闭事实。
      */
     private MesTaskArrangeEntity lockedForStateChange(Long id) {
-        if (id == null) throw new CheckedException("请选择精确派工任务");
+        MesTaskArrangeEntity locked = lockArrangeForStateChange(id);
+        batchReworkExecutionHold.requireReleased(locked);
+        return locked;
+    }
+
+    /** 普通命令及已核原件的到站接收共用原派工锁，专项入口随后再核专用凭证。 */
+    private MesTaskArrangeEntity lockArrangeForStateChange(Long id) {
+        if (id == null) {
+            throw new CheckedException("请选择精确派工任务");
+        }
         MesTaskArrangeEntity before = executionTaskLock.arrange(id);
         MesTaskArrangeEntity locked = this.getOne(new LambdaQueryWrapper<MesTaskArrangeEntity>()
                 .eq(MesTaskArrangeEntity::getId, id)
@@ -1676,10 +1958,8 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
 		}
 		MesProduceTaskEntity produceTask = frozenParent(task);
 		MesTaskEntity mainTask = mainTaskForArrange(task);
-		long inUseToolings = toolingExecutionMapper.selectCount(new LambdaQueryWrapper<MesToolingExecutionEntity>()
-				.eq(MesToolingExecutionEntity::getTenantId, task.getTenantId())
-				.eq(MesToolingExecutionEntity::getFactoryCode, task.getFactoryCode())
-				.eq(MesToolingExecutionEntity::getArrangeCode, task.getCode())
+		var toolingScope = pieceReworkTooling.scope(task);
+		long inUseToolings = toolingExecutionMapper.selectCount(pieceReworkTooling.current(task, toolingScope)
 				.eq(MesToolingExecutionEntity::getStatus, "IN_USE"));
 		if (inUseToolings > 0) {
 			throw new CheckedException("加工中工装尚未进行完工寿命结算，不能直接关闭任务");
@@ -1688,6 +1968,7 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
 				.eq(MesToolingExecutionEntity::getTenantId, task.getTenantId())
 				.eq(MesToolingExecutionEntity::getFactoryCode, task.getFactoryCode())
 				.eq(MesToolingExecutionEntity::getArrangeCode, task.getCode())
+				.eq(toolingScope.installed(), MesToolingExecutionEntity::getCompletionVersion, toolingScope.version())
 				.eq(MesToolingExecutionEntity::getStatus, "CHECKED_IN")
 				.set(MesToolingExecutionEntity::getStatus, "RELEASED")
 				.set(MesToolingExecutionEntity::getReleaseTime, LocalDateTime.now()));
@@ -1702,7 +1983,7 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
 		allocationLedger.settleTerminal(task);
 		// 可以停止已关闭父对象的残留派工，但不能由此恢复父对象或再次回传完工。
 		if (!terminalParent(produceTask.getStatus()) && !terminalParent(mainTask.getStatus())) {
-			completeParents(task, produceTask, mainTask, closeTime, true);
+			completeParents(task, produceTask, mainTask, closeTime, true, null);
 		}
 	}
 
@@ -1716,19 +1997,80 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
 	@Transactional(rollbackFor = Exception.class, isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
 	public void finish(Long id) {
 		MesTaskArrangeEntity arrange = lockedForStateChange(id);
+		assertFinishOwnerAndState(arrange);
+		finishLocked(arrange, frozenParent(arrange), mainTaskForArrange(arrange), null);
+	}
+
+	/** {@inheritDoc} */
+	@Override
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public MesBatchReworkFinishDTO.View readBatchFinish(Long id, String actionId) {
+		MesTaskArrangeEntity arrange = readScopedArrange(id);
+		MesTaskEntity order = mainTaskForArrange(arrange);
+		if (!MesBatchReworkPlanAuthority.owns(order)) {
+			return null;
+		}
+		return batchReworkFinishes.read(order, frozenParent(arrange), arrange, actionId);
+	}
+
+	/** 把工装远端写入后的业务异常和提交失败都按结果待核处理。 */
+	@Override
+	@org.springframework.security.access.prepost.PreAuthorize("@pms.hasPermission('mesProduceTask:finish')")
+	@Transactional(propagation = Propagation.NEVER)
+	public MesBatchReworkFinishDTO.View finishBatch(Long id, String raw, boolean mobile) {
+		// 入口持有自己的完整事务边界，远端写入观察必须覆盖到本地物理提交结束。
+		var transaction = new TransactionTemplate(transactionManager);
+		transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+		AtomicBoolean remoteWrite = new AtomicBoolean();
+		try {
+			return terminalExecutionGuard.observeRemoteWrites(remoteWrite,
+					() -> transaction.execute(status -> finishBatchInTransaction(id, raw, mobile)));
+		} catch (RuntimeException failure) {
+			if (remoteWrite.get()) {
+				throw new MesBatchReworkFinishOutcomeUnknownException(failure);
+			}
+			throw failure;
+		}
+	}
+
+	/** 稳定工单锁内确认原报工库存齐备，再进入实际生产完工。 */
+	private MesBatchReworkFinishDTO.View finishBatchInTransaction(Long id, String raw, boolean mobile) {
+		MesTaskArrangeEntity arrange = lockArrangeForStateChange(id);
+		MesTaskEntity order = mainTaskForArrange(arrange, true);
+		MesProduceTaskEntity operation = frozenParent(arrange, true);
+		LocalDateTime observedAt = LocalDateTime.now().truncatedTo(ChronoUnit.MICROS);
+		MesBatchReworkFinishDTO.View prepared = batchReworkFinishes.begin(
+				order, operation, arrange, raw, observedAt, mobile);
+		if (prepared.state() == MesBatchReworkFinishDTO.State.FINISHED) {
+			return batchReworkFinishes.outcome(prepared, arrange);
+		}
+		assertFinishOwnerAndState(arrange);
+		finishLocked(arrange, operation, order, prepared);
+		return batchReworkFinishes.finish(order, operation, arrange, prepared);
+	}
+
+	/** 共用原派工的移动占用、实名执行人和加工状态校验。 */
+	private void assertFinishOwnerAndState(MesTaskArrangeEntity arrange) {
 		terminalExecutionGuard.assertUnoccupied(arrange);
 		assertAssignedWorker(arrange);
-		if (!arrange.getStatus().equals(MesProduceTaskStatusEnum.PRODUCT.name())) {
+		if (!MesProduceTaskStatusEnum.PRODUCT.name().equals(arrange.getStatus())) {
 			throw new RuntimeException("只有加工中任务才能完工");
 		}
-		MesProduceTaskEntity produceTask = frozenParent(arrange);
-		MesTaskEntity mainTask = mainTaskForArrange(arrange);
+	}
+
+	/** 批返工与普通派工共用实际完工、工装归还、工时段及配额结算。 */
+	private void finishLocked(MesTaskArrangeEntity arrange, MesProduceTaskEntity produceTask, MesTaskEntity mainTask,
+			MesBatchReworkFinishDTO.View batch) {
 		if (terminalParent(produceTask.getStatus()) || terminalParent(mainTask.getStatus())) {
 			throw new CheckedException("父工序或工单已经关闭/完工，残留派工不能重新完成");
 		}
+		if (batch != null) {
+			assertBatchFinishBasis(arrange, produceTask, mainTask, batch);
+		}
 		produceTask = checkFinishQuality(produceTask, mainTask);
-		consumeToolingLife(arrange, produceTask);
-		LocalDateTime finishTime = LocalDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+		LocalDateTime finishTime = batch == null ? LocalDateTime.now().truncatedTo(ChronoUnit.MICROS)
+				: LocalDateTime.parse(batch.finishedAt());
+		consumeToolingLife(arrange, produceTask, finishTime);
 		closeExecutionSegment(arrange, "FINISH", "CLOSED", finishTime);
 		workpieceTimeService.finishForArrange(arrange, finishTime, "FINISH");
 		arrange.setFinishTime(finishTime);
@@ -1745,7 +2087,40 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
 			throw new CheckedException("派工完工事实保存失败");
 		}
 		allocationLedger.settleTerminal(arrange);
-		completeParents(arrange, produceTask, mainTask, finishTime, false);
+		completeParents(arrange, produceTask, mainTask, finishTime, false, batch);
+	}
+
+	/** 避免完工分支走旧无首段补录；实际工位及完工数量在远端工装结算前核实。 */
+	private void assertBatchFinishBasis(MesTaskArrangeEntity arrange, MesProduceTaskEntity operation,
+			MesTaskEntity order, MesBatchReworkFinishDTO.View batch) {
+		BigDecimal quantity = new BigDecimal(batch.quantity());
+		if (!MesProduceTaskStatusEnum.PRODUCT.name().equals(operation.getStatus())
+				|| !MesTaskStatusEnum.PRODUCT.name().equals(order.getStatus())
+				|| arrange.getCompleteNum() == null || quantity.compareTo(arrange.getCompleteNum()) != 0
+				|| operation.getCompleteNum() == null || quantity.compareTo(operation.getCompleteNum()) != 0
+				|| Objects.requireNonNullElse(arrange.getQualityReleasedNum(), BigDecimal.ZERO).signum() != 0
+				|| Objects.requireNonNullElse(operation.getQualityReleasedNum(), BigDecimal.ZERO).signum() != 0
+				|| Objects.requireNonNullElse(order.getUnInStockNum(), BigDecimal.ZERO).signum() != 0) {
+			throw new CheckedException("批返工须完成原实物全部报工，产出仍须保持待复检");
+		}
+		dispatchReturnService.assertExecutionAllowed(arrange);
+		requireExecutionSite(order, operation, arrange, batch.worksiteCode());
+		startContractGuard.assertDeviceBound(arrange);
+		List<MesTaskExecutionSegmentEntity> segments = executionSegmentMapper.selectList(
+				new LambdaQueryWrapper<MesTaskExecutionSegmentEntity>()
+						.eq(MesTaskExecutionSegmentEntity::getTenantId, arrange.getTenantId())
+						.eq(MesTaskExecutionSegmentEntity::getFactoryCode, arrange.getFactoryCode())
+						.eq(MesTaskExecutionSegmentEntity::getArrangeId, arrange.getId())
+						.eq(MesTaskExecutionSegmentEntity::getStatus, "OPEN")
+						.last("LIMIT 2 FOR UPDATE"));
+		if (segments.size() != 1) {
+			throw new CheckedException("原派工没有唯一的未结束生产工时段，暂不能完工");
+		}
+		var segment = segments.get(0);
+		if (!segment.getId().toString().equals(batch.segmentId()) || !"RUN".equals(segment.getSegmentType())
+				|| !Objects.equals(segment.getStartTime(), arrange.getStartTime()) || segment.getEndTime() != null) {
+			throw new CheckedException("当前工时段不是批返工首次实际开工的原生产段");
+		}
 	}
 
     private MesProduceTaskEntity checkFinishQuality(MesProduceTaskEntity produceTask, MesTaskEntity mainTask) {
@@ -1789,10 +2164,17 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
     }
 
     private void completeParents(MesTaskArrangeEntity arrange, MesProduceTaskEntity produceTask,
-                                 MesTaskEntity mainTask, LocalDateTime finishTime, boolean checkQuality) {
+                                 MesTaskEntity mainTask, LocalDateTime finishTime, boolean checkQuality,
+                                 MesBatchReworkFinishDTO.View batch) {
         // 本派工已结束不代表同工序的其他班次/人员派工已结束；按完整原任务集汇总。
         var completion = completionGuard.evaluate(arrange);
-        if (completion.processStatus() == null) return;
+        if (batch != null && (!"FINISH".equals(completion.processStatus()) || completion.completedQuantity() == null
+                || completion.completedQuantity().compareTo(new BigDecimal(batch.quantity())) != 0)) {
+            throw new CheckedException("正式完工汇总未核到全部原实物的唯一终点和实际产量");
+        }
+        if (completion.processStatus() == null) {
+            return;
+        }
         if (checkQuality && MesProduceTaskStatusEnum.FINISH.name().equals(completion.processStatus())) {
             produceTask = checkFinishQuality(produceTask, mainTask);
             completion = completionGuard.evaluate(arrange);
@@ -1827,15 +2209,15 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
                     .eq(MesTaskEntity::getStatus, task.getStatus())
                     .notIn(MesTaskEntity::getStatus, "CLOSE", "FINISH")
                     .set(MesTaskEntity::getStatus, MesTaskStatusEnum.FINISH.name())
-                    .set(MesTaskEntity::getFinishTime, new Date())
+                    .set(MesTaskEntity::getFinishTime, batch == null ? new Date() : finishTime)
                     .set(MesTaskEntity::getCompleteNum, completedQuantity))) {
                 throw new CheckedException("生产工单完工事实保存失败");
             }
-            if (task != null && StrUtil.isNotBlank(task.getPlanNo())) {
+            if (batch == null && task != null && StrUtil.isNotBlank(task.getPlanNo())) {
                 terminalExecutionGuard.beforeProductionRemoteWrite();
                 mesTaskService.feedbackPlanCompletion(task, completedQuantity);
             }
-            if (task != null && "REWORK".equals(task.getResourceType())) {
+            if (batch == null && task != null && "REWORK".equals(task.getResourceType())) {
                 terminalExecutionGuard.beforeProductionRemoteWrite();
                 // 本事务保存发送原件，提交后投递；本地完工不代表独立复检已确认或质量放行。
                 mesTaskService.notifyReworkCompletion(task.getId(), produceTask.getCode(), completedQuantity);
@@ -2152,7 +2534,12 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
                 new LambdaQueryWrapper<MesTaskExecutionSegmentEntity>()
                         .eq(MesTaskExecutionSegmentEntity::getArrangeId, task.getId())
                         .eq(MesTaskExecutionSegmentEntity::getStatus, "OPEN").last("limit 1 FOR UPDATE"));
-        if (active != null) throw new CheckedException("派工任务已有未关闭生产时间段，禁止重复开工");
+        if (active != null && "SETUP".equals(active.getSegmentType())) {
+            throw new CheckedException("请先结束或取消本派工的实际准备，再开工或复工");
+        }
+        if (active != null) {
+            throw new CheckedException("派工任务已有未关闭生产时间段，禁止重复开工");
+        }
         List<MesTaskExecutionSegmentEntity> existing = executionSegmentMapper.selectList(
                 new LambdaQueryWrapper<MesTaskExecutionSegmentEntity>()
                         .eq(MesTaskExecutionSegmentEntity::getArrangeId, task.getId())
@@ -2176,6 +2563,9 @@ public class MesTaskArrangeServiceImpl extends ServiceImpl<MesTaskArrangeMapper,
                 new LambdaQueryWrapper<MesTaskExecutionSegmentEntity>()
                         .eq(MesTaskExecutionSegmentEntity::getArrangeId, task.getId())
                         .eq(MesTaskExecutionSegmentEntity::getStatus, "OPEN").last("limit 1 FOR UPDATE"));
+        if (active != null && "SETUP".equals(active.getSegmentType())) {
+            throw new CheckedException("请先在班组工时结束或取消原准备段");
+        }
         if (active == null) {
             if (task.getStartTime() != null) {
                 List<MesTaskExecutionSegmentEntity> latest = executionSegmentMapper.selectList(

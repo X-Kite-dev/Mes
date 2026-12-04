@@ -70,7 +70,7 @@ public class MesWarehouseFeedPreparationReader {
 						Set.of("UN_RECEIVE", "RECEIVE", "PRODUCT", "PAUSE").contains(Objects.toString(arrange.getStatus(), "")),
 				"当前工单或派工状态不允许新增投料");
 		terminals.assertUnoccupied(arrange);
-		reworkPlans.assertReady(task);
+		reworkPlans.assertMaterialPreparationReady(task);
 		var manualBindings = MesMaterialConsumptionModeResolver.manualFeedBindings(task, arrange, consumptionMode,
 				query.getMaterialCode(), query.getRequirementMaterialCode());
 		var response = materials.productionMeasure(query.getMaterialCode());

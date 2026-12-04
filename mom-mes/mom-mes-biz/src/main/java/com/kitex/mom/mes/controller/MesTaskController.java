@@ -65,6 +65,14 @@ public class MesTaskController {
         return R.ok(service.addRework(receive), null);
     }
 
+	/** 接收 QMS 已提交的真实批返工建单意向。 */
+	@Operation(summary = "按批返工原件创建返工工单草稿")
+	@Inner
+	@PostMapping("/internal/batch-rework-draft")
+	public R<String> addBatchReworkDraft(@RequestBody MesBatchReworkDraftDTO.Command command) {
+		return R.ok(service.addBatchReworkDraft(command));
+	}
+
     @Operation(summary = "重试返工完工回传", description = "对已完工但QMS复检任务创建失败的返工工单进行幂等重试")
     @PostMapping("/{id}/rework-callback/retry")
     @PreAuthorize("@pms.hasPermission('mesTask:update')")
@@ -77,6 +85,13 @@ public class MesTaskController {
     public R<Void> syncReworkInspection(@RequestBody MesReworkInspectionResultDTO result) {
         service.syncReworkInspection(result);
         return R.ok();
+    }
+
+    @Operation(summary = "接收本轮逐件返工复检结论")
+    @Inner
+    @PostMapping("/piece-rework-inspection-result")
+    public R<Boolean> syncPieceReworkEpochResult(@RequestBody MesPieceReworkEpochResultDTO result) {
+        return R.ok(service.syncPieceReworkEpochResult(result));
     }
 
     @Operation(summary = "同步QMS生产质量处置", description = "将QMS已批准报废幂等落入MES报废账并按APS来源计划归集")

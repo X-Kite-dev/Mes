@@ -14,6 +14,11 @@ public interface MesPhysicalTransformExecutionService extends IService<MesPhysic
     MesPhysicalTransformExecutionDTO.Receipt apply(String requestId, String rawJson);
 
     /**
+     * 由服务端核当前已授权工厂及数据库的正式隔离能力，供终端决定是否显示 NG。
+     */
+    MesPhysicalTransformExecutionDTO.Capabilities capabilities();
+
+    /**
      * 本人按永久原号恢复正式执行结果；ABSENT不证明原请求未到达。
      */
     MesPhysicalTransformExecutionDTO.Receipt receipt(String requestId);

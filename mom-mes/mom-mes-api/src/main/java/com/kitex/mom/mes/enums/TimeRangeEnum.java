@@ -99,7 +99,16 @@ public enum TimeRangeEnum {
      * @return 开始时间
      */
     public LocalDateTime getStartTime() {
-        LocalDate today = LocalDate.now();
+        return getStartTime(LocalDate.now());
+    }
+
+    /**
+     * 按同一基准日计算预设范围首个本地时刻。
+     *
+     * @param today 统计请求使用的当前日期
+     * @return 预设查询开始时刻
+     */
+    public LocalDateTime getStartTime(LocalDate today) {
         switch (this) {
             case TODAY:
                 return today.atStartOfDay();
@@ -130,7 +139,16 @@ public enum TimeRangeEnum {
      * @return 结束时间
      */
     public LocalDateTime getEndTime() {
-        LocalDate today = LocalDate.now();
+        return getEndTime(LocalDate.now());
+    }
+
+    /**
+     * 按同一基准日计算预设范围原有末日的最后本地时刻。
+     *
+     * @param today 统计请求使用的当前日期
+     * @return 预设查询原有结束时刻
+     */
+    public LocalDateTime getEndTime(LocalDate today) {
         switch (this) {
             case TODAY:
                 return today.atTime(LocalTime.MAX);

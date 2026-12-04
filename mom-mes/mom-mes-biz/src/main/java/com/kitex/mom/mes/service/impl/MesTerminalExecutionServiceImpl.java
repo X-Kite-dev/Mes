@@ -43,7 +43,7 @@ import java.util.function.Supplier;
  * 移动派工永久原命令协议。三个独立事务依次登记、提交占用、执行领域动作。
  *
  * <p>EXECUTING不意味着成功。只确认本地回滚且没有生产远端写才登记REJECTED；
- * 提交/回滚或远端结果不明均保留UNKNOWN，崩溃留下EXECUTING不自动重投。</p>
+ * 结果不明时保留UNKNOWN，崩溃留下EXECUTING。正轮工装完工只可由原操作者显式恢复。</p>
  */
 @Service
 @RequiredArgsConstructor
@@ -52,6 +52,8 @@ public class MesTerminalExecutionServiceImpl
         implements MesTerminalExecutionService {
 
     private static final String VERSION = "MES_TERMINAL_EXECUTION_V1";
+    private static final String TOOLING_VERSION = "toolingCompletionVersion";
+    private static final String TOOLING_REPORT = "toolingReportId";
     private static final ObjectMapper COMMAND_JSON = new ObjectMapper();
     private static final List<String> ACTIONS = List.of("RECEIVE", "START", "PAUSE", "RESUME", "FINISH");
     private final MesActualFactoryAccessService factoryAccess;
@@ -60,6 +62,7 @@ public class MesTerminalExecutionServiceImpl
     private final MesTaskArrangeService arrangements;
     private final MesExecutionTemplateService templates;
     private final MesTerminalExecutionGuard guard;
+    private final MesBatchReworkExecutionHold batchReworkExecutionHold;
     private final PermissionService permissions;
     private final PlatformTransactionManager transactionManager;
 
@@ -74,8 +77,10 @@ public class MesTerminalExecutionServiceImpl
         view.setActorUserId(text(SecurityUtils.getUser().getId()));
         view.setActorCode(SecurityUtils.getUser().getUsername());
         view.setArrangeId(text(arrange.getId()));
-        view.setFacts(facts(arrange));
-        view.setFactsFingerprint(factsFingerprint(arrange));
+        var currentBasis = currentRecoveryBasis(arrange);
+        var observed = facts(arrange, currentBasis);
+        view.setFacts(observed);
+        view.setFactsFingerprint(factsFingerprint(observed));
         var contract = templates.contract(arrange);
         view.setContractSnapshot(json(textualTree(BeanUtil.beanToMap(contract))));
         view.setActualWorksiteCode(Objects.requireNonNullElse(arrange.getActualWorksiteCode(), ""));
@@ -91,8 +96,12 @@ public class MesTerminalExecutionServiceImpl
         }
         List<String> allowed = new ArrayList<>();
         Map<String, String> blocked = new LinkedHashMap<>();
+        String executionHold = batchReworkExecutionHold.reason(arrange);
         for (String action : ACTIONS) {
-            String reason = unavailable(arrange, action);
+            String reason = executionHold == null ? actionAvailability(arrange, action) : executionHold;
+            if (reason == null && "FINISH".equals(action) && currentBasis != null && !currentBasis.settlementAvailable()) {
+                reason = "请先完成本轮工装使用和适用的工件计时";
+            }
             if (pending != null) reason = "已有未决原号，请查询原回执，不得另号操作";
             if (reason == null) allowed.add(action);
             else blocked.put(action, reason);
@@ -172,6 +181,40 @@ public class MesTerminalExecutionServiceImpl
         }
     }
 
+    /** {@inheritDoc} */
+    @Override
+    @PreAuthorize("@pms.hasPermission('mesTerminalExecution:operate') && @pms.hasPermission('mesProduceTask:finish')")
+    public MesMobileExecutionDTO.Receipt recoverFinish(MesMobileExecutionDTO.Command input) {
+        validate(input);
+        require("FINISH".equals(input.getAction()), "仅能恢复原正轮工装完工请求");
+        Identity owner = identity();
+        assertExpectedOwner(input, owner);
+        String snapshot = commandSnapshot(input);
+        String fingerprint = sha(VERSION + "|" + snapshot);
+        return receiptOf(transaction(() -> recoverFinish(input, owner, snapshot, fingerprint)));
+    }
+
+    /** 既有锁序、完整原正文和同事务捕获共同限制恢复范围，任何失败由本地事务回滚。 */
+    private MesTerminalExecutionCommandEntity recoverFinish(MesMobileExecutionDTO.Command input, Identity owner,
+                                                              String snapshot, String fingerprint) {
+        lockRequest(owner, input.getRequestId());
+        var known = baseMapper.permanent(owner.tenantId(), input.getRequestId());
+        require(known != null, "没有已登记的完工原号，请重读原回执");
+        assertOriginal(known, owner, input, snapshot, fingerprint);
+        require(frozenRecoveryBasis(known) != null, "原号未冻结可恢复的正轮工装和报工");
+        if ("APPLIED".equals(known.getStatus())) {
+            return known;
+        }
+        var arrange = lockedArrange(known.getArrangeId());
+        var row = baseMapper.locked(owner.tenantId(), input.getRequestId());
+        assertOriginal(row, owner, input, snapshot, fingerprint);
+        require(isRecoverableUnknown(row),
+                "原号尚未取得正轮工装完工恢复资格，请沿原号核对");
+        assertPreconditions(row, arrange, input);
+        AtomicBoolean remoteRisk = new AtomicBoolean(Boolean.TRUE.equals(row.getRemoteWritePossible()));
+        return guard.recoverFinish(row, remoteRisk, () -> applyDomainAction(input, row, arrange, remoteRisk, true));
+    }
+
     @Override
     @PreAuthorize("isAuthenticated()")
     public MesMobileExecutionDTO.Receipt receipt(String requestId) {
@@ -191,7 +234,35 @@ public class MesTerminalExecutionServiceImpl
             return absent;
         }
         assertOwner(row, owner);
-        return receiptOf(row);
+        var result = receiptOf(row);
+        result.setFinishRecoveryAvailable(canRecoverFinish(row));
+        return result;
+    }
+
+    /** 只读提示；移站、角色变化或证据未就绪时原回执仍然可以查询。 */
+    private boolean canRecoverFinish(MesTerminalExecutionCommandEntity row) {
+        if (!isRecoverableUnknown(row) || !permissions.hasPermission("mesTerminalExecution:operate")
+                || !permissions.hasPermission("mesProduceTask:finish")) {
+            return false;
+        }
+        try {
+            var frozen = frozenRecoveryBasis(row);
+            if (frozen == null) {
+                return false;
+            }
+            var arrange = scopedArrange(row.getArrangeId(), false);
+            var current = currentRecoveryBasis(arrange);
+            return current != null && current.sameIdentity(frozen) && current.settlementAvailable()
+                    && unavailable(arrange, "FINISH") == null
+                    && Objects.equals(row.getBeforeFactsSnapshot(), json(facts(arrange, current)));
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private boolean isRecoverableUnknown(MesTerminalExecutionCommandEntity row) {
+        return "UNKNOWN".equals(row.getStatus()) && "FINISH".equals(row.getAction())
+                && Boolean.TRUE.equals(row.getRemoteWritePossible());
     }
 
     /**
@@ -208,13 +279,14 @@ public class MesTerminalExecutionServiceImpl
         var arrange = lockedArrange(id(input.getArrangeId()));
         guard.assertUnoccupied(arrange);
         require(assigned(arrange), "当前用户不是派工指定执行员工");
+        var observed = facts(arrange, currentRecoveryBasis(arrange));
         var row = new MesTerminalExecutionCommandEntity().setFactoryCode(owner.factoryCode())
                 .setRequestId(input.getRequestId()).setCommandVersion(VERSION)
                 .setRequestFingerprint(fingerprint).setCommandSnapshot(snapshot)
                 .setArrangeId(arrange.getId()).setArrangeCode(arrange.getCode()).setTaskCode(arrange.getTaskCode())
                 .setAction(input.getAction()).setActorId(owner.actorId()).setActorCode(owner.actorCode())
-                .setBeforeFactsSnapshot(json(facts(arrange)))
-                .setBeforeFactsFingerprint(factsFingerprint(arrange)).setStatus("PREPARED")
+                .setBeforeFactsSnapshot(json(observed))
+                .setBeforeFactsFingerprint(factsFingerprint(observed)).setStatus("PREPARED")
                 .setRemoteWritePossible(false).setRegisteredTime(now());
         row.setTenantId(owner.tenantId());
         row.setCreateBy(owner.actorCode());
@@ -261,31 +333,40 @@ public class MesTerminalExecutionServiceImpl
         assertOriginal(row, owner, input, snapshot, fingerprint);
         require("EXECUTING".equals(row.getStatus()), "原号占用已变化，禁止执行");
         assertPreconditions(row, arrange, input);
-        return guard.execute(row, remoteRisk, () -> {
-            switch (input.getAction()) {
-                case "RECEIVE" -> arrangements.receive(arrange.getId(), input.getWorksiteCode());
-                case "START", "RESUME" -> arrangements.start(arrange.getId());
-                case "PAUSE" -> arrangements.pauseFromTerminal(arrange.getId(), input.getRequestId());
-                case "FINISH" -> arrangements.finish(arrange.getId());
-                default -> throw new CheckedException("不支持的移动执行动作");
-            }
-            var applied = scopedArrange(arrange.getId(), true);
-            String target = switch (input.getAction()) {
-                case "RECEIVE" -> "RECEIVE";
-                case "START", "RESUME" -> "PRODUCT";
-                case "PAUSE" -> "PAUSE";
-                case "FINISH" -> "FINISH";
-                default -> throw new CheckedException("未知动作");
-            };
-            require(target.equals(applied.getStatus()), "领域动作未保存精确目标状态");
-            require(Objects.equals(input.getWorksiteCode(), Objects.requireNonNullElse(applied.getActualWorksiteCode(), "")),
-                    "领域动作实际工位与原命令不一致");
-            if (List.of("START", "RESUME").contains(input.getAction()))
-                require(applied.getStartTime() != null, "开工缺少本地实际时刻");
-            if ("FINISH".equals(input.getAction())) require(applied.getFinishTime() != null, "完工缺少本地实际时刻");
-            resolve(row, "APPLIED", "本原命令及MES动作已同事务保存；不代表PLC物理确认", remoteRisk.get(), applied);
-            return row;
-        });
+        return guard.execute(row, remoteRisk, () -> applyDomainAction(input, row, arrange, remoteRisk, false));
+    }
+
+    /** 初次执行及原号恢复共用原派工服务与同事务的真实结果检查。 */
+    private MesTerminalExecutionCommandEntity applyDomainAction(MesMobileExecutionDTO.Command input,
+            MesTerminalExecutionCommandEntity row, MesTaskArrangeEntity arrange, AtomicBoolean remoteRisk, boolean recovered) {
+        switch (input.getAction()) {
+            case "RECEIVE" -> arrangements.receive(arrange.getId(), input.getWorksiteCode());
+            case "START", "RESUME" -> arrangements.start(arrange.getId());
+            case "PAUSE" -> arrangements.pauseFromTerminal(arrange.getId(), input.getRequestId());
+            case "FINISH" -> arrangements.finish(arrange.getId());
+            default -> throw new CheckedException("不支持的移动执行动作");
+        }
+        var applied = scopedArrange(arrange.getId(), true);
+        String target = switch (input.getAction()) {
+            case "RECEIVE" -> "RECEIVE";
+            case "START", "RESUME" -> "PRODUCT";
+            case "PAUSE" -> "PAUSE";
+            case "FINISH" -> "FINISH";
+            default -> throw new CheckedException("未知动作");
+        };
+        require(target.equals(applied.getStatus()), "领域动作未保存精确目标状态");
+        require(Objects.equals(input.getWorksiteCode(), Objects.requireNonNullElse(applied.getActualWorksiteCode(), "")),
+                "领域动作实际工位与原命令不一致");
+        if (List.of("START", "RESUME").contains(input.getAction())) {
+            require(applied.getStartTime() != null, "开工缺少本地实际时刻");
+        }
+        if ("FINISH".equals(input.getAction())) {
+            require(applied.getFinishTime() != null, "完工缺少本地实际时刻");
+        }
+        String success = recovered ? "已按原号恢复本轮完工，原未知回执保留于恢复履历"
+                : "本原命令及MES动作已同事务保存；不代表PLC物理确认";
+        resolve(row, "APPLIED", success, remoteRisk.get(), applied);
+        return row;
     }
 
     /**
@@ -308,10 +389,15 @@ public class MesTerminalExecutionServiceImpl
                 && Objects.equals(row.getArrangeCode(), arrange.getCode()), "派工实际归属变化，禁止执行");
         var occupancy = pending(arrange);
         require(occupancy != null && Objects.equals(occupancy.getId(), row.getId()), "原号未决占用不唯一");
+        var basis = registeredRecoveryBasis(row, arrange);
+        var observed = facts(arrange, basis);
         require(Objects.equals(input.getExpectedFingerprint(), row.getBeforeFactsFingerprint())
-                        && Objects.equals(row.getBeforeFactsFingerprint(), factsFingerprint(arrange))
-                        && Objects.equals(row.getBeforeFactsSnapshot(), json(facts(arrange))),
+                        && Objects.equals(row.getBeforeFactsFingerprint(), factsFingerprint(observed))
+                        && Objects.equals(row.getBeforeFactsSnapshot(), json(observed)),
                 "派工事实已经变化，请保留原号拒绝回执，再读取新事实发起新的操作");
+        if ("FINISH".equals(input.getAction()) && basis != null) {
+            require(basis.settlementAvailable(), "请先完成本轮工装使用和适用的工件计时，再办理完工");
+        }
         String reason = unavailable(arrange, input.getAction());
         require(reason == null, reason);
         if ("RECEIVE".equals(input.getAction())) {
@@ -325,6 +411,11 @@ public class MesTerminalExecutionServiceImpl
     }
 
     private String unavailable(MesTaskArrangeEntity arrange, String action) {
+        String executionHold = batchReworkExecutionHold.reason(arrange);
+        return executionHold == null ? actionAvailability(arrange, action) : executionHold;
+    }
+
+    private String actionAvailability(MesTaskArrangeEntity arrange, String action) {
         if (!permissions.hasPermission("mesTerminalExecution:operate")) return "缺少移动派工执行权限";
         if (!assigned(arrange)) return "当前实名不是派工指定执行员工";
         String permission = switch (action) {
@@ -381,8 +472,9 @@ public class MesTerminalExecutionServiceImpl
         result.put("arrangeId", text(row.getArrangeId()));
         result.put("action", row.getAction());
         result.put("beforeFingerprint", row.getBeforeFactsFingerprint());
-        result.put("afterFingerprint", after == null ? null : factsFingerprint(after));
-        result.put("facts", after == null ? null : facts(after));
+        var resultingFacts = after == null ? null : facts(after, frozenRecoveryBasis(row));
+        result.put("afterFingerprint", resultingFacts == null ? null : factsFingerprint(resultingFacts));
+        result.put("facts", resultingFacts);
         result.put("outcome", status);
         row.setStatus(status).setMessage(StrUtil.maxLength(message, 1000)).setRemoteWritePossible(remoteRisk)
                 .setResultSnapshot(json(result)).setResolvedTime(now());
@@ -410,14 +502,65 @@ public class MesTerminalExecutionServiceImpl
         return json(body);
     }
 
-    private Map<String, String> facts(MesTaskArrangeEntity arrange) {
+    /** 已冻结的旧原号继续以原 JSON 字段核对，新的正轮则核实当前实物和完成轮次。 */
+    private RecoveryBasis registeredRecoveryBasis(MesTerminalExecutionCommandEntity row, MesTaskArrangeEntity arrange) {
+        var stored = frozenRecoveryBasis(row);
+        if (stored == null) {
+            return null;
+        }
+        var current = currentRecoveryBasis(arrange);
+        require(current != null && current.sameIdentity(stored), "本轮工装完工的报工或完成轮次已变化，请核对原号");
+        return current;
+    }
+
+    /** 初次读取和领用就绪口径由数据库从当前提交的工装、计时及报工原件推导。 */
+    private RecoveryBasis currentRecoveryBasis(MesTaskArrangeEntity arrange) {
+        if (!baseMapper.recoveryInstalled() || !Boolean.TRUE.equals(baseMapper.recoveryReady())) {
+            return null;
+        }
+        String original = baseMapper.recoveryBasis(arrange.getTenantId(), arrange.getFactoryCode(), arrange.getId());
+        if (original == null) {
+            return null;
+        }
+        var basis = object(original);
+        var ready = basis.path("settlementAvailable");
+        require(ready.isBoolean(), "本轮工装完工未返回实际结算条件");
+        return new RecoveryBasis(basis.path("completionVersion").asText(null), basis.path("reportId").asText(null),
+                ready.booleanValue());
+    }
+
+    /** 原事实中的轮次和报工仅允许成对存在，和原 V2 命令的九字段分别冻结。 */
+    private RecoveryBasis frozenRecoveryBasis(MesTerminalExecutionCommandEntity row) {
+        var frozen = object(row.getBeforeFactsSnapshot());
+        if (!frozen.has(TOOLING_VERSION) && !frozen.has(TOOLING_REPORT)) {
+            return null;
+        }
+        require(frozen.path(TOOLING_VERSION).isTextual() && frozen.path(TOOLING_REPORT).isTextual(), "原号缺少精确的正轮工装冻结事实");
+        return new RecoveryBasis(frozen.path(TOOLING_VERSION).textValue(), frozen.path(TOOLING_REPORT).textValue(), false);
+    }
+
+    private com.fasterxml.jackson.databind.JsonNode object(String value) {
+        try {
+            var parsed = COMMAND_JSON.readTree(value);
+            require(parsed != null && parsed.isObject(), "移动原派工事实不是可核对的对象");
+            return parsed;
+        } catch (JsonProcessingException malformed) {
+            throw new CheckedException("移动原派工事实损坏，请核对原号", malformed);
+        }
+    }
+
+    private Map<String, String> facts(MesTaskArrangeEntity arrange, RecoveryBasis basis) {
         Map<String, String> result = new TreeMap<>();
         BeanUtil.beanToMap(arrange).forEach((key, value) -> result.put(key, scalar(value)));
+        if (basis != null) {
+            result.put(TOOLING_VERSION, basis.completionVersion());
+            result.put(TOOLING_REPORT, basis.reportId());
+        }
         return result;
     }
 
-    private String factsFingerprint(MesTaskArrangeEntity arrange) {
-        return sha("MES_ARRANGE_FACTS_V1|" + json(facts(arrange)));
+    private String factsFingerprint(Map<String, String> facts) {
+        return sha("MES_ARRANGE_FACTS_V1|" + json(facts));
     }
 
     /**
@@ -600,5 +743,19 @@ public class MesTerminalExecutionServiceImpl
     }
 
     private record Claim(MesTerminalExecutionCommandEntity command, boolean newClaim) {
+    }
+
+    /** 供旧事实指纹追加两个文本键，现场结算可办性仅参与锁内判断。 */
+    private record RecoveryBasis(String completionVersion, String reportId, boolean settlementAvailable) {
+        private RecoveryBasis {
+            if (completionVersion == null || !completionVersion.matches("[1-9][0-9]{0,9}")
+                    || reportId == null || !reportId.matches("[1-9][0-9]{0,18}")) {
+                throw new CheckedException("本轮工装完工的完成轮次或报工身份无效");
+            }
+        }
+
+        boolean sameIdentity(RecoveryBasis other) {
+            return completionVersion.equals(other.completionVersion) && reportId.equals(other.reportId);
+        }
     }
 }

@@ -11,6 +11,7 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.query.enums.CommonQuery;
 import com.kitex.common.query.utils.QueryGenerator;
 import com.kitex.common.security.service.MomUser;
@@ -29,7 +30,9 @@ import com.kitex.mom.qms.dto.resp.*;
 import com.kitex.mom.qms.entity.*;
 import com.kitex.mom.qms.enums.*;
 import com.kitex.mom.qms.mapper.QmsInspectionPurchaseTaskMapper;
+import com.kitex.mom.qms.mapper.QmsOutsourceInspectionStore;
 import com.kitex.mom.qms.service.*;
+import com.kitex.mom.wms.dto.WmsMesOutsourceDTO.InspectionSource;
 import lombok.RequiredArgsConstructor;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
@@ -40,6 +43,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.io.ByteArrayOutputStream;
@@ -53,8 +57,10 @@ import java.util.*;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static com.kitex.mom.qms.service.impl.QmsOutsourceInspectionAccess.require;
+
 /**
- * 来料质检
+ * 创建、记录和判定来料质检；正式委外实收沿永久来源和冻结样本计划办理。
  *
  * @author kitex
  * @date 2022/12/1
@@ -85,6 +91,10 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
     private final RemoteMesTaskService remoteMesTaskService;
 
     private final RemoteMaterialAuthorizationService remoteMaterialAuthorizationService;
+
+	private final QmsOutsourceInspectionAccess outsourceAccess;
+
+	private final QmsOutsourceInspectionMeasurements outsourceMeasurements;
 
 
     /**
@@ -119,7 +129,58 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
                 || !Objects.equals(qualityStandard.getMatCode(), createParam.getMatCode())) {
             throw new RuntimeException("指定质检标准未发布、不是来料检验类型或与当前物料不匹配");
         }
+		return createTask(createParam, qualityStandard, authorization, null);
+	}
 
+	/** {@inheritDoc} */
+	@Override
+	@Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
+	public Long createOutsource(InspectionSource source, Long requestedStandardId, int population,
+			Integer requestedSampleCount) {
+		Long tenant = Long.valueOf(source.tenantId());
+		MdmMaterialAuthorizationEntity authorization = outsourceAuthorization(source, tenant);
+		Long certifiedStandardId = authorization == null ? null : authorization.getQualityStandardId();
+		require(certifiedStandardId == null || requestedStandardId == null
+						|| requestedStandardId.equals(certifiedStandardId),
+				"所选标准与供应商物料认证指定的来料检验标准不一致");
+		Long standardId = certifiedStandardId == null ? requestedStandardId : certifiedStandardId;
+		var standards = qualityStandardService.list(Wrappers.<QmsQualityStandardEntity>lambdaQuery()
+				.eq(QmsQualityStandardEntity::getTenantId, tenant)
+				.eq(QmsQualityStandardEntity::getFactoryCode, source.factoryCode())
+				.eq(QmsQualityStandardEntity::getMatCode, source.materialCode())
+				.eq(QmsQualityStandardEntity::getInspectionType, InspectionTaskTypeEnum.PURCHASE.name())
+				.eq(QmsQualityStandardEntity::getPublished, 1)
+				.eq(standardId != null, QmsQualityStandardEntity::getId, standardId).last("LIMIT 2 FOR SHARE"));
+		require(!standards.isEmpty(), "当前工厂缺少与原物料及供应商认证匹配的已发布来料检验标准");
+		require(standards.size() == 1, "存在多个已发布来料标准，请明确选择本次使用的标准");
+		var standard = standards.get(0);
+		boolean tightened = authorization != null && "TIGHTENED".equals(authorization.getInspectionLevel());
+		require(Arrays.stream(InspectionMethodEnum.values())
+				.anyMatch(method -> method.name().equals(standard.getInspectionMethod())), "来料检验标准缺少有效检验方式");
+		boolean pending = !tightened && InspectionMethodEnum.PENDING.name().equals(standard.getInspectionMethod());
+		require(pending ? requestedSampleCount != null : requestedSampleCount == null,
+				pending ? "当前来料标准要求填写取样数" : "当前来料标准或加严检验自动确定取样数");
+		if (!tightened && InspectionMethodEnum.FIXED.name().equals(standard.getInspectionMethod())) {
+			require(standard.getNum() != null && standard.getNum() > 0, "来料检验标准的固定取样数无效");
+		}
+		// 库存实收单及明细只留在委外证据中，采购订单明细与采购通知号在此来源为空。
+		var param = new InspectionPurchaseCreateParam().setMatCode(source.materialCode()).setMatName(source.materialName())
+				.setSupplierCode(source.supplierCode()).setBatchNo(source.batch())
+				.setNum(population).setInspectionNum(requestedSampleCount);
+		if (source.producedAt() != null) {
+			param.setMatProduceDate(java.sql.Date.valueOf(LocalDate.parse(source.producedAt())));
+		}
+		if (authorization != null) {
+			param.setSupplierName(authorization.getPartnerName());
+		}
+		return createTask(param, standard, authorization, source);
+	}
+
+	/**
+	 * 原生建单、样本定义和 CREATE 履历共用采购能力，正式委外冻结关联组织并核验必要写入。
+	 */
+	private Long createTask(InspectionPurchaseCreateParam createParam, QmsQualityStandardEntity qualityStandard,
+			MdmMaterialAuthorizationEntity authorization, InspectionSource outsourceSource) {
         // 创建质检任务
         val task = new QmsInspectionPurchaseTaskEntity().setOrderDetailId(createParam.getOrderDetailId())
                 .setBatchNo(createParam.getBatchNo())
@@ -145,27 +206,70 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
         if (InspectionMethodEnum.FULL.name().equals(qualityStandard.getInspectionMethod())) {
             task.setInspectionNum(createParam.getNum());
         }
-        if (InspectionMethodEnum.FIXED.name().equals(qualityStandard.getInspectionMethod())) {
-            task.setInspectionNum(qualityStandard.getNum());
-        }
-        this.save(task);
+		boolean outsource = outsourceSource != null;
+		if (InspectionMethodEnum.FIXED.name().equals(qualityStandard.getInspectionMethod())) {
+			if (!outsource) {
+				task.setInspectionNum(qualityStandard.getNum());
+			} else if (!isTightened(task)) {
+				task.setInspectionNum(Math.min(qualityStandard.getNum(), task.getNum()));
+			}
+		}
+		if (outsource) {
+			task.setTenantId(Long.valueOf(outsourceSource.tenantId()));
+			task.setFactoryCode(outsourceSource.factoryCode());
+			task.setMatBarcode(outsourceSource.barcode());
+		}
+		boolean saved = this.save(task);
+		if (outsource) {
+			require(saved && task.getId() != null, "委外实收原来料质检任务保存失败");
+		}
 
         // 生成任务质检项
-        val details = this.generateDetail(task, qualityStandard);
+		var details = outsource ? generateOutsourceDetails(task, qualityStandard) : generateDetail(task, qualityStandard);
         if (!isTightened(task) && InspectionMethodEnum.RANDOM.name().equals(qualityStandard.getInspectionMethod())) {
             Optional<Integer> maxNum = details.stream().map(QmsInspectionPurchaseTaskDetailEntity::getTotalNum).max(Integer::compareTo);
             if (maxNum.isPresent()) {
                 task.setInspectionNum(maxNum.get());
-                this.updateById(task);
+				boolean updated = this.updateById(task);
+				if (outsource) {
+					require(updated, "委外实收取样计划保存失败");
+				}
             }
         }
 
-        purchaseTaskDetailService.saveBatch(details);
+		boolean savedDetails = purchaseTaskDetailService.saveBatch(details);
+		if (outsource) {
+			require(savedDetails, "委外实收质检项保存失败");
+		}
         // 保存历史
         historyService.create(task);
 
         return task.getId();
     }
+
+	/**
+	 * 有效认证读回走原供应商认证合同；空认证按当前来料标准，远端异常或归属错误时停止登记。
+	 */
+	private MdmMaterialAuthorizationEntity outsourceAuthorization(InspectionSource source, Long tenant) {
+		LocalDate date = LocalDate.now();
+		var response = remoteMaterialAuthorizationService.active("SUPPLIER_CERTIFICATION", source.materialCode(),
+				source.supplierCode(), date);
+		require(response != null && response.isOk() && response.getData() != null,
+				"读取供应商物料认证失败，暂不能登记委外来料检验");
+		var records = response.getData();
+		for (var row : records) {
+			require(row != null && tenant.equals(row.getTenantId()) && source.factoryCode().equals(row.getFactoryCode())
+							&& "SUPPLIER_CERTIFICATION".equals(row.getAuthorizationType())
+							&& source.materialCode().equals(row.getMaterialCode())
+							&& source.supplierCode().equals(row.getPartnerCode()) && "ACTIVE".equals(row.getStatus())
+							&& ("NORMAL".equals(row.getInspectionLevel()) || "TIGHTENED".equals(row.getInspectionLevel()))
+							&& row.getValidStart() != null && row.getValidEnd() != null
+							&& !date.isBefore(row.getValidStart()) && !date.isAfter(row.getValidEnd()),
+					"供应商物料认证不属于当前原件范围或有效性无法核验");
+		}
+		return records.stream().filter(row -> "TIGHTENED".equals(row.getInspectionLevel())).findFirst()
+				.orElseGet(() -> records.isEmpty() ? null : records.get(0));
+	}
 
     private MdmMaterialAuthorizationEntity resolveSupplierAuthorization(InspectionPurchaseCreateParam createParam) {
         if (StrUtil.hasBlank(createParam.getMatCode(), createParam.getSupplierCode())) {
@@ -211,6 +315,7 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
      * @param updateParam
      */
     public void update(InspectionPurchaseCreateParam updateParam) {
+		outsourceAccess.requireOrdinaryTask(updateParam.getId());
         QmsInspectionPurchaseTaskEntity task = Optional.ofNullable(this.getById(updateParam.getId()))
                 .orElseThrow(() -> new RuntimeException("获取质检任务信息失败！"));
         // 获取关联质检标准
@@ -243,6 +348,7 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
      */
     @Transactional(rollbackFor = Exception.class)
     public void append(InspectionAppendParam appendParam) {
+		outsourceAccess.requireOrdinaryTask(appendParam.getId());
         // 查询出来质检任务和任务项明细
         val task = this.getById(appendParam.getId());
         if (Objects.isNull(task)) {
@@ -276,6 +382,7 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
      */
     @Transactional(rollbackFor = Exception.class)
     public void canceled(Long taskId, String reason) {
+		outsourceAccess.requireOrdinaryTask(taskId);
         val task = this.getById(taskId);
         if (Objects.isNull(task)) {
             throw new RuntimeException("质检任务未找到");
@@ -295,6 +402,7 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
      */
     @Transactional(rollbackFor = Exception.class)
     public void exemption(Long taskId) {
+		outsourceAccess.requireOrdinaryTask(taskId);
         val task = this.getById(taskId);
         if (Objects.isNull(task)) {
             throw new RuntimeException("质检任务未找到");
@@ -328,7 +436,7 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
      */
     public QmsInspectionPurchaseTaskDTO findById(Long id) {
         QmsInspectionPurchaseTaskDTO result = new QmsInspectionPurchaseTaskDTO();
-        QmsInspectionPurchaseTaskEntity task = this.getById(id);
+		QmsInspectionPurchaseTaskEntity task = readTask(id);
         result.setTask(task);
         List<QmsInspectionPurchaseTaskDetailEntity> details = purchaseTaskDetailService.list(new LambdaQueryWrapper<QmsInspectionPurchaseTaskDetailEntity>()
                 .eq(QmsInspectionPurchaseTaskDetailEntity::getTaskId, task.getId()));
@@ -360,6 +468,17 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
         }
         return result;
     }
+
+	/** 精确任务沿原生详情回读，只有经授权的冻结委外来源才会加上类型标签。 */
+	private QmsInspectionPurchaseTaskEntity readTask(Long id) {
+		boolean outsource = outsourceAccess.checkNativeRead(id);
+		var task = this.getById(id);
+		if (outsource) {
+			require(task != null, "当前工厂未找到该委外来料质检任务");
+			task.setSourceType(QmsOutsourceInspectionStore.SOURCE_TYPE);
+		}
+		return task;
+	}
 
     /**
      * 检查并更新质检项
@@ -428,73 +547,108 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
         // 从质检标准中获取质检项列表
         List<QmsQualityStandardItemEntity> items = qualityStandardItemService.list(new LambdaQueryWrapper<QmsQualityStandardItemEntity>()
                 .eq(QmsQualityStandardItemEntity::getStandardId, qualityStandard.getId()));
-        return items.stream().map(standardItem -> this.generateDetail(task, qualityStandard, standardItem))
+		return items.stream().map(standardItem -> this.generateDetail(task, qualityStandard, standardItem, false))
                 .collect(Collectors.toList());
     }
 
-    /**
-     * 生成质检任务项目
-     */
-    private QmsInspectionPurchaseTaskDetailEntity generateDetail(QmsInspectionPurchaseTaskEntity task, QmsQualityStandardEntity standard,
-                                                                 QmsQualityStandardItemEntity standardItem) {
-//        if (task.getNum() < 2) {
-//            throw new RuntimeException("抽检数量错误");
-//        }
-        Integer totalNum = 0;
-        Integer waitNum = 0;
-        Integer ac = null;
-        Integer re = null;
-        // 全检
-        List<InspectionItemResultRecord> records = new ArrayList<>();
-        if (isTightened(task) || InspectionMethodEnum.FULL.name().equals(standard.getInspectionMethod())) {
-            records = IntStream.range(0, task.getNum())
-                    .mapToObj(o -> new InspectionItemResultRecord())
-                    .collect(Collectors.toList());
-            totalNum = task.getNum();
-            waitNum = task.getNum();
-        }
-        // 固定数量
-        if (!isTightened(task) && InspectionMethodEnum.FIXED.name().equals(standard.getInspectionMethod())) {
-            // 若设置的固定数量大于质检数量, 则说明全检 设置检验数量为质检数量
-            int checkNum = Math.min(standard.getNum(), task.getNum());
-            records = IntStream.range(0, checkNum)
-                    .mapToObj(o -> new InspectionItemResultRecord())
-                    .collect(Collectors.toList());
-            totalNum = checkNum;
-            waitNum = checkNum;
-        }
-        // 发起质检时确定
-        if (!isTightened(task) && InspectionMethodEnum.PENDING.name().equals(standard.getInspectionMethod())) {
-            // 若设置的固定数量大于质检数量, 则说明全检 设置检验数量为质检数量
-            int checkNum = Math.min(task.getInspectionNum(), task.getNum());
-            records = IntStream.range(0, checkNum)
-                    .mapToObj(o -> new InspectionItemResultRecord())
-                    .collect(Collectors.toList());
-            totalNum = checkNum;
-            waitNum = checkNum;
-        }
-        // 抽检
-        if (!isTightened(task) && InspectionMethodEnum.RANDOM.name().equals(standard.getInspectionMethod())) {
-            // 抽样数量
-            Frequency frequency = this.getInspectionFrequency(task.getNum(), standardItem);
-            // 是否是全检
-            Integer n = frequency.getN();
-            records = IntStream.range(0, n > 0 ? n : task.getNum()).mapToObj(o -> new InspectionItemResultRecord())
-                    .collect(Collectors.toList());
-            totalNum = frequency.getN();
-            waitNum = frequency.getN();
-            ac = frequency.getAc();
-            re = frequency.getRe();
-        }
+	/** 按已锁定主标准读取同组织的实际质检项，再冻结后续测量所需的限值和计划。 */
+	private List<QmsInspectionPurchaseTaskDetailEntity> generateOutsourceDetails(QmsInspectionPurchaseTaskEntity task,
+			QmsQualityStandardEntity standard) {
+		var items = qualityStandardItemService.list(Wrappers.<QmsQualityStandardItemEntity>lambdaQuery()
+				.eq(QmsQualityStandardItemEntity::getStandardId, standard.getId())
+				.eq(QmsQualityStandardItemEntity::getTenantId, task.getTenantId())
+				.eq(QmsQualityStandardItemEntity::getFactoryCode, task.getFactoryCode()).last("FOR SHARE"));
+		require(!items.isEmpty(), "当前来料检验标准没有同组织可冻结的检验项");
+		return items.stream().map(item -> {
+			validateMeasurementBasis(item);
+			var detail = generateDetail(task, standard, item, true);
+			detail.setTenantId(task.getTenantId());
+			detail.setFactoryCode(task.getFactoryCode());
+			return detail;
+		}).toList();
+	}
 
-        return new QmsInspectionPurchaseTaskDetailEntity().setTaskId(task.getId()).setStandardItemId(standardItem.getId())
-                .setCheckType(standardItem.getCheckType()).setUpperLimit(standardItem.getUpperLimit())
-                .setLowerLimit(standardItem.getLowerLimit()).setName(standardItem.getName())
-                .setDemand(standardItem.getDemand()).setMethod(standardItem.getMethod())
-                .setCheckClassify(standardItem.getCheckClassify())
-                .setPosition(standardItem.getPosition()).setTotalNum(totalNum).setWaitNum(waitNum)
-                .setAc(ac).setRe(re).setRecords(records);
-    }
+	/** 复用全检、固定、现场定样和 AQL 的来料计划；委外只记录实测样本，不预造记录。 */
+	private QmsInspectionPurchaseTaskDetailEntity generateDetail(QmsInspectionPurchaseTaskEntity task,
+			QmsQualityStandardEntity standard, QmsQualityStandardItemEntity item, boolean outsource) {
+		String method = standard.getInspectionMethod();
+		int total = 0;
+		int placeholderCount = 0;
+		Integer ac = null;
+		Integer re = null;
+		if (isTightened(task) || InspectionMethodEnum.FULL.name().equals(method)) {
+			total = task.getNum();
+			placeholderCount = total;
+		} else if (InspectionMethodEnum.FIXED.name().equals(method)) {
+			total = Math.min(standard.getNum(), task.getNum());
+			placeholderCount = total;
+		} else if (InspectionMethodEnum.PENDING.name().equals(method)) {
+			total = Math.min(task.getInspectionNum(), task.getNum());
+			placeholderCount = total;
+		} else if (InspectionMethodEnum.RANDOM.name().equals(method)) {
+			Frequency frequency = outsource ? getOutsourceFrequency(task, item) : getInspectionFrequency(task.getNum(), item);
+			Integer n = frequency.getN();
+			if (outsource) {
+				require(n != null && n >= 0 && n <= task.getNum(), item.getName() + "的抽样数超出抽样总体");
+			}
+			placeholderCount = n > 0 ? n : task.getNum();
+			// 抽样表的 n=0 表示实做全检，原件尚未测量前仍须保留有效待检数量。
+			total = outsource ? placeholderCount : n;
+			ac = frequency.getAc();
+			re = frequency.getRe();
+		}
+		if (outsource) {
+			int acceptance = Objects.requireNonNullElse(ac, 0);
+			require(total > 0 && total <= task.getNum() && acceptance >= 0 && acceptance <= total
+							&& (re == null || (re > acceptance && re <= (long) total + 1)),
+					item.getName() + "的取样计划或允收、拒收阈值无效");
+		}
+		List<InspectionItemResultRecord> records = new ArrayList<>();
+		if (!outsource) {
+			IntStream.range(0, placeholderCount).forEach(index -> records.add(new InspectionItemResultRecord()));
+		}
+		return new QmsInspectionPurchaseTaskDetailEntity().setTaskId(task.getId()).setStandardItemId(item.getId())
+				.setCheckType(item.getCheckType()).setUpperLimit(item.getUpperLimit()).setLowerLimit(item.getLowerLimit())
+				.setName(item.getName()).setDemand(item.getDemand()).setMethod(item.getMethod())
+				.setCheckClassify(item.getCheckClassify()).setPosition(item.getPosition())
+				.setTotalNum(total).setWaitNum(total).setAc(ac).setRe(re).setRecords(records);
+	}
+
+	/** 正式实物使用当前组织发布标准关联的抽样表；单样本必须实测一次。 */
+	private Frequency getOutsourceFrequency(QmsInspectionPurchaseTaskEntity task, QmsQualityStandardItemEntity item) {
+		if (task.getNum() == 1) {
+			return new Frequency().setAc(0).setS(1).setE(1).setRe(1).setN(1);
+		}
+		Long strategyId;
+		try {
+			strategyId = Long.valueOf(item.getSamplingStrategiesId());
+		} catch (NumberFormatException ex) {
+			throw new CheckedException(item.getName() + "缺少有效的抽样策略", ex);
+		}
+		var strategy = samplingStrategiesService.getOne(Wrappers.<QmsQualitySamplingStrategiesEntity>lambdaQuery()
+				.eq(QmsQualitySamplingStrategiesEntity::getId, strategyId)
+				.eq(QmsQualitySamplingStrategiesEntity::getTenantId, task.getTenantId())
+				.eq(QmsQualitySamplingStrategiesEntity::getFactoryCode, task.getFactoryCode()).last("FOR SHARE"));
+		require(strategy != null, item.getName() + "缺少当前工厂的抽样策略");
+		return getInspectionFrequency(task.getNum(), item, strategy);
+	}
+
+	/** 拒绝缺少真实判定限值或类别的标准项，防止未测量或无法判定的记录签发。 */
+	private void validateMeasurementBasis(QmsQualityStandardItemEntity item) {
+		require(StrUtil.isNotBlank(item.getName()) && StrUtil.isNotBlank(item.getCheckClassify())
+						&& Arrays.stream(CheckTypeEnum.values()).anyMatch(type -> type.name().equals(item.getCheckType())),
+				"来料标准检验项缺少名称、分类或有效测量类型");
+		Double lower = item.getLowerLimit();
+		Double upper = item.getUpperLimit();
+		boolean valid = switch (CheckTypeEnum.valueOf(item.getCheckType())) {
+			case BOOL -> true;
+			case RANG -> lower != null && Double.isFinite(lower) && upper != null && Double.isFinite(upper)
+					&& lower <= upper;
+			case LOWER_LIMIT -> lower != null && Double.isFinite(lower);
+			case UPPER_LIMIT -> upper != null && Double.isFinite(upper);
+		};
+		require(valid, item.getName() + "的测量限值不完整或无效");
+	}
 
     /**
      * 根据任务数量或抽样配置
@@ -504,6 +658,12 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
         Long samplingId = Long.valueOf(standardItem.getSamplingStrategiesId().toString());
         // 获取获取关联的抽样配置 质检标准 -> AQL配置 -> 关联抽样策略
         QmsQualitySamplingStrategiesEntity samplingStrategies = samplingStrategiesService.getById(samplingId);
+		return getInspectionFrequency(num, standardItem, samplingStrategies);
+	}
+
+	/** 在当前任务总体所在区间选取既有 AQL 样本和阈值。 */
+	private Frequency getInspectionFrequency(int num, QmsQualityStandardItemEntity standardItem,
+			QmsQualitySamplingStrategiesEntity samplingStrategies) {
         List<Frequency> frequencies = samplingStrategies.getFrequency();
         if (CollUtil.isEmpty(frequencies)) {
             throw new RuntimeException("抽样策略中没有抽样配置");
@@ -537,12 +697,15 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
         // 已作废和已处理（已生产入库通知单）的不能追加
         List<String> notHandle = new ArrayList<>();
         notHandle.add(InspectionTaskResultEnum.CANCELED.name());
-        return this.lambdaQuery().eq(QmsInspectionPurchaseTaskEntity::getMatCode, matCode)
+		var query = Wrappers.<QmsInspectionPurchaseTaskEntity>query();
+		query.lambda().eq(QmsInspectionPurchaseTaskEntity::getMatCode, matCode)
                 .eq(QmsInspectionPurchaseTaskEntity::getSupplierCode, supplierCode)
                 .eq(QmsInspectionPurchaseTaskEntity::getBatchNo, batchNo)
                 .ge(QmsInspectionPurchaseTaskEntity::getLatestAppendTime, LocalDateTime.of(LocalDate.now(), LocalTime.MIN))
                 .le(QmsInspectionPurchaseTaskEntity::getLatestAppendTime, LocalDateTime.of(LocalDate.now(), LocalTime.MAX))
-                .notIn(QmsInspectionPurchaseTaskEntity::getResult, notHandle).exists();
+				.notIn(QmsInspectionPurchaseTaskEntity::getResult, notHandle);
+		outsourceAccess.excludeFromPurchaseLookup(query);
+		return this.exists(query);
     }
 
     /**
@@ -553,17 +716,20 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
         // 已作废和已处理（已生产入库通知单）的不能追加
         List<String> notHandle = new ArrayList<>();
         notHandle.add(InspectionTaskResultEnum.CANCELED.name());
-        return this.lambdaQuery().eq(QmsInspectionPurchaseTaskEntity::getMatCode, matCode)
+		var query = Wrappers.<QmsInspectionPurchaseTaskEntity>query();
+		query.lambda().eq(QmsInspectionPurchaseTaskEntity::getMatCode, matCode)
                 .eq(QmsInspectionPurchaseTaskEntity::getSupplierCode, supplierCode)
                 .eq(QmsInspectionPurchaseTaskEntity::getBatchNo, batchNo)
-                .notIn(QmsInspectionPurchaseTaskEntity::getResult, notHandle).oneOpt()
-                .orElse(null);
+				.notIn(QmsInspectionPurchaseTaskEntity::getResult, notHandle);
+		outsourceAccess.excludeFromPurchaseLookup(query);
+		return this.getOne(query);
     }
 
     /**
      * 获取质检项列表
      */
     public List<QmsInspectionPurchaseTaskDetailEntity> findDetailsByTaskId(Long taskId) {
+		outsourceAccess.checkNativeRead(taskId);
         return purchaseTaskDetailService.lambdaQuery().eq(QmsInspectionPurchaseTaskDetailEntity::getTaskId, taskId).list();
     }
 
@@ -575,6 +741,7 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
         if (Objects.isNull(result)) {
             throw new RuntimeException("质检详情不存在");
         }
+		outsourceAccess.checkNativeRead(result.getTaskId());
         return result;
     }
 
@@ -587,6 +754,9 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
         if (Objects.isNull(taskDetail)) {
             throw new RuntimeException("质检详情不存在");
         }
+		if (outsourceMeasurements.saveIfOutsource(taskDetail.getTaskId(), param)) {
+			return;
+		}
         // 获取关联任务
         QmsInspectionPurchaseTaskEntity task = this.getById(taskDetail.getTaskId());
         if (Objects.isNull(task)) {
@@ -636,6 +806,9 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
      */
     @Transactional(rollbackFor = Exception.class)
     public void batchTemporarilySave(InspectionCheckResultBatchParam param) {
+		if (outsourceMeasurements.saveIfOutsource(param)) {
+			return;
+		}
         QmsInspectionPurchaseTaskEntity task = this.getById(param.getTaskId());
         val qualityStandard = qualityStandardService.getById(task.getStandardId());
         List<QmsQualityStandardItemEntity> items = qualityStandardItemService.list(new LambdaQueryWrapper<QmsQualityStandardItemEntity>()
@@ -645,6 +818,10 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
         List<QmsInspectionPurchaseTaskDetailEntity> updateDetails = new ArrayList<>();
         results.forEach(result -> {
             val taskDetail = purchaseTaskDetailService.getById(result.getDetailId());
+			// 旧批量入口即使收到不同任务的明细，也不得触碰正式委外原件。
+			if (!Objects.equals(task.getId(), taskDetail.getTaskId())) {
+				outsourceAccess.requireOrdinaryTask(taskDetail.getTaskId());
+			}
             InspectionItemResultRecord submitRecord = result.getRecord();
             val standardItem = this.findQualityStandardItemByTaskDetail(items, taskDetail);
             submitRecord.setQualified(qualityStandardItemService.judgementCheckResult(submitRecord, standardItem));
@@ -718,6 +895,9 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
      */
     @Transactional(rollbackFor = Exception.class)
     public void submitInspectionResult(Long taskId) {
+		if (outsourceMeasurements.submitIfOutsource(taskId)) {
+			return;
+		}
         val task = this.getById(taskId);
         if (Objects.isNull(task)) {
             throw new RuntimeException("质检任务未找到");
@@ -792,15 +972,19 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
     public QmsInspectionPurchaseTaskAppVO queryAppPage(Page<QmsInspectionPurchaseTaskEntity> page,
                                                        InspectionPurchaseTaskReq param, CommonQuery commonQuery) {
         QmsInspectionPurchaseTaskAppVO result = new QmsInspectionPurchaseTaskAppVO();
-        List<QmsInspectionPurchaseTaskEntity> allList = this.list();
+		var countQuery = Wrappers.<QmsInspectionPurchaseTaskEntity>query();
+		QueryWrapper<QmsInspectionPurchaseTaskEntity> autoQueryWrapper = QueryGenerator.initQueryWrapper(param);
+		var actor = outsourceAccess.restrictNativeList(List.of(countQuery, autoQueryWrapper));
+		List<QmsInspectionPurchaseTaskEntity> allList = this.list(countQuery);
         Map<String, Long> statusCountMap = allList.stream()
                 .collect(Collectors.groupingBy(QmsInspectionPurchaseTaskEntity::getStatus, Collectors.counting()));
         List<QmsStatisticsDTO> classify = statusCountMap.entrySet().stream()
                 .map(entry -> new QmsStatisticsDTO(entry.getKey(), entry.getValue().intValue()))
                 .toList();
         result.setClassify(classify);
-        QueryWrapper<QmsInspectionPurchaseTaskEntity> autoQueryWrapper = QueryGenerator.initQueryWrapper(param);
-        result.setPage(this.page(page, autoQueryWrapper));
+		var taskPage = this.page(page, autoQueryWrapper);
+		outsourceAccess.markNativeList(actor, taskPage.getRecords());
+		result.setPage(taskPage);
         return result;
     }
 
@@ -812,12 +996,18 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
     @Override
     public List<QmsInspectionStatusVO> queryStatusList() {
         List<QmsInspectionStatusVO> statusList = InspectionTaskStatusEnum.convertToStatusList();
-        List<QmsInspectionPurchaseTaskEntity> allList = this.list();
+		var query = Wrappers.<QmsInspectionPurchaseTaskEntity>query();
+		outsourceAccess.restrictNativeList(List.of(query));
+		List<QmsInspectionPurchaseTaskEntity> allList = this.list(query);
         statusList.forEach(status -> {
             // 未处理（1 完成质检但是最终的结果时不合格 2 完成质检但是需要处理最终的合格数量）
             if (InspectionTaskStatusEnum.UNHANDLED.name().equals(status.getCode())) {
-                status.setNum(Math.toIntExact(allList.stream().filter(item -> item.getStatus().equals(InspectionTaskStatusEnum.FINISHED.name())
-                        && item.getResult().equals(InspectionTaskResultEnum.UN_QUALIFIED.name()) && !Objects.equals(item.getNum(), item.getHandleNum())).count()));
+				var ordinary = Wrappers.<QmsInspectionPurchaseTaskEntity>query()
+						.eq("status", InspectionTaskStatusEnum.FINISHED.name())
+						.eq("result", InspectionTaskResultEnum.UN_QUALIFIED.name())
+						.apply("num IS DISTINCT FROM handle_num");
+				outsourceAccess.excludeFromPurchaseLookup(ordinary);
+				status.setNum(Math.toIntExact(this.count(ordinary)));
             } else {
                 status.setNum(Math.toIntExact(allList.stream().filter(item -> item.getStatus().equals(status.getCode())).count()));
             }
@@ -846,6 +1036,7 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
                         param.getBatchNo());
         autoQueryWrapper.orderByDesc("create_time");
 
+		outsourceAccess.restrictNativeList(List.of(autoQueryWrapper));
         List<QmsInspectionPurchaseTaskEntity> tasks = this.list(autoQueryWrapper);
 
         // 统计常规状态
@@ -873,7 +1064,10 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
                         param.getBatchNo())
                 .eq(StrUtil.isNotBlank(param.getStatus()), QmsInspectionPurchaseTaskEntity::getStatus, param.getStatus());
         autoQueryWrapper.orderByDesc("create_time");
-        return this.page(page, autoQueryWrapper);
+		var actor = outsourceAccess.restrictNativeList(List.of(autoQueryWrapper));
+		var result = this.page(page, autoQueryWrapper);
+		outsourceAccess.markNativeList(actor, result.getRecords());
+		return result;
     }
 
 
@@ -894,6 +1088,11 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
      * @return
      */
     public ReportListRespDTO findReportListByTaskId(Long taskId) {
+		return findReportListByTaskId(taskId, outsourceAccess.checkNativeRead(taskId));
+	}
+
+	/** 委外报告保留原始数值（含 0、负测量值）及全部实际记录。 */
+	private ReportListRespDTO findReportListByTaskId(Long taskId, boolean outsource) {
         ReportListRespDTO reportListRespDTO = new ReportListRespDTO();
         List<QmsInspectionPurchaseTaskDetailEntity> list = purchaseTaskDetailService.lambdaQuery()
                 .eq(QmsInspectionPurchaseTaskDetailEntity::getTaskId, taskId).list();
@@ -927,7 +1126,7 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
                 tableColumns.add(i);
                 // 获取对应对象
                 QmsInspectionPurchaseItemResultRecordEntity item = itemList.get(i - 1);
-                if (Objects.nonNull(item.getDoubleValue()) && item.getDoubleValue() > 0) {
+				if (item.getDoubleValue() != null && (outsource || item.getDoubleValue() > 0)) {
                     record.put(String.valueOf(i), item.getDoubleValue());
                 } else {
                     record.put(String.valueOf(i), item.getQualified() ? "YES" : "NO");
@@ -966,6 +1165,7 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void handleFinish(HandleFinishDTO dto) {
+		outsourceAccess.requireOrdinaryTask(dto.getId());
         QmsInspectionPurchaseTaskEntity task = this.getOne(
                 new LambdaQueryWrapper<QmsInspectionPurchaseTaskEntity>()
                         .eq(QmsInspectionPurchaseTaskEntity::getId, dto.getId()).last("FOR UPDATE"), false);
@@ -1069,6 +1269,7 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
     @Transactional(rollbackFor = Exception.class)
     public void handleRework(Long id) {
         QmsInspectionPurchaseHandleRecordEntity record = handleRecordService.getById(id);
+		outsourceAccess.requireOrdinaryTask(record.getTaskId());
         QmsInspectionPurchaseTaskEntity task = this.getById(record.getTaskId());
         if (Objects.isNull(task)) {
             throw new RuntimeException("未找到质检任务");
@@ -1106,12 +1307,24 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
     @Override
     public QmsInspectionPurchaseResultDTO queryById(Long id) {
         QmsInspectionPurchaseResultDTO dto = new QmsInspectionPurchaseResultDTO();
-        QmsInspectionPurchaseTaskEntity task = this.getById(id);
+		QmsInspectionPurchaseTaskEntity task = readTask(id);
         dto.setTask(task);
-        dto.setReportList(this.findReportListByTaskId(task.getId()));
-        dto.setStandard(qualityStandardService.getById(task.getStandardId()));
-        return dto;
+		boolean outsource = QmsOutsourceInspectionStore.SOURCE_TYPE.equals(task.getSourceType());
+		dto.setReportList(findReportListByTaskId(task.getId(), outsource));
+		dto.setStandard(outsource ? frozenStandard(task) : qualityStandardService.getById(task.getStandardId()));
+		return dto;
     }
+
+	/** 已登记的委外报告使用任务封存的主标准标识和检验方式。 */
+	private QmsQualityStandardEntity frozenStandard(QmsInspectionPurchaseTaskEntity task) {
+		var standard = new QmsQualityStandardEntity().setStandardName(task.getStandardName())
+				.setMatCode(task.getMatCode()).setMatName(task.getMatName())
+				.setInspectionType(InspectionTaskTypeEnum.PURCHASE.name()).setInspectionMethod(task.getOriginalInspectionMethod())
+				.setFactoryCode(task.getFactoryCode());
+		standard.setId(task.getStandardId());
+		standard.setTenantId(task.getTenantId());
+		return standard;
+	}
 
     /**
      * 导出报表
@@ -1125,10 +1338,14 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
         // 开启横向遍历 开启横向遍历 开启横向遍历
         params.setColForEach(true);
         Map<String, Object> map = new HashMap<String, Object>();
-        QmsInspectionPurchaseTaskEntity qmsInspectionPurchaseTaskEntity = this.getById(taskId);
+		QmsInspectionPurchaseTaskEntity qmsInspectionPurchaseTaskEntity = readTask(taskId);
         if (Objects.isNull(qmsInspectionPurchaseTaskEntity)) {
             throw new RuntimeException("信息有误，导出失败！");
         }
+		boolean outsource = QmsOutsourceInspectionStore.SOURCE_TYPE.equals(qmsInspectionPurchaseTaskEntity.getSourceType());
+		if (outsource) {
+			require(qmsInspectionPurchaseTaskEntity.getLatestInspectionTime() != null, "该委外实收质检尚未签发");
+		}
         // 构造打印主体数据
         map.put("matCode", qmsInspectionPurchaseTaskEntity.getMatCode());
         map.put("matName", qmsInspectionPurchaseTaskEntity.getMatName());
@@ -1145,7 +1362,7 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
                 .eq(QmsInspectionPurchaseTaskDetailEntity::getTaskId, taskId).list();
         List<Map<String, Object>> listMap_x = new ArrayList<>();
         List<Map<String, Object>> listMap_y = new ArrayList<>();
-        createQualityStandard(listMap_x, listMap_y, list, num);
+		createQualityStandard(listMap_x, listMap_y, list, num, outsource);
         map.put("listMap", listMap_x);
         map.put("noMap", listMap_y);
 
@@ -1168,7 +1385,7 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
      * @return
      */
     private void createQualityStandard(List<Map<String, Object>> listMap_x, List<Map<String, Object>> listMap_y,
-                                       List<QmsInspectionPurchaseTaskDetailEntity> list, Integer num) {
+									   List<QmsInspectionPurchaseTaskDetailEntity> list, Integer num, boolean outsource) {
         Integer key = 0;
         List<Integer> tableColumns = new ArrayList<>();
         for (QmsInspectionPurchaseTaskDetailEntity detail : list) {
@@ -1196,7 +1413,7 @@ public class InspectionPurchaseTaskServiceImpl extends ServiceImpl<QmsInspection
                 Integer currentInfo = (num - 1) * 10 + i - 1;
                 if (currentInfo < itemList.size()) {
                     QmsInspectionPurchaseItemResultRecordEntity item = itemList.get((num - 1) * 10 + i - 1);
-                    if (Objects.nonNull(item.getDoubleValue()) && item.getDoubleValue() > 0) {
+					if (item.getDoubleValue() != null && (outsource || item.getDoubleValue() > 0)) {
                         map.put(String.valueOf(i), item.getDoubleValue());
                     } else {
                         map.put(String.valueOf(i), item.getQualified() ? "YES" : "NO");

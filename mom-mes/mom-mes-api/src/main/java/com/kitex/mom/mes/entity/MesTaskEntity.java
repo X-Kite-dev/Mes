@@ -450,6 +450,11 @@ public class MesTaskEntity extends BaseEntity<MesTaskEntity> {
     @TableField(exist = false)
     private List<RouteProcessDTO> processList;
 
+    /** 当前工单的工序无法唯一归属时，记录供进度查看的待核原因。 */
+    @Schema(description = "工序进度待核原因")
+    @TableField(exist = false)
+    private String processProgressIssue;
+
     /**
      * 工厂编码 - 数据所属的工厂编码
      */

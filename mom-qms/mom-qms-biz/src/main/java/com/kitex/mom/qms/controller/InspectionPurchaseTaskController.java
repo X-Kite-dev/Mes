@@ -22,6 +22,7 @@ import com.kitex.mom.qms.service.InspectionPurchaseHandleRecordService;
 import com.kitex.mom.qms.service.InspectionPurchaseHistoryService;
 import com.kitex.mom.qms.service.InspectionPurchaseTaskService;
 import com.kitex.mom.qms.service.QmsReworkOrderService;
+import com.kitex.mom.qms.service.impl.QmsOutsourceInspectionAccess;
 
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -54,6 +55,7 @@ public class InspectionPurchaseTaskController {
 
     private final InspectionPurchaseHandleRecordService handleRecordService;
     private final QmsReworkOrderService reworkOrderService;
+	private final QmsOutsourceInspectionAccess outsourceAccess;
 
     @Operation(summary = "判断是否已经有同类型任务", description = "判断是否已经有同类型任务")
     @GetMapping("/existTask")
@@ -217,18 +219,22 @@ public class InspectionPurchaseTaskController {
     @GetMapping("/history/findAllByTaskId")
     @PreAuthorize("@pms.hasPermission('purchaseTask:history')")
     public R<List<QmsInspectionPurchaseHistoryEntity>> findAllByTaskId(Long taskId) {
+		outsourceAccess.checkNativeRead(taskId);
         return R.ok(historyService.findAllByTaskId(taskId));
     }
 
     @Operation(summary = "质检任务详情历史信息", description = "质检任务详情历史信息")
     @GetMapping("/history/findTaskDetailHistoryById")
     public R<QmsInspectionPurchaseHistoryEntity> findTaskHistoryById(Long id) {
-        return R.ok(historyService.findById(id));
+		var history = historyService.findById(id);
+		outsourceAccess.checkNativeRead(history.getTaskId());
+		return R.ok(history);
     }
 
     @Operation(summary = "处置明细", description = "处置明细")
     @GetMapping("/handleRecord/queryByTaskId")
     public R<List<QmsInspectionPurchaseHandleRecordEntity>> queryByTaskId(Long taskId) {
+		outsourceAccess.checkNativeRead(taskId);
         return R.ok(handleRecordService.list(new LambdaQueryWrapper<QmsInspectionPurchaseHandleRecordEntity>()
                 .eq(QmsInspectionPurchaseHandleRecordEntity::getTaskId, taskId)
                 .orderByDesc(QmsInspectionPurchaseHandleRecordEntity::getHandleTime)));

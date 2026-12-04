@@ -11,6 +11,7 @@ import com.kitex.admin.api.entity.SysUserEntity;
 import com.kitex.admin.api.feign.RemoteUserService;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.util.R;
+import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.service.MomUser;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.common.message.api.feign.RemoteMessagePushService;
@@ -30,7 +31,9 @@ import com.kitex.mom.mes.mapper.MesAndonRecordMapper;
 import com.kitex.mom.mes.service.*;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
@@ -62,6 +65,7 @@ public class MesAndonRecordServiceImpl extends ServiceImpl<MesAndonRecordMapper,
     private final RemoteUserService remoteUserService;
     private final MesAndonProductionReleaseService productionReleaseService;
     private final MesAndonPauseCoordinator pauseCoordinator;
+    private final MesAndonExceptionTypeService exceptionTypes;
 
     @Override
     public IPage<AndonNoticeResp> noticePage(Page<AndonNoticeResp> pageParam, AndonNoticeResp query) {
@@ -73,7 +77,7 @@ public class MesAndonRecordServiceImpl extends ServiceImpl<MesAndonRecordMapper,
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
     public MesAndonRecordEntity saveData(MesAndonRecordEntity command) {
         require(command != null, "安灯请求不能为空");
         require(StrUtil.isNotBlank(command.getTypeCode()), "异常类型不能为空");
@@ -82,10 +86,15 @@ public class MesAndonRecordServiceImpl extends ServiceImpl<MesAndonRecordMapper,
 
         MomUser user = SecurityUtils.getUser();
         String factory = productionReleaseService.authorizeFactory("write");
+        Long tenant = TenantContextHolder.getTenantId();
         String fingerprint = productionReleaseService.creationFingerprint(command);
         String requestId = StrUtil.blankToDefault(command.getRequestId(), IdUtil.fastSimpleUUID());
         require(requestId.length() <= 64, "安灯请求号不能超过64字");
+        // 原请求号在租户内唯一。同号先串行并回读受理结果，再检查当前分类规则。
+        baseMapper.lockCreateRequest("MES_ANDON_CREATE:" + tenant + ":" + requestId);
         MesAndonRecordEntity existing = this.getOne(new LambdaQueryWrapper<MesAndonRecordEntity>()
+                .eq(MesAndonRecordEntity::getTenantId, tenant)
+                .eq(MesAndonRecordEntity::getFactoryCode, factory)
                 .eq(MesAndonRecordEntity::getRequestId, requestId)
                 .last("limit 1"));
         if (existing != null) {
@@ -97,6 +106,8 @@ public class MesAndonRecordServiceImpl extends ServiceImpl<MesAndonRecordMapper,
         require(!Boolean.TRUE.equals(command.getImpactProduction()) || StrUtil.isNotBlank(command.getArrangeCode()),
                 "影响生产的安灯必须关联明确派工单");
         enrichArrangeLink(command);
+        var classification = exceptionTypes.acceptFault(command.getTypeCode(), command.getFaultCode(),
+                command.getFaultName(), factory);
         R<MdmClassesEntity> shiftResponse = classesService.getBanci();
         MdmClassesEntity currentShift = shiftResponse == null ? null : shiftResponse.getData();
         require(currentShift != null && StrUtil.isNotBlank(currentShift.getShiftCode()), "当前时间未匹配到有效班次");
@@ -119,6 +130,7 @@ public class MesAndonRecordServiceImpl extends ServiceImpl<MesAndonRecordMapper,
         MesAndonRecordEntity result = new MesAndonRecordEntity();
         result.setRequestId(requestId);
         result.setRequestFingerprint(fingerprint);
+        result.setTenantId(tenant);
         result.setFactoryCode(factory);
         result.setProductionReleaseRequired(Boolean.TRUE.equals(command.getImpactProduction()));
         result.setState(AndonStateEnum.UN_RECEIVE.getCode());
@@ -127,7 +139,7 @@ public class MesAndonRecordServiceImpl extends ServiceImpl<MesAndonRecordMapper,
         require(StrUtil.isNotBlank(result.getCode()), "安灯流程编号生成失败");
         result.setConfigCode(config.getCode());
         result.setTypeCode(config.getTypeCode());
-        result.setTypeName(config.getTypeName());
+        result.setTypeName(classification.typeName());
         result.setWorkshopCode(StrUtil.blankToDefault(command.getWorkshopCode(), config.getWorkshopCode()));
         result.setWorkshopName(Objects.equals(result.getWorkshopCode(), config.getWorkshopCode())
                 ? config.getWorkshopName() : command.getWorkshopName());
@@ -137,8 +149,11 @@ public class MesAndonRecordServiceImpl extends ServiceImpl<MesAndonRecordMapper,
         result.setShiftCode(currentShift.getShiftCode());
         result.setShiftName(currentShift.getShiftName());
         result.setLevel(command.getLevel());
-        result.setFaultCode(command.getFaultCode());
-        result.setFaultName(command.getFaultName());
+        result.setFaultClassMode(classification.mode().name());
+        if (classification.fault() != null) {
+            result.setFaultCode(classification.fault().id());
+            result.setFaultName(classification.fault().name());
+        }
         result.setExDesc(command.getExDesc());
         result.setTaskCode(command.getTaskCode());
         result.setProduceTaskCode(command.getProduceTaskCode());
@@ -155,7 +170,12 @@ public class MesAndonRecordServiceImpl extends ServiceImpl<MesAndonRecordMapper,
         result.setEscalationCount(0);
         result.setNextEscalationTime(staffList.size() > 1 ? result.getResponseDeadline() : null);
 
-        this.save(result);
+        try {
+            require(this.save(result), "安灯事件未受理");
+        } catch (DuplicateKeyException ex) {
+            // 请求碰撞时不返回其他工厂或其他人员的原记录。
+            throw new CheckedException("安灯请求或单号已占用，请用原请求号核对操作结果", ex);
+        }
         createNotices(result, initialStaff, AndonNoticeTypeEnum.HANDLE.getCode(), now);
 
         if (Boolean.TRUE.equals(result.getImpactProduction())) {

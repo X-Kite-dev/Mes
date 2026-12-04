@@ -19,6 +19,7 @@ import com.kitex.mom.mes.support.MesReworkTimingPolicy;
 import com.kitex.mom.mes.util.MesMaterialSubstituteResolver;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -42,7 +43,9 @@ public class MesReworkMaterialPlanService {
     private final MesReworkIdentifierUsageService reworkIdentifiers;
     private final MesReworkEngineeringOverrideService reworkEngineering;
     private final org.mybatis.spring.SqlSessionTemplate sqlSession;
+	private final MesBatchReworkPlanAuthority batchPlans;
 
+	/** 在当前实际工厂读取执行方案、原工程候选及批返工实物接收版本。 */
     public Map<String, Object> context(Long taskId, long page) {
         String factory = access.require("read");
         require(page > 0 && page <= 100000, "页码无效");
@@ -63,14 +66,111 @@ public class MesReworkMaterialPlanService {
         result.put("identifierCandidates", identifierContext.candidates());
         result.put("approvedIdentifierScope", identifierContext.approvedScopeSnapshot());
         result.put("approvedIdentifierScopeFingerprint", identifierContext.approvedScopeFingerprint());
-        result.put("engineeringOverrideCandidates", t.getReworkMaterialPlanId() == null
-                ? reworkEngineering.candidates(t) : List.of());
+		if (MesBatchReworkPlanAuthority.owns(t)) {
+			MesBatchReworkPlanAuthority.Input input = batchPlans.read(t);
+			var selected = t.getReworkMaterialPlanId() == null ? null : plans.selectOne(
+					scope(factory).eq(MesReworkMaterialPlanEntity::getId, t.getReworkMaterialPlanId())
+							.eq(MesReworkMaterialPlanEntity::getTaskId, t.getId()));
+			boolean received = input != null && "RECEIVED".equals(input.state());
+			boolean current = received && selected != null && "APPROVED".equals(selected.getStatus())
+					&& Objects.equals(selected.getBatchInputActionId(), input.actionId());
+			result.put("batchInput", input);
+			result.put("batchExecutionPlanCurrent", current);
+			result.put("engineeringOverrideCandidates", received && selected == null ? reworkEngineering.candidates(t) : List.of());
+			if (selected != null) {
+				Map<String, Object> fixed = new LinkedHashMap<>();
+				fixed.put("mode", t.getReworkEngineeringMode());
+				fixed.put("releaseId", t.getReworkEngineeringOverrideId() == null
+						? null : t.getReworkEngineeringOverrideId().toString());
+				fixed.put("contentHash", t.getReworkEngineeringOverrideHash());
+				result.put("batchFixedEngineering", fixed);
+			}
+		} else {
+			result.put("engineeringOverrideCandidates", t.getReworkMaterialPlanId() == null
+					? reworkEngineering.candidates(t) : List.of());
+		}
         result.put("approvedEngineeringScope", t.getReworkEngineeringScopeSnapshot());
         result.put("approvedEngineeringScopeFingerprint", t.getReworkEngineeringScopeFingerprint());
         result.put("supplementBoundary", "仅已批准、尚无任何报工且未消耗投料的返工；追加不减量，不改历史领退/投料。已有报工须后续消耗版本切换。");
         return result;
     }
 
+	/**
+	 * 给现场工单回读当前交接版本及对应方案状态。该查询只核本服务已持久化的事实。
+	 * 实物退回或再次接收后，上一轮方案可查，但不再作为当前准备凭证。
+	 */
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public Map<String, Object> batchReadiness(Long taskId) {
+		String factory = access.require("read");
+		require(taskId != null && taskId > 0, "请提供实际批返工工单");
+		var t = task(taskId, factory, false);
+		if (!MesBatchReworkPlanAuthority.owns(t)) {
+			return null;
+		}
+		var input = batchPlans.read(t);
+		var approved = t.getReworkMaterialPlanId() == null ? null : plans.selectOne(scope(factory)
+				.eq(MesReworkMaterialPlanEntity::getId, t.getReworkMaterialPlanId())
+				.eq(MesReworkMaterialPlanEntity::getTaskId, taskId)
+				.eq(MesReworkMaterialPlanEntity::getStatus, "APPROVED"));
+		var pending = plans.selectOne(scope(factory).eq(MesReworkMaterialPlanEntity::getTaskId, taskId)
+				.eq(MesReworkMaterialPlanEntity::getStatus, "PENDING"));
+		String state;
+		MesReworkMaterialPlanEntity relevant = null;
+		if ("RECEIVED".equals(input.state()) && approved != null
+				&& Objects.equals(input.actionId(), approved.getBatchInputActionId())) {
+			state = "APPROVED";
+			relevant = approved;
+		} else if ("RECEIVED".equals(input.state()) && pending != null
+				&& Objects.equals(input.actionId(), pending.getBatchInputActionId())) {
+			state = "PENDING_REVIEW";
+			relevant = pending;
+		} else if (pending != null || approved != null) {
+			state = "STALE";
+			relevant = pending != null ? pending : approved;
+		} else {
+			state = "RECEIVED".equals(input.state()) ? "WAIT_PLAN" : "WAIT_INPUT";
+		}
+		Map<String, Object> result = new LinkedHashMap<>();
+		result.put("tenantId", t.getTenantId().toString());
+		result.put("factoryCode", t.getFactoryCode());
+		result.put("taskId", t.getId().toString());
+		result.put("taskCode", t.getCode());
+		result.put("requestId", t.getReworkRequestId());
+		result.put("inputActionId", input.actionId());
+		result.put("inputVersion", input.version());
+		result.put("state", state);
+		if (relevant != null) {
+			result.put("planId", relevant.getId().toString());
+		}
+		return result;
+	}
+
+	/**
+	 * 从当前工厂原工单回查本人动作的永久回执，无记录或非本人时返回空。
+	 * 按请求号核对这一次动作，与工单后续方案轮次无关。
+	 */
+	@Transactional(readOnly = true)
+	public Map<String, Object> operationReceipt(Long taskId, String requestId) {
+		String factory = access.require("read");
+		var actor = SecurityUtils.getUser();
+		require(taskId != null && taskId > 0 && requestId != null && requestId.matches("[A-Za-z0-9_-]{16,64}")
+				&& actor != null && actor.getId() != null, "请提供本人返工方案的原工单和动作号");
+		var t = task(taskId, factory, false);
+		if (t == null || !MesBatchReworkPlanAuthority.owns(t)) {
+			return null;
+		}
+		var operation = operations.selectOne(opScope(factory)
+				.eq(MesReworkMaterialOperationEntity::getRequestId, requestId)
+				.eq(MesReworkMaterialOperationEntity::getOperatorId, actor.getId()));
+		if (operation == null) {
+			return null;
+		}
+		var plan = plans.selectOne(scope(factory).eq(MesReworkMaterialPlanEntity::getId, operation.getPlanId())
+				.eq(MesReworkMaterialPlanEntity::getTaskId, taskId));
+		return plan == null ? null : Map.of("plan", plan, "operation", operation, "replayed", true);
+	}
+
+	/** 读取当前厂域已冻结的方案及各岗位原动作。 */
     public Map<String, Object> evidence(Long planId) {
         String factory = access.require("read");
         var p = plans.selectOne(scope(factory).eq(MesReworkMaterialPlanEntity::getId, planId));
@@ -78,6 +178,9 @@ public class MesReworkMaterialPlanService {
         return Map.of("plan", p, "operations", operations.selectList(opScope(factory).eq(MesReworkMaterialOperationEntity::getPlanId, p.getId()).orderByAsc(MesReworkMaterialOperationEntity::getId)));
     }
 
+	/**
+	 * 根据原动作号创建提案或审结原提案。批返工只批准与当前实物接收回执完全对应的方案。
+	 */
     @Transactional(rollbackFor = Exception.class)
     public Map<String, Object> execute(MesReworkMaterialCommand c) {
         String factory = access.require("write");
@@ -86,6 +189,8 @@ public class MesReworkMaterialPlanService {
         require(Set.of("PROPOSE", "SUPPLEMENT", "APPROVE", "REJECT", "WITHDRAW").contains(Objects.toString(c.getOperation(), "")), "不支持的返工执行方案操作");
         boolean proposing = Set.of("PROPOSE", "SUPPLEMENT").contains(c.getOperation());
         boolean supplement = "SUPPLEMENT".equals(c.getOperation());
+		require(c.getBatchInputActionId() == null || "PROPOSE".equals(c.getOperation()),
+				"只有批返工提案可以指定当前实物接收动作号");
         require(StrUtil.isNotBlank(c.getReason()) && c.getReason().length() <= 500, "须填写500字以内实际理由");
         c.setReason(c.getReason().trim());
         if (proposing) {
@@ -126,10 +231,19 @@ public class MesReworkMaterialPlanService {
         }
         var t = task(c.getTaskId(), factory, true);
         require(t != null && "REWORK".equals(t.getResourceType()), "当前工厂返工工单不存在");
+		boolean batch = MesBatchReworkPlanAuthority.owns(t);
+		require(!batch || !supplement, "批返工尚在执行准备，只允许提交完整首轮方案");
+		require(batch || c.getBatchInputActionId() == null, "当前返工单不使用批返工实物接收凭证");
         MesReworkMaterialPlanEntity plan;
         String before;
         String executionBefore = null, executionEvidence = null;
         if (proposing) {
+			MesBatchReworkPlanAuthority.Input input = null;
+			if (batch) {
+				require(c.getBatchInputActionId() != null, "请选择当前批返工实物接收凭证");
+				input = batchPlans.requireReceived(t, c.getBatchInputActionId());
+				rejectDuplicateBatchApproval(t, input.actionId(), factory);
+			}
             if (supplement) supplementable(t);
             else editable(t);
             MesReworkIdentifierUsageService.FrozenScope identifierScope = supplement
@@ -137,7 +251,11 @@ public class MesReworkMaterialPlanService {
                     t.getReworkIdentifierScopeFingerprint())
                     : reworkIdentifiers.freeze(t, c.getIdentifierScope());
             MesReworkEngineeringOverrideService.FrozenScope engineeringScope = supplement
-                    ? null : reworkEngineering.freeze(t, c.getEngineeringOverride());
+                    ? null : reworkEngineering.freeze(engineeringSource(t), c.getEngineeringOverride());
+			String timingSnapshot = supplement ? approvedTimingPolicy(t) : timingPolicy(c.getTiming());
+			if (batch && t.getReworkMaterialPlanId() != null) {
+				requirePriorBatchScopes(t, timingSnapshot, identifierScope, engineeringScope);
+			}
             require(plans.selectCount(scope(factory).eq(MesReworkMaterialPlanEntity::getTaskId, t.getId()).eq(MesReworkMaterialPlanEntity::getStatus, "PENDING")) == 0, "已有待审方案，请先复核或撤回");
             String[] original = original(t);
             var bom = MesMaterialSubstituteResolver.flattenBom(original[0]);
@@ -200,6 +318,9 @@ public class MesReworkMaterialPlanService {
             plan.setFactoryCode(factory);
             plan.setTaskId(t.getId());
             plan.setTaskCode(t.getCode());
+			if (input != null) {
+				plan.setBatchInputActionId(input.actionId());
+			}
             plan.setSourceSnapshot(JSONUtil.toJsonStr(t));
             plan.setSourceFingerprint(basis(t));
             plan.setOriginalBomSnapshot(original[0]);
@@ -209,8 +330,7 @@ public class MesReworkMaterialPlanService {
             plan.setMaterialSnapshot(JSONUtil.toJsonStr(evidence));
             plan.setNoMaterialConfirmed(Boolean.TRUE.equals(c.getNoMaterialConfirmed()));
             plan.setPlanKind(supplement ? "PREPARED_ADD" : "INITIAL");
-            plan.setReworkTimingPolicySnapshot(supplement
-                    ? approvedTimingPolicy(t) : timingPolicy(c.getTiming()));
+			plan.setReworkTimingPolicySnapshot(timingSnapshot);
             plan.setIdentifierScopeSnapshot(identifierScope.snapshot());
             plan.setIdentifierScopeFingerprint(identifierScope.fingerprint());
             plan.setReworkEngineeringMode(supplement
@@ -250,6 +370,12 @@ public class MesReworkMaterialPlanService {
                 require(Objects.equals(plan.getApplicantId(), actor.getId()), "仅原提案人可撤回");
             else require(!Objects.equals(plan.getApplicantId(), actor.getId()), "返工执行方案须由另一名授权人员复核");
             if ("APPROVE".equals(c.getOperation())) {
+				if (batch) {
+					require("INITIAL".equals(plan.getPlanKind()) && plan.getBatchInputActionId() != null,
+							"批返工方案未绑定实物接收凭证，请驳回后重新提交");
+					batchPlans.requireReceived(t, plan.getBatchInputActionId());
+					rejectDuplicateBatchApproval(t, plan.getBatchInputActionId(), factory);
+				}
                 if ("PREPARED_ADD".equals(plan.getPlanKind())) {
                     supplementable(t);
                     require(Objects.equals(plan.getSourcePlanId(), t.getReworkMaterialPlanId()), "追加的基准批准版本已变化，请重提");
@@ -259,7 +385,7 @@ public class MesReworkMaterialPlanService {
                 reworkIdentifiers.validateFrozen(t, plan.getIdentifierScopeSnapshot(),
                         plan.getIdentifierScopeFingerprint());
                 if (!"PREPARED_ADD".equals(plan.getPlanKind())) {
-                    var engineeringScope = reworkEngineering.revalidateProposal(t,
+                    var engineeringScope = reworkEngineering.revalidateProposal(engineeringSource(t),
                             plan.getReworkEngineeringScopeSnapshot(),
                             plan.getReworkEngineeringScopeFingerprint());
                     require(Objects.equals(engineeringScope.mode(), plan.getReworkEngineeringMode())
@@ -327,6 +453,45 @@ public class MesReworkMaterialPlanService {
 
     public void assertReady(MesTaskEntity t) {
         if (!"REWORK".equals(t.getResourceType())) return;
+		if (MesBatchReworkPlanAuthority.owns(t)) {
+			throw new CheckedException("批返工仍在执行准备，须经原判退实物投用后方可生成执行或领投料单据");
+		}
+		assertApproved(t);
+	}
+
+	/** 已锁定原件及本轮独立批准后，仅复核批返工下达所用的原工程依据。 */
+	void assertReadyForBatchIssue(MesTaskEntity task) {
+		require(MesBatchReworkPlanAuthority.owns(task) && "REWORK".equals(task.getResourceType())
+						&& "CREATE".equals(task.getStatus()) && task.getReworkMaterialPlanId() != null,
+				"批返工执行方案或工单状态已变化，请核对原批准方案");
+		assertApproved(task);
+	}
+
+	/** 实际报工事务已锁定原实物，仍按下达时的批准工程和补料方案执行。 */
+	void assertReadyForBatchReport(MesTaskEntity task) {
+		require(MesBatchReworkPlanAuthority.owns(task) && "REWORK".equals(task.getResourceType())
+						&& "PRODUCT".equals(task.getStatus()) && task.getReworkMaterialPlanId() != null,
+				"批返工仍须沿已批准执行方案和实际开工办理正式报工");
+		assertApproved(task);
+	}
+
+	/**
+	 * 核对待开工的实际签收工单可按原批准方案准备补料，普通工单沿既有用料规则。
+	 * @param task 实际租户工厂已核实的父工单
+	 * @throws CheckedException 无当前工位点交、已开工或批准依据未通过复核时拒绝
+	 */
+	public void assertMaterialPreparationReady(MesTaskEntity task) {
+		if (!MesBatchReworkPlanAuthority.owns(task)) {
+			assertReady(task);
+			return;
+		}
+		require("DISPATCH".equals(task.getStatus()) && "REWORK".equals(task.getResourceType())
+				&& task.getReworkMaterialPlanId() != null, "批返工工单已离开批准补料的准备阶段");
+		batchPlans.requireMaterialPreparation(task);
+		assertApproved(task);
+	}
+
+	private void assertApproved(MesTaskEntity t) {
         if ("CREATE".equals(t.getStatus()) && StrUtil.isNotBlank(t.getReworkRouteNodeCode())) {
             MesReworkTimingPolicy.parse(t.getReworkTimingPolicySnapshot());
         }
@@ -359,6 +524,61 @@ public class MesReworkMaterialPlanService {
                 && Objects.equals(p.getResultParameterSnapshotFingerprint(), t.getProcessParameterSnapshotFingerprint())
                 && identity(t).equals(identity(JSONUtil.toBean(p.getSourceSnapshot(), MesTaskEntity.class))), "返工执行方案批准依据与当前执行快照不一致");
     }
+
+	/** 新实物接收可以重新审批补料，已发布的时间、原标识及工程范围须完全一致。 */
+	private void requirePriorBatchScopes(MesTaskEntity t, String timingSnapshot,
+			MesReworkIdentifierUsageService.FrozenScope identifier,
+			MesReworkEngineeringOverrideService.FrozenScope engineering) {
+		require(Objects.equals(t.getReworkTimingPolicySnapshot(), timingSnapshot),
+				"重新接收后仍须沿用该返工单已批准的时间窗口");
+		require(Objects.equals(t.getReworkIdentifierScopeSnapshot(), identifier.snapshot())
+				&& Objects.equals(t.getReworkIdentifierScopeFingerprint(), identifier.fingerprint()),
+				"重新接收后仍须沿用该返工单已批准的原标识范围");
+		require(Objects.equals(t.getReworkEngineeringMode(), engineering.mode())
+				&& Objects.equals(t.getReworkEngineeringOverrideId(), engineering.releaseId())
+				&& Objects.equals(t.getReworkEngineeringOverrideHash(), engineering.contentHash())
+				&& Objects.equals(t.getReworkEngineeringScopeSnapshot(), engineering.snapshot())
+				&& Objects.equals(t.getReworkEngineeringScopeFingerprint(), engineering.fingerprint())
+				&& Objects.equals(t.getProcessParameterStandardNo(), engineering.parameterStandardNo())
+				&& Objects.equals(t.getProcessParameterStandardVersion(), engineering.parameterStandardVersion())
+				&& Objects.equals(t.getProcessParameterStandardSnapshot(), engineering.parameterSnapshot())
+				&& Objects.equals(t.getProcessParameterSnapshotFingerprint(), engineering.parameterFingerprint()),
+				"重新接收后仍须沿用该返工单已批准的SOP和参数版本");
+	}
+
+	/** 同一次接收只允许一份已批准方案；退回及再次接收形成新版本。 */
+	private void rejectDuplicateBatchApproval(MesTaskEntity t, String inputActionId, String factory) {
+		require(plans.selectCount(scope(factory).eq(MesReworkMaterialPlanEntity::getTaskId, t.getId())
+				.eq(MesReworkMaterialPlanEntity::getStatus, "APPROVED")
+				.eq(MesReworkMaterialPlanEntity::getBatchInputActionId, inputActionId)) == 0,
+				"本次实物接收已有已批准方案，禁止重复批准");
+	}
+
+	/**
+	 * 批返工重新接收后沿首次批准前的实际路线及参数取原工程版本，
+	 * 避免上一轮的覆盖版被误当成新的原节点。当前快照另由方案的来源指纹核对。
+	 */
+	private MesTaskEntity engineeringSource(MesTaskEntity t) {
+		if (!MesBatchReworkPlanAuthority.owns(t) || t.getReworkMaterialPlanId() == null) {
+			return t;
+		}
+		var originals = plans.selectList(scope(t.getFactoryCode())
+				.eq(MesReworkMaterialPlanEntity::getTaskId, t.getId())
+				.eq(MesReworkMaterialPlanEntity::getTaskCode, t.getCode())
+				.eq(MesReworkMaterialPlanEntity::getStatus, "APPROVED")
+				.eq(MesReworkMaterialPlanEntity::getPlanKind, "INITIAL")
+				.apply("(source_snapshot::jsonb->>'reworkMaterialPlanId') IS NULL")
+				.last("LIMIT 2"));
+		require(originals.size() == 1, "批返工缺少唯一的首次批准前工程依据");
+		var baseline = originals.get(0);
+		String[] original = original(t);
+		var source = JSONUtil.toBean(baseline.getSourceSnapshot(), MesTaskEntity.class);
+		require(source != null && source.getReworkMaterialPlanId() == null && identity(t).equals(identity(source))
+				&& Objects.equals(original[0], source.getBomSnapshot())
+				&& Objects.equals(original[1], source.getProcessRouteSnapshot()),
+				"批返工最初工程快照与现行工单来源不一致");
+		return source;
+	}
 
     public String originalBom(MesTaskEntity t) {
         return original(t)[0];
@@ -477,7 +697,7 @@ public class MesReworkMaterialPlanService {
 
     public boolean approvedWithoutMaterials(MesTaskEntity t) {
         if (t == null || !"REWORK".equals(t.getResourceType()) || t.getReworkMaterialPlanId() == null) return false;
-        assertReady(t);
+        assertMaterialPreparationReady(t);
         return MesMaterialSubstituteResolver.flattenBom(t.getBomSnapshot()).isEmpty();
     }
 
@@ -536,7 +756,9 @@ public class MesReworkMaterialPlanService {
 
     private MesTaskEntity task(Long id, String factory, boolean lock) {
         var q = new LambdaQueryWrapper<MesTaskEntity>().eq(MesTaskEntity::getId, id).eq(MesTaskEntity::getTenantId, TenantContextHolder.getTenantId()).eq(MesTaskEntity::getFactoryCode, factory);
-        if (lock) q.last("FOR UPDATE");
+        if (lock) {
+			q.last("FOR NO KEY UPDATE");
+		}
         return tasks.selectOne(q);
     }
 

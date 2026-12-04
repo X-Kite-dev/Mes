@@ -25,6 +25,22 @@ public interface QmsInspectionPieceReinspectionMapper {
         private String factoryCode, payload, payloadFingerprint;
     }
 
+    /** 新尝试的样本关系由正式结果冻结，不复用首个复检的 §379 指针。 */
+    @Data
+    class EpochLink {
+        private Long orderId;
+        private Long sourceTaskId;
+        private Long sourcePieceId;
+        private String completionFingerprint;
+    }
+
+    @Select("""
+            SELECT order_id,source_task_id,source_piece_id,completion_fingerprint
+            FROM mom_qms.read_piece_rework_epoch_sample_link_461(#{tenant},#{factory},#{inspection},#{piece})
+            """)
+    EpochLink epochLink(@Param("tenant") Long tenant, @Param("factory") String factory,
+            @Param("inspection") Long inspection, @Param("piece") Long piece);
+
     @Select(
             "SELECT CASE WHEN to_regclass('mom_qms.qms_inspection_piece_reinspection') IS NULL THEN"
                     + " 0 ELSE 1 END")

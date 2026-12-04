@@ -296,6 +296,9 @@ public class MesInFlightEngineeringImpactService {
 			// 原来源字节与hash保留，同时展开原标准字段，逐项展示单位/批量和精确数值差异。
 			value.set("values", read(node.path("laborStandard").path("sourceSnapshot").textValue()));
 		}
+        if (node.has("laborQuota")) {
+            value.set("laborQuota", node.get("laborQuota"));
+        }
 		return value;
 	}
 

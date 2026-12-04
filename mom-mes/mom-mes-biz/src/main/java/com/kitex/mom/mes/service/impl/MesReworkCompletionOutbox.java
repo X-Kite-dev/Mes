@@ -17,9 +17,11 @@ import com.kitex.mom.mes.enums.MesSourceQuantityKind;
 import com.kitex.mom.mes.mapper.*;
 import com.kitex.mom.mes.service.MesApsSourceQuantityService;
 import com.kitex.mom.qms.api.feign.RemoteQmsReworkService;
+import com.kitex.mom.qms.dto.inspection.QmsPieceReworkEpochDTO;
 
 import lombok.RequiredArgsConstructor;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.*;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -28,19 +30,34 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 
+/** 保存实际返工完工发送原件，提交后才向质量模块请求独立复检。 */
 @Service
-@RequiredArgsConstructor
+@RequiredArgsConstructor(onConstructor_ = @Autowired)
 public class MesReworkCompletionOutbox {
     private final MesReworkCompletionOutboxMapper originals;
     private final MesTaskMapper tasks;
     private final MesProduceTaskMapper operations;
     private final MesApsSourceQuantityService sourceQuantity;
     private final RemoteQmsReworkService qms;
+    private final MesPieceReworkEpochCompletion epochs;
 
+    MesReworkCompletionOutbox(MesReworkCompletionOutboxMapper originals, MesTaskMapper tasks,
+            MesProduceTaskMapper operations, MesApsSourceQuantityService sourceQuantity, RemoteQmsReworkService qms) {
+        this(originals, tasks, operations, sourceQuantity, qms, null);
+    }
+
+    /** 正式返工首次完工时固定完工与计划待发原件，符合取证条件时绑定逐件或批量原报工。 */
     @Transactional(rollbackFor = Exception.class)
     public void prepare(Long taskId, String code, BigDecimal quantity, boolean retry) {
         ready();
         var task = task(taskId);
+        int version = currentVersion(task);
+        requireNoRecall(task, version);
+        if (version > 0) {
+            require(epochs != null, "重报完工版本处理器未启用");
+            epochs.prepare(task, version, code, quantity, retry);
+            return;
+        }
         var stored = original(taskId);
         if (stored != null) {
             var s = read(stored, task);
@@ -109,17 +126,45 @@ public class MesReworkCompletionOutbox {
                         .setCreatedBy(actor)
                         .setCreatedAt(new Date(now));
         require(originals.insert(row) == 1, "返工完工发送原件未保存，禁止投递");
+        if (!retry && "PROCEDURE".equals(task.getSourceInspectionType())) {
+            captureOriginalProduction(task, id);
+        }
+    }
+
+    /** 首次完工先保留逐件绑定，再让数据库按原报工模式核定批量原件。 */
+    private void captureOriginalProduction(MesTaskEntity task, Long outboxId) {
+        if (!originals.pieceAttemptInstalled()) {
+            return;
+        }
+        Integer piece = originals.capturePieceAttempt(task.getTenantId(), task.getFactoryCode(), task.getId(), outboxId);
+        require(Integer.valueOf(0).equals(piece) || Integer.valueOf(1).equals(piece),
+                "逐件返工完工未取得可核对的同件来源绑定");
+        if (Integer.valueOf(0).equals(piece) && originals.batchCaptureAvailable()) {
+            // 只留存本次实际产出的原报工及入库凭证。无充分凭证的既有正向完工沿原流程提交。
+            Integer captured =
+                    originals.captureBatchCompletion(task.getTenantId(), task.getFactoryCode(), task.getId(), outboxId);
+            require(Integer.valueOf(0).equals(captured) || Integer.valueOf(1).equals(captured),
+                    "批返工完工原件留存返回无法核对的结果");
+        }
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class)
     public Long deliver(Long taskId) {
         ready();
         var task = task(taskId);
-        var row = original(taskId);
-        require(row != null, "返工完工发送原件缺失，不能确认或重建");
-        var snapshot = read(row, task);
-        var c = snapshot.command();
-        binding(task, operation(task, c.mesProduceTaskCode()), c);
+        int version = currentVersion(task);
+        requireNoRecall(task, version);
+        Command legacy = null;
+        QmsPieceReworkEpochDTO.Command epoch = null;
+        if (version > 0) {
+            require(epochs != null, "重报完工版本处理器未启用");
+            epoch = epochs.current(task, version);
+        } else {
+            var row = original(taskId);
+            require(row != null, "返工完工发送原件缺失，不能确认或重建");
+            legacy = read(row, task).command();
+            binding(task, operation(task, legacy.mesProduceTaskCode()), legacy);
+        }
         require(
                 task.getReinspectionTaskId() == null || primary(task.getReinspectionTaskId()),
                 "原复检关联编号无效");
@@ -136,7 +181,7 @@ public class MesReworkCompletionOutbox {
         int count = Math.addExact(old, 1);
         R<Long> response;
         try {
-            response = qms.mesComplete(dto(c));
+            response = epoch == null ? qms.mesComplete(dto(legacy)) : epochs.send(epoch);
         } catch (RuntimeException failure) {
             progress(task, count, null, "QMS回传未确认：" + failure.getClass().getSimpleName());
             return null;
@@ -157,6 +202,18 @@ public class MesReworkCompletionOutbox {
                 "QMS回执与已保存复检关联冲突，不能覆盖原单");
         progress(task, count, response.getData(), "已创建返工复检任务");
         return response.getData();
+    }
+
+    private int currentVersion(MesTaskEntity task) {
+        int version = Objects.requireNonNullElse(task.getCompletionVersion(), 0);
+        require(version >= 0, "返工完工版本无效，请核对实际工单");
+        return version;
+    }
+
+    private void requireNoRecall(MesTaskEntity task, int version) {
+        if (epochs != null) {
+            epochs.requireNoRecall(task, version);
+        }
     }
 
     private void progress(MesTaskEntity task, int count, Long child, String message) {

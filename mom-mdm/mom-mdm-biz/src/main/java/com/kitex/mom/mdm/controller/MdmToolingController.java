@@ -1,11 +1,13 @@
 package com.kitex.mom.mdm.controller;
 
+import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.util.R;
 import com.kitex.common.security.annotation.Inner;
 import com.kitex.mom.mdm.dto.*;
 import com.kitex.mom.mdm.entity.MdmProcedureToolingRequirementEntity;
 import com.kitex.mom.mdm.entity.MdmToolingEntity;
 import com.kitex.mom.mdm.service.MdmToolingService;
+import com.kitex.mom.mdm.service.impl.MdmReworkToolingSettlementService;
 import com.kitex.mom.mdm.service.impl.MdmSplitToolingSettlementService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
@@ -25,6 +27,7 @@ import java.util.List;
 public class MdmToolingController {
     private final MdmToolingService service;
     private final MdmSplitToolingSettlementService splitSettlement;
+    private final MdmReworkToolingSettlementService reworkSettlement;
 
     @GetMapping
     public R<List<MdmToolingEntity>> list(@RequestParam(required = false) String toolingType,
@@ -91,7 +94,29 @@ public class MdmToolingController {
     @Inner
     @PostMapping("/life/consume")
     public R<List<MdmToolingUsageResultDTO>> consumeLife(@RequestBody MdmToolingUsageRequestDTO request) {
+        if (request != null && request.getRequestId() != null
+                && request.getRequestId().trim().startsWith(MdmReworkToolingSettlementService.REQUEST_PREFIX)) {
+            throw new CheckedException("返工轮次工装寿命须使用原报工结算入口");
+        }
         return R.ok(service.consumeLife(request));
+    }
+
+    /** 已复核的返工轮次以实际完成报工核实工装，按本轮单独结算。 */
+    @Operation(summary = "结算逐件返工当前轮次工装寿命")
+    @Inner
+    @PreAuthorize("@pms.hasPermission('mesProduceTask:finish')")
+    @PostMapping("/life/settle-rework-attempt")
+    public R<MdmReworkToolingUsageDTO.Receipt> settleReworkAttempt(@RequestBody MdmReworkToolingUsageDTO.Command request) {
+        return R.ok(reworkSettlement.settle(request));
+    }
+
+    /** 领用时核实原工序已扣账的固定工具，供同一工序实际用具的余寿校验。 */
+    @Operation(summary = "核对逐件返工原工序固定工装流水")
+    @Inner
+    @PreAuthorize("@pms.hasPermission('mesProduceTask:receive','mesProduceTask:start','mesProduceTask:finish')")
+    @PostMapping("/life/rework-fixed-paid")
+    public R<MdmReworkToolingUsageDTO.FixedReceipt> readReworkFixed(@RequestBody MdmReworkToolingUsageDTO.FixedQuery request) {
+        return R.ok(reworkSettlement.readFixed(request));
     }
 
     /** 同一工序的固定扣减由首个成功结算的派工承担，其他派工可追溯该原单。 */

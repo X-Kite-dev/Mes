@@ -47,8 +47,9 @@ public class MesStationPassService {
     private final RemoteCustomerPartService customerPartService;
     private final MesStationPassAttemptWriter attemptWriter;
 
-    public void validate(MesTaskReportVO command, MesTaskArrangeEntity arrange, MesTaskEntity task,
-                         ReportModeEnum mode, MesReportChannelEnum channel) {
+    /** 正式报工校验及快照；本次须在报工事务内扣减子板或委外原件时返回已核来源。 */
+    MesReportNodeGate.ReportCheck validate(MesTaskReportVO command, MesTaskArrangeEntity arrange, MesTaskEntity task,
+            ReportModeEnum mode, MesReportChannelEnum channel) {
         boolean automatic = channel.isAutomatic();
         MomUser user = SecurityUtils.getUser();
         boolean delegatedOperator = automatic || channel == MesReportChannelEnum.INTEGRATION;
@@ -71,15 +72,18 @@ public class MesStationPassService {
             throw new CheckedException("过站请求号已被其他业务使用，请生成新请求号后提交");
         }
 
-        MesExecutionNodeReader.NodeContext nodeContext;
+        MesReportNodeGate.ReportCheck check;
         try {
-            nodeContext = reportNodeGate.validate(arrange, mode, command.getTransferCode(),
-                    MesIdentifierRouteReturnCoordinator.ROUTE_RETURN.equals(command.getExecutionKind()), command.getPassNum());
+            check = reportNodeGate.validateGood(arrange, mode, command.getTransferCode(),
+                    command.getSubmittedIdentifier(),
+                    MesIdentifierRouteReturnCoordinator.ROUTE_RETURN.equals(command.getExecutionKind()),
+                    command.getPassNum(), command.getOutsourceSourcesJson());
         } catch (CheckedException exception) {
             reject(command, arrange, mode, fingerprint, operatorCode, operatorName,
                     "NODE_PREDECESSOR", exception.getMessage());
-            return;
+            throw exception;
         }
+        var nodeContext = check.context();
 
         if (!automatic
                 && (StrUtil.isBlank(operatorCode) || !split(arrange.getWorkerCode()).contains(operatorCode))) {
@@ -137,8 +141,8 @@ public class MesStationPassService {
                 && !MesIdentifierRouteReturnCoordinator.ROUTE_RETURN.equals(command.getExecutionKind());
         if (normalTraveler) {
             try {
-                travelerAvailable = travelerQuantities.requireAvailable(arrange, nodeContext.predecessors(), command.getTransferCode(),
-                        command.getPassNum());
+                travelerAvailable = travelerQuantities.requireAvailable(arrange, check.nativePredecessors(),
+                        command.getTransferCode(), command.getPassNum(), check.outsourceTravelerAvailable());
             } catch (CheckedException exception) {
                 reject(command, arrange, mode, fingerprint, operatorCode, operatorName,
                         "TRAVELER_QUANTITY", exception.getMessage());
@@ -185,7 +189,27 @@ public class MesStationPassService {
             snapshot.put("identifierNodeAction", command.getIdentifierNodeAction());
             snapshot.put("identifierBindingSnapshot", command.getIdentifierBindingSnapshot());
         }
+        var panel = check.firstPanelPass();
+        if (panel != null) {
+            snapshot.put("panelChild", Map.of(
+                    "outputId", Long.toString(panel.outputId()),
+                    "sourceReportId", panel.sourceReportId().toString(),
+                    "stockId", panel.stockId().toString(),
+                    "birthFlowId", panel.birthFlowId().toString(),
+                    "positionCode", panel.positionCode(),
+                    "sourceTaskCode", panel.taskCode(),
+                    "receivingTaskCode", arrange.getTaskCode()));
+        }
+        if (check.outsourcePlan() != null) {
+            snapshot.put("outsourceSourcesJson", check.outsourcePlan().selectionJson());
+        }
+        if (check.localSerial().required()) {
+            snapshot.put("localSerialInput", Map.of("stockId", check.localSerial().stockId().toString(),
+                    "receiptId", check.localSerial().receiptId().toString(),
+                    "transferId", check.localSerial().transferId().toString()));
+        }
         command.setStationPassValidationSnapshot(JSONUtil.toJsonStr(snapshot));
+        return panel == null && check.outsourcePlan() == null && !check.localSerial().required() ? null : check;
     }
 
     public void recordAccepted(MesTaskReportVO command, MesTaskArrangeEntity arrange, MesTaskEntity task,
@@ -198,7 +222,9 @@ public class MesStationPassService {
         record.setReasonCode("PASSED");
         record.setReasonMessage("过站校验通过并完成报工事务");
         record.setValidationSnapshot(command.getStationPassValidationSnapshot());
-        passMapper.insert(record);
+        if (passMapper.insert(record) != 1) {
+            throw new CheckedException("成功过站凭证写入失败，整次报工回滚");
+        }
 
         if (mode != ReportModeEnum.TRANSFER_CARD) {
             return;
@@ -378,6 +404,11 @@ public class MesStationPassService {
             canonical = JSONUtil.toJsonStr(Arrays.asList("MES_STATION_PASS_BINDING_V3", canonical,
                     command.getIdentifierBindingId().toString(), command.getIdentifierBindingVersion(),
                     command.getIdentifierNodeAction(), command.getIdentifierBindingSnapshot()));
+        }
+        if (command.getOutsourceSourcesJson() != null) {
+            // 新委外版本将原文作为独立 JSON 值加入指纹，普通及动态旧版本保留原算法。
+            canonical = JSONUtil.toJsonStr(List.of("MES_STATION_PASS_OUTSOURCE_V5", canonical,
+                    command.getOutsourceSourcesJson()));
         }
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256")

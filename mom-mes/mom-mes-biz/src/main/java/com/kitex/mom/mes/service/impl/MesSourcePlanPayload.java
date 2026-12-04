@@ -2,6 +2,7 @@ package com.kitex.mom.mes.service.impl;
 
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.*;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.kitex.common.core.exception.CheckedException;
 import com.kitex.mom.mes.entity.*;
 import com.kitex.mom.oms.dto.OmsOrderLifeCycleDTO;
@@ -146,6 +147,51 @@ final class MesSourcePlanPayload {
         }
         require(byRequest.isEmpty(), "返工PLAN原件漏掉实际来源");
         return callbacks;
+    }
+
+    /** 逐回调核原计划、产品、幂等号和精确增量，允许已冻结说明的展示差异。 */
+    static void checkUnqualified(
+            MesTaskEntity task, MesSourceQuantityPlanOutboxEntity row, List<OmsOrderLifeCycleDTO> expected) {
+        try {
+            JsonNode actual = JSON.readTree(row.getPayload());
+            JsonNode wanted = JSON.readTree(encode(task, row.getRequestId(), expected));
+            require(actual != null && actual.isObject() && actual.size() == wanted.size()
+                    && actual.path("callbacks").isArray()
+                    && actual.path("callbacks").size() == expected.size(), "不良PLAN原件结构不完整");
+            var keys = wanted.fieldNames();
+            while (keys.hasNext()) {
+                var key = keys.next();
+                if (!"callbacks".equals(key)) {
+                    require(Objects.equals(actual.get(key), wanted.get(key)), "不良PLAN原件组织或工单不一致");
+                }
+            }
+            Map<String, JsonNode> byRequest = new HashMap<>();
+            for (var callback : wanted.path("callbacks")) {
+                require(byRequest.put(callback.path("requestId").asText(), callback) == null,
+                        "不良PLAN逐来源请求重复");
+            }
+            for (var callback : actual.path("callbacks")) {
+                var matching = byRequest.remove(callback.path("requestId").asText());
+                require(callback.isObject() && matching != null
+                        && (callback.path("content").isNull() || callback.path("content").isTextual()),
+                        "不良PLAN要件重复或无原来源");
+                var actualFacts = ((ObjectNode) callback).deepCopy();
+                var expectedFacts = ((ObjectNode) matching).deepCopy();
+                var actualQuantity = actualFacts.remove("unqualifiedNum");
+                var expectedQuantity = expectedFacts.remove("unqualifiedNum");
+                actualFacts.remove("content");
+                expectedFacts.remove("content");
+                require(actualQuantity != null && actualQuantity.isNumber()
+                        && expectedQuantity != null && expectedQuantity.isNumber()
+                        && actualQuantity.decimalValue().compareTo(expectedQuantity.decimalValue()) == 0
+                        && actualFacts.equals(expectedFacts), "不良PLAN份额与已保存原分录不一致");
+            }
+            require(byRequest.isEmpty(), "不良PLAN原件漏掉实际来源分录");
+        } catch (CheckedException invalid) {
+            throw invalid;
+        } catch (Exception invalid) {
+            throw new CheckedException("不良PLAN原件结构损坏", invalid);
+        }
     }
 
     private static void require(boolean valid, String message) {

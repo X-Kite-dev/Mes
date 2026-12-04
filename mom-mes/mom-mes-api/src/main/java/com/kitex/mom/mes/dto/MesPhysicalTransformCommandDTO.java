@@ -66,6 +66,22 @@ public final class MesPhysicalTransformCommandDTO {
         private String expectedSourceVersion;
     }
 
+	/** 仍使用来源 V2。每个输出另带工程规格键，实物及共同当量在锁内分别验证。 */
+	public static class BodyV3 extends BodyV2 {
+	}
+
+	/** 放行实物的正式再次转换，保留真实放行来源与所选目标派工。 */
+	@Data
+	@EqualsAndHashCode(callSuper = true)
+	public static class BodyV4 extends BodyV2 {
+		/** 目标派工精确主键文本。目标必须同厂，且冻结的转换工程适用该实物。 */
+		private String targetArrangeId;
+		/** 所选子库存所属的实际放行回执主键文本。 */
+		private String qualityReleaseReceiptId;
+		/** 目标派工的冻结政策版本。V1 沿同物料计量，V2 按联产规格计量。 */
+		private String outputPolicyVersion;
+	}
+
     /**
      * 本人显式封存未执行原号；封存不删除原文或释放原号。
      */

@@ -56,6 +56,37 @@ public class WmsOverReturnAccess {
 	 * 核实名权限与实际仓根、客户端、角色菜单交集。
 	 */
 	public boolean allowed(String warehouse, String action, boolean target) {
+		var candidates = candidates(warehouse, action, target);
+		proofs.prefetch(candidates);
+		return candidates.stream()
+				.anyMatch(c -> proofs.hasProof(c.family(), c.action(), c.warehouseCode(), c.permission()));
+	}
+
+	/**
+	 * 批量核对普通调拨一侧的实际仓读取资格，保留原查看或办理岗位的菜单来源交集。
+	 *
+	 * @param warehouses 由正式原单取得的实际仓库编码
+	 * @param target true为接收侧，false为发出及在途返还侧
+	 * @return 持有指定侧实际仓级菜单来源的仓库编码
+	 */
+	public Set<String> readableWarehouses(Collection<String> warehouses, boolean target) {
+		List<WmsBillPermissionProofs.Check> checks = new ArrayList<>();
+		for (String warehouse : warehouses) {
+			checks.addAll(candidates(warehouse, "view", target));
+			checks.addAll(candidates(warehouse, target ? "rec" : "cancel", target));
+		}
+		proofs.prefetch(checks);
+		Set<String> readable = new HashSet<>();
+		for (var check : checks) {
+			if (proofs.hasProof(check.family(), check.action(), check.warehouseCode(), check.permission())) {
+				readable.add(check.warehouseCode());
+			}
+		}
+		return Set.copyOf(readable);
+	}
+
+	/** 只把令牌中实际持有的原按钮交由 Admin 核实来源。 */
+	private List<WmsBillPermissionProofs.Check> candidates(String warehouse, String action, boolean target) {
 		text(warehouse, 100, "实际仓库");
 		String family = target ? "allocation_receive" : "allocation";
 		String base = (target ? "wms_wmsAllocationReceive_" : "wms_wmsAllocationBill_") + action;
@@ -65,9 +96,7 @@ public class WmsOverReturnAccess {
 				candidates.add(new WmsBillPermissionProofs.Check(family, action, warehouse, candidate));
 			}
 		}
-		proofs.prefetch(candidates);
-		return candidates.stream()
-				.anyMatch(c -> proofs.hasProof(c.family(), c.action(), c.warehouseCode(), c.permission()));
+		return candidates;
 	}
 
 	/**

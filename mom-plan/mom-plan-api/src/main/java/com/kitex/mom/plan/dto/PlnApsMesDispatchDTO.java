@@ -54,7 +54,21 @@ public final class PlnApsMesDispatchDTO {
         private String dispatchEvidenceFingerprint;
         private String operationEvidenceFingerprint;
         private Integer operationCount;
+
+        /** 该下达单元实际锁定的来源计划数量；旧载荷没有此项。 */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private List<PlannedSource> plannedSources;
     }
+
+    /**
+     * 正式发布时锁定的一笔来源计划及数量。
+     *
+     * @param issueId 当前实际工厂的原来源计划主键文本
+     * @param issueNo 原来源计划业务编号
+     * @param productCode 原计划产品编码
+     * @param quantity 原锁定产品数量，十进制文本；单位由实际产品接单及仓库凭证核对
+     */
+    public record PlannedSource(String issueId, String issueNo, String productCode, String quantity) {}
 
     @Data
     @Accessors(chain = true)
@@ -168,6 +182,10 @@ public final class PlnApsMesDispatchDTO {
         private LocalDateTime nextRetryTime;
         private String lastError;
         private List<ItemReceipt> receipts;
+
+        /** 与已核正式发布对应的全部原计划数量；原数据不完整时省略。 */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private List<PlannedSource> plannedSources;
         private LocalDateTime queuedTime;
         private LocalDateTime sentTime;
         private LocalDateTime completedTime;

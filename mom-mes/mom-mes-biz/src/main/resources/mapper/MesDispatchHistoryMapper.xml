@@ -151,9 +151,68 @@
 		r.quality_task_ids, r.quality_evidence_snapshot, r.quality_evidence_fingerprint
 	</sql>
 	<select id="reportQualitySource" resultType="com.kitex.mom.mes.entity.MesTaskReportEntity" useCache="false">
-		SELECT <include refid="inspectionReportFields"/>
+		SELECT <include refid="inspectionReportFields"/>, r.report_mode, r.route_return_id, r.correction_permit_id
 		<include refid="dispatchReportScope"/>
 		AND r.id=#{reportId}
+	</select>
+	<select id="lateLastInstalledVersion" resultType="int" useCache="false">
+		SELECT CASE
+			WHEN coalesce(has_schema_privilege(to_regnamespace('mom_qms'), 'USAGE'), false) THEN
+				CASE WHEN coalesce(has_function_privilege(to_regprocedure(
+					'mom_qms.quantity_late_last_ready_551()'), 'EXECUTE'), false)
+					AND coalesce(has_function_privilege(to_regprocedure(
+						'mom_qms.quantity_late_last_source_551(bigint,text,bigint,bigint,bigint,text,boolean)'), 'EXECUTE'), false) THEN
+					CASE
+						WHEN coalesce(has_function_privilege(to_regprocedure(
+							'mom_qms.quantity_late_last_source_552(bigint,text,bigint,bigint,bigint,text,boolean)'), 'EXECUTE'), false)
+							THEN 552
+						ELSE 551
+					END
+					ELSE 0
+				END
+			ELSE 0
+		END
+	</select>
+	<select id="lateLastSourceReady" resultType="boolean" useCache="false">
+		SELECT mom_qms.quantity_late_last_ready_551()
+	</select>
+	<!-- 关联后生成的末检用原报工出生和精确报检取证。已留存的历史质量快照继续由原查询读取。 -->
+	<select id="lateLastInspection" resultType="com.kitex.mom.mes.entity.MesInspectionGenRecordEntity" useCache="false">
+		SELECT q.id, q.inspection_id, q.inspection_type, q.source_request_id
+		FROM mom_mes.mes_inspection_gen_record q
+		CROSS JOIN LATERAL (
+			SELECT
+				<choose>
+					<when test="proofVersion == 552">mom_qms.quantity_late_last_source_552</when>
+					<otherwise>mom_qms.quantity_late_last_source_551</otherwise>
+				</choose>(q.tenant_id, q.factory_code, #{reportId}, #{a.id},
+				q.inspection_id, q.source_request_id, false) AS evidence
+		) source
+		WHERE (q.tenant_id, q.factory_code, q.task_code, q.produce_task_code, q.inspection_type, q.gen_flag, q.del_flag)
+			= (#{a.tenantId}, #{a.factoryCode}, #{a.taskCode}, #{a.produceTaskCode}, 'LAST', '1', '0')
+			AND source.evidence-&gt;&gt;'recordId' = q.id::text
+	</select>
+	<!-- 只使用下达时冻结的节点。旧单、工序不一致或节点重号时，不从主数据或工序编码补齐。 -->
+	<select id="handoverProductionBasis" resultType="com.kitex.mom.mes.mapper.MesDispatchHistoryMapper$HandoverProductionBasis" useCache="false">
+		SELECT CASE WHEN NULLIF(btrim(p.source_route_node_code), '') IS NOT NULL
+						 AND p.source_route_node_code = #{a.sourceRouteNodeCode} AND p.route_code = #{a.routeCode}
+						 AND NOT EXISTS (
+							 SELECT 1 FROM mom_mes.mes_produce_task other
+							 WHERE other.tenant_id = p.tenant_id AND other.factory_code = p.factory_code
+							   AND other.task_code = p.task_code AND other.source_route_node_code = p.source_route_node_code
+							   AND other.id &lt;&gt; p.id AND other.del_flag = '0'
+						 ) THEN p.source_route_node_code END AS route_node_code,
+			   t.resource_type IS DISTINCT FROM 'REWORK'
+				   AND NULLIF(btrim(t.rework_request_id), '') IS NULL
+				   AND NULLIF(btrim(t.source_task_code), '') IS NULL
+				   AND NULLIF(btrim(t.source_produce_task_code), '') IS NULL
+				   AND NULLIF(btrim(t.source_inspection_type), '') IS NULL
+				   AND t.source_inspection_task_id IS NULL AND t.source_handle_record_id IS NULL AS ordinary_order
+		FROM mom_mes.mes_task t
+		JOIN mom_mes.mes_produce_task p ON p.tenant_id = t.tenant_id AND p.factory_code = t.factory_code
+			AND p.task_code = t.code AND p.code = #{a.produceTaskCode} AND p.del_flag = '0'
+		WHERE t.tenant_id = #{a.tenantId} AND t.factory_code = #{a.factoryCode}
+			AND t.code = #{a.taskCode} AND t.del_flag = '0'
 	</select>
 	<select id="scopedQualityRecords" resultType="com.kitex.mom.mes.entity.MesInspectionGenRecordEntity" useCache="false">
 		SELECT id, inspection_id, inspection_type, source_request_id
@@ -180,13 +239,45 @@
 		WHERE r.tenant_id = #{a.tenantId} AND r.factory_code = #{a.factoryCode} AND r.del_flag = '0'
 		  AND r.task_code = #{a.taskCode} AND r.produce_task_code = #{a.produceTaskCode}
 	</sql>
+	<!-- 历史报工按派工业务键关联时须在同一工单工序内核出唯一有效派工。 -->
+	<sql id="lateLastOperationEvidence">
+		<choose>
+			<when test="late.proofVersion == 552">mom_qms.quantity_late_last_source_552</when>
+			<otherwise>mom_qms.quantity_late_last_source_551</otherwise>
+		</choose>(r.tenant_id, r.factory_code, r.id,
+			(SELECT min(dispatch.id) FROM mom_mes.mes_task_arrange dispatch
+			 WHERE (dispatch.tenant_id, dispatch.factory_code, dispatch.task_code, dispatch.produce_task_code, dispatch.code)
+				= (r.tenant_id, r.factory_code, r.task_code, r.produce_task_code, r.arrange_code)
+			 HAVING count(*) = 1 AND bool_and(dispatch.del_flag = '0')),
+			#{late.inspectionId}, #{late.requestId}, false)
+	</sql>
 	<!-- 先按报工分页，再读取唯一原派工的班次。缺少派工或归属有歧义的历史报工仍可核查数量。 -->
 	<sql id="inspectionCandidatePage">
 		SELECT page.*, shift.shift_code, shift.shift_name
 		FROM (
-			<include refid="inspectionOperationReports"/>
-			  AND r.id &gt; #{after} AND r.quality_task_ids ~ #{idPattern}
-			ORDER BY r.id
+			<choose>
+				<when test="late != null">
+					SELECT source.* FROM (
+						SELECT <include refid="inspectionReportFields"/>, r.quality_task_ids ~ #{idPattern} AS task_id_candidate,
+							CASE WHEN r.report_mode IN ('QUANTITY', 'TRANSFER_CARD', 'PACKAGE_QUANTITY')
+								AND r.status = 'EFFECTIVE' AND r.execution_kind = 'NORMAL'
+								<choose>
+									<when test="late.proofVersion == 552">AND (r.quality_task_ids ~ #{idPattern}) IS NOT TRUE</when>
+									<otherwise>AND r.quality_task_ids = '[]'</otherwise>
+								</choose>
+								THEN coalesce((<include refid="lateLastOperationEvidence"/>) -&gt;&gt; 'recordId'
+									= CAST(#{late.recordId} AS text), false)
+								ELSE false END AS late_last
+						<include refid="inspectionOperationScope"/>
+						AND r.id &gt; #{after}
+					) source WHERE source.task_id_candidate OR source.late_last
+				</when>
+				<otherwise>
+					<include refid="inspectionOperationReports"/>
+					AND r.id &gt; #{after} AND r.quality_task_ids ~ #{idPattern}
+				</otherwise>
+			</choose>
+			ORDER BY id
 			LIMIT #{limit}
 		) page
 		<include refid="inspectionDispatchShift"/>
@@ -230,5 +321,12 @@
 	<select id="inspectionTaskReport" resultType="com.kitex.mom.mes.entity.MesTaskReportEntity" useCache="false">
 		<include refid="inspectionOperationReports"/>
 		  AND r.id = #{reportId}
+	</select>
+	<select id="inspectionTaskLateLastReport" resultType="boolean" useCache="false">
+		SELECT EXISTS (
+			SELECT 1 <include refid="inspectionOperationScope"/>
+			AND r.id = #{reportId}
+			AND (<include refid="lateLastOperationEvidence"/>) -&gt;&gt; 'recordId' = CAST(#{late.recordId} AS text)
+		)
 	</select>
 </mapper>

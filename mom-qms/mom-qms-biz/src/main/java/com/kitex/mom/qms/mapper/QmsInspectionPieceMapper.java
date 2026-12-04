@@ -46,6 +46,28 @@ public interface QmsInspectionPieceMapper {
                 + " to_regclass('mom_qms.qms_inspection_piece_sample') IS NULL THEN 0 ELSE 1 END)")
     int installedTables();
 
+    /** 按安装版本识别新建逐件返工；历史批级复检沿原流程办理。 */
+    @Select("SELECT to_regprocedure('mom_qms.reinspection_origin_456(bigint,text,text)') IS NOT NULL")
+    boolean reworkIdentityInstalled();
+
+    /** @param pieceId 首轮实际采样主键
+     *  @param canonical 复检必须复扫的原实物规范码 */
+    record ReinspectionOrigin(Long pieceId, String canonical) {
+    }
+
+    /** 复检新尝试只能使用其独立收件关联的同一原件规范码。 */
+    @Select("""
+            SELECT piece_id,canonical
+            FROM mom_qms.piece_rework_epoch_origin_461(#{tenant},#{factory},#{inspection},#{source})
+            """)
+    ReinspectionOrigin epochOrigin(@Param("tenant") Long tenant, @Param("factory") String factory,
+            @Param("inspection") Long inspection, @Param("source") String source);
+
+    /** 同厂原协调单冻结的实物，普通批级复检返回空。 */
+    @Select("SELECT piece_id,canonical FROM mom_qms.reinspection_origin_456(#{tenant},#{factory},#{coordination})")
+    ReinspectionOrigin reinspectionOrigin(@Param("tenant") Long tenant, @Param("factory") String factory,
+            @Param("coordination") String coordination);
+
     @Select("SELECT mom_qms.mom_inspection_piece_ready_v1()")
     Integer schemaVersion();
 
@@ -108,10 +130,11 @@ public interface QmsInspectionPieceMapper {
     @Select(
             "SELECT COUNT(*) FROM mom_qms.qms_inspection_procedure_item_result_record r JOIN"
                 + " mom_qms.qms_inspection_procedure_task_detail d ON d.id=r.detail_id AND"
-                + " d.task_id=r.task_id WHERE r.task_id=#{task} AND d.tenant_id=#{tenant} AND"
+                + " CAST(d.task_id AS text)=CAST(r.task_id AS text) WHERE"
+                + " CAST(r.task_id AS text)=CAST(#{task} AS text) AND d.tenant_id=#{tenant} AND"
                 + " d.factory_code=#{factory} AND NOT EXISTS(SELECT 1 FROM"
                 + " mom_qms.qms_inspection_piece_sample s WHERE s.record_id=r.id AND"
-                + " s.task_id=r.task_id AND s.tenant_id=#{tenant} AND s.factory_code=#{factory})")
+                + " s.task_id=#{task} AND s.tenant_id=#{tenant} AND s.factory_code=#{factory})")
     long anonymousCount(
             @Param("task") Long task,
             @Param("tenant") Long tenant,

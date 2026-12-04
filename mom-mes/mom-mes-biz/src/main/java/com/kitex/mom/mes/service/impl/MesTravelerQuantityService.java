@@ -36,12 +36,18 @@ public class MesTravelerQuantityService {
 
 	/** 从原工序读取同一卡的当前数量依据，同时供报工门禁和过站后只读对账使用。 */
 	NodeBalance balance(MesTaskArrangeEntity arrange, List<MesProduceTaskEntity> predecessors, String card) {
+		return balance(arrange, predecessors, card, (BigDecimal) null);
+	}
+
+	/** 委外签收库存已经扣过本节点使用量，单独作为剩余额度；只对普通上游口径减历史报工。 */
+	NodeBalance balance(MesTaskArrangeEntity arrange, List<MesProduceTaskEntity> predecessors, String card,
+			BigDecimal outsourcedRemaining) {
 		var travelerRows = travelers.selectList(new LambdaQueryWrapper<MesTravelerEntity>()
 				.eq(MesTravelerEntity::getTenantId, arrange.getTenantId())
 				.eq(MesTravelerEntity::getFactoryCode, arrange.getFactoryCode())
 				.eq(MesTravelerEntity::getTravelerCode, card));
-		if (predecessors.isEmpty()) {
-			return balance(arrange, predecessors, card, travelerRows, List.of(), List.of());
+		if (predecessors.isEmpty() && outsourcedRemaining == null) {
+			return balance(arrange, predecessors, card, travelerRows, List.of(), List.of(), null);
 		}
 		List<String> taskCodes = new ArrayList<>(predecessors.stream().map(MesProduceTaskEntity::getCode).toList());
 		taskCodes.add(arrange.getProduceTaskCode());
@@ -60,7 +66,7 @@ public class MesTravelerQuantityService {
 		var ng = defects.selectList(defectQuery(arrange.getTenantId(), arrange.getFactoryCode(), List.of(card))
 				.eq(MesTaskReportUnqualifiedEntity::getTaskCode, arrange.getTaskCode())
 				.eq(MesTaskReportUnqualifiedEntity::getProduceTaskCode, arrange.getProduceTaskCode()));
-		return balance(arrange, predecessors, card, travelerRows, good, ng);
+		return balance(arrange, predecessors, card, travelerRows, good, ng, outsourcedRemaining);
 	}
 
 	/** 扫码候选共用一次不良来源读取，再按每行派工、任务和规范码分别核量。 */
@@ -103,6 +109,13 @@ public class MesTravelerQuantityService {
 	/** 同一批扫码读数或一次事务内的查账均沿用这一数量计算，首序没有上游交接账。 */
 	NodeBalance balance(MesTaskArrangeEntity arrange, List<MesProduceTaskEntity> predecessors, String card,
 			List<MesTravelerEntity> travelerRows, List<MesTaskReportEntity> good, List<MesTaskReportUnqualifiedEntity> ng) {
+		return balance(arrange, predecessors, card, travelerRows, good, ng, null);
+	}
+
+	/** 共用卡首绑、普通前序和已报数量；实际委外余量已扣减，把它加回已报量后再与总供给取小。 */
+	NodeBalance balance(MesTaskArrangeEntity arrange, List<MesProduceTaskEntity> predecessors, String card,
+			List<MesTravelerEntity> travelerRows, List<MesTaskReportEntity> good, List<MesTaskReportUnqualifiedEntity> ng,
+			BigDecimal outsourcedRemaining) {
 		var bound = travelerRows.stream().filter(row -> Objects.equals(card, row.getTravelerCode())
 				&& Objects.equals(arrange.getTenantId(), row.getTenantId())
 				&& Objects.equals(arrange.getFactoryCode(), row.getFactoryCode())).toList();
@@ -118,7 +131,7 @@ public class MesTravelerQuantityService {
 				throw new CheckedException("缺少有效的首序绑卡数量，请核对原记录");
 			}
 		}
-		if (predecessors.isEmpty()) {
+		if (predecessors.isEmpty() && outsourcedRemaining == null) {
 			return new NodeBalance(limit, BigDecimal.ZERO, BigDecimal.ZERO);
 		}
 		for (var predecessor : predecessors) {
@@ -150,6 +163,10 @@ public class MesTravelerQuantityService {
 				}
 				defective = defective.add(row.getUnqualifiedNum());
 			}
+		}
+		if (outsourcedRemaining != null) {
+			BigDecimal supply = outsourcedRemaining.add(effectiveGood).add(defective);
+			limit = limit == null ? supply : limit.min(supply);
 		}
 		return new NodeBalance(limit, effectiveGood, defective);
 	}
@@ -183,7 +200,13 @@ public class MesTravelerQuantityService {
 	/** GOOD 和 NG 均消耗同一节点额度。返回这次接受前的卡额度，供正式过站履历留存；首序未绑卡时可空。 */
 	public BigDecimal requireAvailable(MesTaskArrangeEntity arrange, List<MesProduceTaskEntity> predecessors,
 			String card, BigDecimal requested) {
-		BigDecimal limit = available(arrange, predecessors, card);
+		return requireAvailable(arrange, predecessors, card, requested, null);
+	}
+
+	/** 按真实卡库存与普通前序共同检查接收派工的本次额度。 */
+	BigDecimal requireAvailable(MesTaskArrangeEntity arrange, List<MesProduceTaskEntity> predecessors,
+			String card, BigDecimal requested, BigDecimal outsourcedRemaining) {
+		BigDecimal limit = balance(arrange, predecessors, card, outsourcedRemaining).available();
 		if (requested == null || requested.signum() <= 0) {
 			throw new CheckedException("流转卡本次报工数量必须大于零");
 		}

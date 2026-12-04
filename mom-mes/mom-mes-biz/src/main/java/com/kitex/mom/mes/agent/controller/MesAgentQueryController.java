@@ -1,5 +1,6 @@
 package com.kitex.mom.mes.agent.controller;
 
+import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.util.R;
 import com.kitex.common.security.annotation.Inner;
 import com.kitex.mom.mes.agent.dto.*;
@@ -22,6 +23,9 @@ public class MesAgentQueryController {
 
     private final MesProductionProgressQueryService productionProgressService;
     private final MesProductionStatisticsQueryService productionStatisticsService;
+    private final MesReworkPlanReviewService reworkPlan;
+    private final MesSuccessorOrderService successorOrders;
+
     private final MesPlanTaskScopeQueryService planTaskScopeService;
     private final MesReportingAnalysisQueryService reportingAnalysisService;
     private final MesOperationWipQueryService operationWipService;
@@ -33,6 +37,35 @@ public class MesAgentQueryController {
     private final MesProcessDeviationScopeQueryService processDeviationScopeService;
     private final MesAgentObjectCandidateService objectCandidateService;
     private final MesAndonRecoveryQueryService andonRecoveryService;
+
+    /** 核对处置后可用于参数复测的后继生产工单。 */
+    @Inner
+    @PostMapping("/internal/process-deviation-successors")
+    @PreAuthorize("@pms.hasPermission('mesTask:show') and @pms.hasPermission('mesProduceTask:show')")
+    public R<MesSuccessorOrders.Page> successorOrders(@Valid @RequestBody MesSuccessorOrders.Query query) {
+        return R.ok(successorOrders.read(query));
+    }
+
+    /** 正式评价仅复核已经选定的工单，沿用原精确生产段查看权限。 */
+    @Inner
+    @PostMapping("/internal/process-deviation-successor-check")
+    @PreAuthorize("@pms.hasPermission('mesProduceTask:show')")
+    public R<MesSuccessorOrders.Page> checkSuccessor(@Valid @RequestBody MesSuccessorOrders.Query query) {
+        if (query.exactTaskCode() == null || query.exactTaskCode().isBlank()
+                || query.current() != 1 || (query.keyword() != null && !query.keyword().isBlank())) {
+            throw new CheckedException("复核时须提供已选工单原号");
+        }
+        return R.ok(successorOrders.read(query));
+    }
+
+    /** 仅查询真实返工分录，调用者须保留原生产工单查看权限。 */
+    @Inner
+    @PostMapping("/internal/rework-plan")
+    @PreAuthorize("@pms.hasPermission('mesTask:show')")
+    public R<MesReworkPlanPage> reworkPlan(
+            @Valid @RequestBody MesReworkPlanPage.Query query) {
+        return R.ok(reworkPlan.read(query));
+    }
 
     /**
      * 当前实名工厂的真实生产工单候选，仅用于选择原号，不启动智能体运行。

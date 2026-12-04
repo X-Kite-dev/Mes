@@ -2,13 +2,16 @@ package com.kitex.mom.qms.controller;
 
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.kitex.common.core.util.R;
+import com.kitex.mom.mes.dto.MesRemovedComponentReceipt;
 import com.kitex.mom.qms.dto.req.QmsBadHandleReq;
 import com.kitex.mom.qms.dto.req.QmsBadJudgeReq;
 import com.kitex.mom.qms.dto.req.QmsBadVerifyReq;
 import com.kitex.mom.qms.entity.QmsBadInfoDetailEntity;
 import com.kitex.mom.qms.entity.QmsBadInfoEntity;
 import com.kitex.mom.qms.service.QmsBadInfoService;
+import com.kitex.mom.qms.service.QmsRemovedComponentCaseService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
@@ -32,6 +35,28 @@ public class QmsBadInfoController {
     private final QmsBadInfoService service;
     private final com.kitex.mom.qms.service.QmsSpecialReturnRegistrationService specialReturns;
     private final com.kitex.mom.mes.api.feign.RemoteMesInventoryQualityCaseService mesQualityCases;
+    private final QmsRemovedComponentCaseService removedComponentCases;
+
+    /** 查同厂已经实际拆下的旧件和其收件状态。 */
+    @PostMapping("/removed-component/preview")
+    @PreAuthorize("@pms.hasPermission('bad:add','bad:mes:execute','bad:verify','bad:sync')")
+    public R<JsonNode> previewRemovedComponent(@RequestBody MesRemovedComponentReceipt.Scan scan) {
+        return mesQualityCases.previewRemovedComponent(scan);
+    }
+
+    /** 质检实物交接后按原扫码接收，同件再次提交回读首次收件凭证。 */
+    @PostMapping("/removed-component/receive")
+    @PreAuthorize("@pms.hasPermission('bad:add')")
+    public R<JsonNode> receiveRemovedComponent(@RequestBody MesRemovedComponentReceipt.Confirm command) {
+        return mesQualityCases.receiveRemovedComponent(command);
+    }
+
+    /** 按已收件双码登记同一个正式NCR，已登记时回读原案。 */
+    @PostMapping("/removed-component/register")
+    @PreAuthorize("@pms.hasPermission('bad:add')")
+    public R<JsonNode> registerRemovedComponent(@RequestBody MesRemovedComponentReceipt.Confirm command) {
+        return R.ok(removedComponentCases.register(command));
+    }
 
     @com.kitex.common.security.annotation.Inner
     @GetMapping("/internal/mes-decision/{id}")
@@ -68,7 +93,15 @@ public class QmsBadInfoController {
     @PostMapping("/from-mes/{caseId}")
     @PreAuthorize("@pms.hasPermission('bad:add')")
     public R<Void> fromMes(@PathVariable Long caseId) {
-        service.add(new QmsBadInfoEntity().setResourceType("MES_WIP_TRANSFER").setResourceTaskId(caseId));
+        var source = mesQualityCases.source(caseId);
+        if (source == null || !source.isOk() || source.getData() == null) {
+            throw new com.kitex.common.core.exception.CheckedException("MES原隔离案件尚不可核实");
+        }
+        if (Boolean.TRUE.equals(source.getData().getIsolationReversed())) {
+            throw new com.kitex.common.core.exception.CheckedException("原隔离已纠正并恢复签收，请沿MES原凭证核对");
+        }
+        service.add(new QmsBadInfoEntity().setResourceType(
+                com.kitex.mom.mes.dto.MesInventoryQualityOrigin.resourceType(source.getData())).setResourceTaskId(caseId));
         return R.ok();
     }
 

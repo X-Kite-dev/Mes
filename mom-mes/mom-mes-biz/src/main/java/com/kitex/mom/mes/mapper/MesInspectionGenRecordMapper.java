@@ -43,4 +43,8 @@ public interface MesInspectionGenRecordMapper extends BaseMapper<MesInspectionGe
                         @Param("factory") String factory,
                         @Param("id") Long id);
 
+    /** 按原工序定位首检。变化点首检另外核对事件归属，不能从同工序的兄弟派工借用。 */
+    List<MesInspectionGenRecordEntity> dispatchFirstInspections(@Param("tenant") Long tenant,
+            @Param("factory") String factory, @Param("task") String task, @Param("operation") String operation,
+            @Param("arrange") String arrange, @Param("before") Long before, @Param("limit") int limit);
 }

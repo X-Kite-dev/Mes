@@ -1,6 +1,7 @@
 package com.kitex.mom.mes.service;
 
 import com.baomidou.mybatisplus.extension.service.IService;
+import com.kitex.mom.mes.dto.MesBatchReworkReportDTO;
 import com.kitex.mom.mes.dto.MesTaskReportFeedVO;
 import com.kitex.mom.mes.dto.MesTaskReportUnqualifiedVO;
 import com.kitex.mom.mes.dto.MesTaskReportVO;
@@ -14,6 +15,23 @@ import com.kitex.mom.mes.entity.MesTaskReportEntity;
  * @since 2025-05-06
  */
 public interface MesTaskReportService extends IService<MesTaskReportEntity> {
+
+    /**
+     * 查询同厂派工当前可报份额，或按原动作回读已提交的实际报工。
+     * @param id 实际派工主键
+     * @param actionId 要恢复的原报工动作，空值表示查询当前余额
+     * @return 当前份额、原回执或不存在时的空值
+     */
+    MesBatchReworkReportDTO.View readBatchReport(Long id, String actionId);
+
+    /**
+     * 沿实际开工和本次所选原库存份额办理原生数量报工。
+     * @param id 实际派工主键
+     * @param raw 原动作、首次实际开工动作及已选原实物份额
+     * @param mobile 是否由控制器确认使用移动报工渠道
+     * @return 正式报工、待复检入库及原判退实物扣减回执
+     */
+    MesBatchReworkReportDTO.View reportBatch(Long id, String raw, boolean mobile);
 
     /**
      * 生产报工
@@ -51,6 +69,27 @@ public interface MesTaskReportService extends IService<MesTaskReportEntity> {
      * @param params
      */
     void unqualified(MesTaskReportUnqualifiedVO params);
+
+	/**
+	 * 组合生产报工持同一 MES 事务生成原不良单及 PLAN 待发通知。
+	 * @param params 与本次实际生产段关联的原不良报工命令
+	 */
+	void unqualifiedInProductionTransaction(MesTaskReportUnqualifiedVO params);
+
+	/**
+	 * 仅已完成现场准入的原生隔离采集可走同件接续库存。
+	 *
+	 * @param params 原生不良命令
+	 * @param expectedLocalReceiptId 采集原文冻结的实际签收事件，须与当前规范码及派工一致
+	 */
+	void unqualifiedInProductionTransaction(MesTaskReportUnqualifiedVO params, long expectedLocalReceiptId);
+
+	/**
+	 * 组合生产报工持同一 MES 事务生成原良品单，关联的 PLAN 判退随原待发通知提交。
+	 * @param params 来自已锁定实际派工和生产段的原良品报工命令
+	 * @param channel 原授权工站或移动入口
+	 */
+	void reportInProductionTransaction(MesTaskReportVO params, com.kitex.mom.mes.enums.MesReportChannelEnum channel);
 
     /**
      * 生产报工-投料

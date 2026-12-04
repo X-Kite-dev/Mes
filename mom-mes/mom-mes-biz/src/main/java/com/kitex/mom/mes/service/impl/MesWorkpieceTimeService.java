@@ -71,6 +71,8 @@ public class MesWorkpieceTimeService {
         var arrange = lockedArrangement(id(command.getArrangeId()));
         assertWorker(arrange);
         terminal.assertUnoccupied(arrange);
+        Attempt attempt = attempt(arrange);
+        assertAttempt(command, attempt);
         if (Set.of("START", "RESUME").contains(command.getAction())) {
             require("PRODUCT".equals(arrange.getStatus()), "必须先完成派工真实开工，才能开始或恢复工件计时");
         } else {
@@ -80,12 +82,12 @@ public class MesWorkpieceTimeService {
             require(arrange.getBatchNo() == null || arrange.getBatchNo().isBlank()
                     || arrange.getBatchNo().equals(command.getIdentifier()), "所读批次与派工已知生产批次冲突");
         } else {
-            require(rows.knownSnConflicts(tenant, factory, arrange.getTaskCode(), command.getIdentifier()) == 0,
-                    "单件标识已有其他工单的明确生产归属，不能作为本工单计时来源");
-            require(rows.knownSessionConflicts(tenant, factory, arrange.getTaskCode(), arrange.getId(), command.getIdentifier()) == 0,
-                    "单件标识已有其他工单归属或其他派工正在计时，须先核清原会话");
+            assertNoIdentifierConflicts(arrange, command.getIdentifier(), attempt);
         }
-        var session = rows.session(tenant, factory, arrange.getId(), command.getIdentifierType(), command.getIdentifier());
+        var session = attempt.applied()
+                ? rows.sessionAtVersion(tenant, factory, arrange.getId(), command.getIdentifierType(),
+                        command.getIdentifier(), attempt.completionVersion())
+                : rows.session(tenant, factory, arrange.getId(), command.getIdentifierType(), command.getIdentifier());
         LocalDateTime at = LocalDateTime.now().truncatedTo(ChronoUnit.MICROS);
         if ("START".equals(command.getAction())) {
             require(session == null, "此派工标识已有原计时会话，请按原会话状态操作，禁止重复开始");
@@ -94,6 +96,9 @@ public class MesWorkpieceTimeService {
                     .setIdentifier(command.getIdentifier()).setIdentifierType(command.getIdentifierType())
                     .setWorkerCode(SecurityUtils.getUser().getUsername()).setDeviceCode(arrange.getPlannedDeviceCode())
                     .setStatus("RUNNING").setVersionNo(1L).setCaptureBasis(BASIS);
+            if (attempt.completionVersion() > 0) {
+                session.setCompletionVersion(attempt.completionVersion());
+            }
             session.setId(IdWorker.getId());
             session.setTenantId(tenant);
             require(rows.insertSession(session) == 1, "工件原计时会话保存失败");
@@ -140,10 +145,12 @@ public class MesWorkpieceTimeService {
         var sessions = rows.sessions(arrange.getTenantId(), factory, arrangeId, (sessionPage - 1L) * 100);
         var intervals = rows.intervals(arrange.getTenantId(), factory, arrangeId, (intervalPage - 1L) * 200);
         sessions.forEach(session -> assertSession(arrange, session));
+        Attempt attempt = attempt(arrange);
         return new MesWorkpieceTimeDTO.View(arrange.getTenantId().toString(), factory, arrangeId.toString(), BASIS,
                 "标识由操作者现场读取；仅校验形态和已知归属冲突，不代表已核实物绑定，不产生生产数量。", sessions, intervals,
                 sessionPage, 100, sessionTotal, intervalPage, 200, intervalTotal,
-                MesWorkpieceEntrySources.read(rows, json, arrange, sessions));
+                MesWorkpieceEntrySources.read(rows, json, arrange, sessions), attempt.completionVersion(),
+                arrange.getStatus(), attempt.canonical(), attempt.entryRunId());
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -268,7 +275,7 @@ public class MesWorkpieceTimeService {
                                                String action, LocalDateTime at) {
         var receipt = new MesWorkpieceTimeDTO.Receipt(VERSION, request, action, session.getId().toString(),
                 session.getArrangeId().toString(), session.getIdentifierType(), session.getIdentifier(), session.getStatus(),
-                session.getPauseSource(), session.getVersionNo(), at, BASIS);
+                session.getPauseSource(), session.getVersionNo(), at, BASIS, receiptCompletionVersion(session));
         var operation = new MesWorkpieceTimeOperationEntity().setFactoryCode(session.getFactoryCode()).setRequestId(request)
                 .setRequestHash(hash).setSessionId(session.getId()).setArrangeId(session.getArrangeId())
                 .setActorId(SecurityUtils.getUser().getId()).setAction(action).setReceiptJson(write(receipt));
@@ -289,6 +296,74 @@ public class MesWorkpieceTimeService {
             throw new CheckedException("原工件计时回执损坏，禁止重放动作");
         }
     }
+
+    /** 在已认证派工中解析当前实际轮次，低版本数据库保持首轮协议。 */
+    private Attempt attempt(MesTaskArrangeEntity arrange) {
+        int schema = rows.reworkAttemptSchema();
+        require(schema >= 0, "工件计时轮次目录或访问授权不完整");
+        if (schema == 0) {
+            return new Attempt(false, 0, null, null, null);
+        }
+        String raw = rows.attemptScope(arrange.getTenantId(), arrange.getFactoryCode(), arrange.getId());
+        require(raw != null, "当前工厂无法核对原派工的计时轮次");
+        try {
+            AttemptFacts facts = json.readValue(raw, AttemptFacts.class);
+            require(facts != null && facts.completionVersion() != null && facts.completionVersion() >= 0,
+                    "工件计时轮次缺少实际来源");
+            require(facts.completionVersion() == 0 || facts.canonical() != null && !facts.canonical().isBlank()
+                    && facts.originalTaskCode() != null && !facts.originalTaskCode().isBlank(),
+                    "重新完工的派工缺少经确认的原件和来源工单");
+            return new Attempt(true, facts.completionVersion(), facts.canonical(),
+                    facts.originalTaskCode(), facts.entryRunId());
+        } catch (JsonProcessingException invalid) {
+            throw new CheckedException("工件计时轮次来源无法核对", invalid);
+        }
+    }
+
+    /** 重放已办回执之后才校验本轮，防止迟到的旧版动作命中新会话的相同动作版本。 */
+    private void assertAttempt(MesWorkpieceTimeDTO.Command command, Attempt attempt) {
+        int expected = Objects.requireNonNullElse(command.getCompletionVersion(), 0);
+        require(expected == attempt.completionVersion(),
+                "请刷新工件计时，使用当前完工轮次重新操作");
+        if (attempt.canonical() != null) {
+            require("SN".equals(command.getIdentifierType()) && attempt.canonical().equals(command.getIdentifier()),
+                    "本轮逐件返工须复扫原件规范码");
+        }
+        if (attempt.completionVersion() > 0 && Set.of("START", "RESUME").contains(command.getAction())) {
+            require(attempt.entryRunId() != null, "本人须重新开工后才能开始或恢复本轮工件计时");
+        }
+    }
+
+    /** 原件随同一来源返回时可复用历史码，其他工单和活动派工仍沿全厂排他规则。 */
+    private void assertNoIdentifierConflicts(MesTaskArrangeEntity arrange, String identifier, Attempt attempt) {
+        Long tenant = arrange.getTenantId();
+        String factory = arrange.getFactoryCode();
+        String task = arrange.getTaskCode();
+        if (attempt.canonical() == null || attempt.originalTaskCode() == null) {
+            require(rows.knownSnConflicts(tenant, factory, task, identifier) == 0,
+                    "单件标识已有其他工单的明确生产归属，不能作为本工单计时来源");
+            require(rows.knownSessionConflicts(tenant, factory, task, arrange.getId(), identifier) == 0,
+                    "单件标识已有其他工单归属或其他派工正在计时，须先核清原会话");
+            return;
+        }
+        require(rows.resumedSnConflicts(tenant, factory, task, attempt.originalTaskCode(), identifier) == 0,
+                "该原件已登记在另一工单，无法开始本轮计时");
+        require(rows.resumedSessionConflicts(tenant, factory, task, attempt.originalTaskCode(),
+                        arrange.getId(), attempt.completionVersion(), identifier) == 0,
+                "该原件仍有其他派工或旧轮次计时，须先核清原会话");
+    }
+
+    private Integer receiptCompletionVersion(MesWorkpieceTimeSessionEntity session) {
+        return session.getCompletionVersion() == null || session.getCompletionVersion() == 0
+                ? null : session.getCompletionVersion();
+    }
+
+    /** SQL 按实际派工回读的来源字段。无实际 RUN 时，其编号为空。 */
+    private record AttemptFacts(Integer completionVersion, String canonical, String originalTaskCode, String entryRunId) {}
+
+    /** applied 选择当前库的会话读写合同，轮次用于独立工件会话。 */
+    private record Attempt(boolean applied, int completionVersion, String canonical,
+            String originalTaskCode, String entryRunId) {}
 
     private MesTaskArrangeEntity lockedArrangement(Long id) {
         var original = taskLocks.arrange(id);
@@ -329,6 +404,7 @@ public class MesWorkpieceTimeService {
 
     private void validate(MesWorkpieceTimeDTO.Command command) {
         require(command != null, "工件计时命令不能为空");
+        require(command.getCompletionVersion() == null || command.getCompletionVersion() >= 0, "工件计时完工轮次无效");
         require(command.getRequestId() != null && command.getRequestId().matches("[A-Za-z0-9._:-]{16,100}"), "计时原请求号格式无效");
         require(command.getAction() != null && Set.of("START", "PAUSE", "RESUME", "FINISH").contains(command.getAction()), "未知工件计时动作");
         require(command.getIdentifierType() != null && Set.of("SN", "BATCH").contains(command.getIdentifierType()), "计时标识只允许SN或BATCH");

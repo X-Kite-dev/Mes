@@ -19,7 +19,7 @@ import java.util.*;
 /**
  * 生成可跨报工、成品入库和WMS实物持续传递的QMS判定证据。
  *
- * <p>证据只记录业务发生时实际参与质量门判定的任务，不在之后按物料、批次或时间 重新猜测。质量免检场景同样形成明确的空任务证据，避免把“无需质检”和 “历史来源缺失”混为一谈。
+ * <p>证据记录当次普通检验阶段与实际参与判定的任务。适用阶段已核定时，即使尚无任务也会保留阶段。
  */
 public final class MesQualityEvidenceSupport {
 
@@ -106,6 +106,9 @@ public final class MesQualityEvidenceSupport {
         snapshot.put("passed", decision.getPassed());
         snapshot.put("message", decision.getMessage());
         snapshot.put("tasks", taskFacts);
+		if (decision.getApplicableStages() != null) {
+			snapshot.put("applicableStages", decision.getApplicableStages());
+		}
         String snapshotJson = JSONUtil.toJsonStr(snapshot);
         if (snapshotJson.getBytes(StandardCharsets.UTF_8).length > MAX_EVIDENCE_BYTES) {
             throw new CheckedException("单次报工质量证据超过1MB，请拆分报工后重试");

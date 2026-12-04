@@ -39,4 +39,9 @@ public interface MdmPhysicalTransformStandardService extends IService<MdmPhysica
      * 已认证内部精确版本解析，只交付真实已发布原内容。
      */
     MdmPhysicalTransformStandardDTO.Frozen resolveReleased(MdmPhysicalTransformStandardDTO.ResolveQuery query);
+
+    /**
+     * 读取与模板精确节点及转换规则一致的正式版本。保留已保存 ID 的原摘要以便历史核对。
+     */
+    MdmPhysicalTransformStandardDTO.TemplateOptions templateOptions(MdmPhysicalTransformStandardDTO.TemplateOptionsQuery query);
 }

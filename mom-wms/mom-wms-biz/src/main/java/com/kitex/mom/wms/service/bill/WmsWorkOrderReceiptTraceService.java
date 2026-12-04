@@ -1,6 +1,8 @@
 package com.kitex.mom.wms.service.bill;
 
 import com.kitex.common.core.exception.CheckedException;
+import com.kitex.mom.mes.dto.MesReceiptReversalBasis;
+import com.kitex.mom.wms.dto.WmsWorkOrderReceiptAttainment;
 import com.kitex.mom.wms.dto.WmsWorkOrderReceiptTrace;
 import com.kitex.mom.wms.dto.WmsWorkOrderReceiptTrace.BarcodeReceipt;
 import com.kitex.mom.wms.dto.WmsWorkOrderReceiptTrace.Bill;
@@ -16,11 +18,15 @@ import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Types;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 /** 从 WMS 原通知、入库单、库存流水及已执行红冲单复核生产工单实收，一次查询共用只读快照。 */
 @Service
@@ -28,6 +34,13 @@ import java.util.Objects;
 public class WmsWorkOrderReceiptTraceService {
 
 	private static final int PAGE_SIZE = 20;
+	private static final int MAX_ATTAINMENT_ORIGINS = 200;
+	private static final String ATTAINMENT_GAP = "当前范围内的成品收货依据未能完整核对";
+	private static final String NOTICE_COLUMNS = """
+			SELECT n.id,n.state,n.warehouse_code,n.source_request_id,
+			       COALESCE(n.mes_request_fingerprint,n.source_request_fingerprint) AS receipt_fingerprint,
+			       n.notice_in_num,n.all_in_num,n.all_not_in_num,n.finished_goods_reversed_num
+			""";
 	private static final String NOTICES = """
 			 FROM mom_wms.wms_in_notice n
 			 WHERE n.tenant_id=:tenant AND n.factory_code=:factory AND n.del_flag='0'
@@ -39,10 +52,41 @@ public class WmsWorkOrderReceiptTraceService {
 			 WHERE b.tenant_id=:tenant AND b.factory_code=:factory AND b.del_flag='0'
 			   AND b.warehouse_code=:warehouse AND b.bill_type='product' AND b.notice_id=:notice
 			""";
+	private static final String TRANSFORM_RECEIPT = "mom_wms.wms_physical_transform_receipt";
+	private static final String TRANSFORM_SPLIT_RECEIPT = "mom_wms.wms_transform_split_receipt_531";
+	private static final List<String> TRANSFORM_SOURCES = List.of("mom_mes.mes_physical_transform_handover",
+			"mom_mes.mes_task", "mom_mes.mes_warehouse_live_stock", "mom_mes.mes_produce_task", "mom_mes.mes_task_report");
+	private static final String TRANSFORM_RECEIPT_SCOPE = """
+			JOIN mom_mes.mes_physical_transform_handover h
+			  ON (h.id,h.tenant_id,h.factory_code,h.stock_id)=(s.hold_id,s.tenant_id,s.factory_code,s.stock_id)
+			JOIN mom_mes.mes_task t
+			  ON (t.id,t.tenant_id,t.factory_code)=(:task,s.tenant_id,s.factory_code)
+			WHERE s.tenant_id=:tenant AND s.factory_code=:factory
+			  AND (
+			    EXISTS (
+			      SELECT 1 FROM mom_mes.mes_warehouse_live_stock l
+			      JOIN mom_mes.mes_produce_task p
+			        ON (p.tenant_id,p.factory_code,p.code,p.task_code)=(l.tenant_id,l.factory_code,l.produce_task_code,t.code)
+			      WHERE (l.id,l.tenant_id,l.factory_code)=(h.stock_id,s.tenant_id,s.factory_code)
+			    )
+			    OR EXISTS (
+			      SELECT 1 FROM mom_mes.mes_task_report r
+			      WHERE (r.tenant_id,r.factory_code,r.task_code)=(t.tenant_id,t.factory_code,t.code)
+			        AND EXISTS (
+			          SELECT 1
+			          FROM jsonb_array_elements(CASE WHEN jsonb_typeof(h.origin->'shares')='array'
+			               THEN h.origin->'shares' ELSE '[]'::jsonb END) share
+			          WHERE share->>'sourceReportId'=r.id::text
+			        )
+			    )
+			  )
+			""";
 
 	private final NamedParameterJdbcTemplate db;
 	private final WmsInBillAccess access;
 	private final WmsFinishedGoodsWritebackReader writebacks;
+	private final WmsOutsourceReceiptAttainmentReader outsourceReceipts;
+	private final WmsTransformReceiptAttainmentReader transformReceipts;
 
 	/**
 	 * 以实际工单主键查一张可见通知。分批、多仓独立列账，合批实收只属于原工单。
@@ -59,6 +103,129 @@ public class WmsWorkOrderReceiptTraceService {
 	public WmsWorkOrderReceiptTrace read(Long taskId, String expectedFactory, int noticePage,
 			int movementPage, Long expectedNoticeId, Long noticeId) {
 		return read(access.receiptReadScope(), taskId, expectedFactory, noticePage, movementPage, expectedNoticeId, noticeId, null, null);
+	}
+
+	/**
+	 * 在一次只读快照内核对原工单的标准成品通知、委外末序及转换实收。授权或证据不全时保留待核。
+	 * @param taskId 原 MES 工单主键
+	 * @param expectedFactory 发起追溯的正式发布单所在工厂，必须与实际授权工厂一致
+	 * @return 已授权的原收货及红冲，整组缺少授权或凭证时返回通用缺口
+	 */
+	@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+	public WmsWorkOrderReceiptAttainment attainment(Long taskId, String expectedFactory) {
+		var scope = access.receiptReadScope();
+		if (!Objects.equals(scope.factory(), expectedFactory) || taskId == null || taskId <= 0) {
+			throw new CheckedException("请从当前工厂的原工单重新打开成品入库达成");
+		}
+		var params = new MapSqlParameterSource("tenant", scope.tenant()).addValue("factory", scope.factory())
+				.addValue("task", taskId).addValue("limit", MAX_ATTAINMENT_ORIGINS + 1);
+		String observedAt = Objects.requireNonNull(db.queryForObject("SELECT transaction_timestamp()",
+				params, OffsetDateTime.class)).toInstant().toString();
+		var originals = db.query(NOTICE_COLUMNS + """
+				, n.mes_void_actor IS NOT NULL AND n.mes_void_time IS NOT NULL AS recorded_void
+				""" + NOTICES + " ORDER BY n.id LIMIT :limit", params,
+				(row, index) -> new AttainmentOrigin(original(row, index), row.getBoolean("recorded_void")));
+		if (originals.size() > MAX_ATTAINMENT_ORIGINS) {
+			return new WmsWorkOrderReceiptAttainment(scope.tenant().toString(), scope.factory(), taskId.toString(),
+					observedAt, List.of(), ATTAINMENT_GAP);
+		}
+		var actualWarehouses = originals.stream().map(entry -> entry.notice().warehouse()).filter(Objects::nonNull)
+				.distinct().toList();
+		var readable = access.readableProductWarehouses(scope, actualWarehouses);
+		var notices = new ArrayList<WmsWorkOrderReceiptAttainment.Notice>();
+		var outsourced = outsourceReceipts.read(scope, taskId, MAX_ATTAINMENT_ORIGINS - originals.size());
+		var transformed = transformReceipts.read(scope, taskId,
+				MAX_ATTAINMENT_ORIGINS - originals.size() - outsourced.receipts().size());
+		boolean transformationsComplete = transformed.available() ? transformed.complete() : !transformReceiptGap(params);
+		boolean complete = outsourced.complete() && transformationsComplete;
+		for (var entry : originals) {
+			var notice = entry.notice();
+			if (notice.warehouse() == null || !readable.contains(notice.warehouse())) {
+				complete = false;
+				continue;
+			}
+			params.addValue("notice", notice.id()).addValue("warehouse", notice.warehouse());
+			var postingScope = readablePostingWarehouses(scope, params, notice.warehouse());
+			var product = readProduct(params);
+			WmsPosting posting;
+			if (!postingScope.complete()) {
+				// 不通过单张通知的反向数量透露其他仓库的实物事实。
+				posting = WmsPosting.unverified(ATTAINMENT_GAP);
+			} else if (!entry.hasKnownState()) {
+				posting = WmsPosting.unverified("原通知状态或未收货作废凭证待核");
+			} else {
+				posting = readPosting(params, notice, product, postingScope, null, null, false);
+			}
+			complete &= posting.gap() == null;
+			notices.add(new WmsWorkOrderReceiptAttainment.Notice(notice.id().toString(), notice.request(),
+					product.material(), product.unit(), decimal(notice.requested()), decimal(posting.received()),
+					decimal(posting.reversed()), decimal(posting.net()), posting.gap(), reversalBasis(params, posting)));
+		}
+		return new WmsWorkOrderReceiptAttainment(scope.tenant().toString(), scope.factory(), taskId.toString(),
+				observedAt, List.copyOf(notices), complete ? null : ATTAINMENT_GAP, outsourced.receipts(), transformed.receipts());
+	}
+
+	/** 已核实的反向流水与出件在同一仓库快照关联。投递状态滞后时仍使用已冻结的原事件。 */
+	private String reversalBasis(MapSqlParameterSource params, WmsPosting posting) {
+		BigDecimal reversed = posting.reversed();
+		if (reversed == null || reversed.signum() <= 0) {
+			return null;
+		}
+		params.addValue("eventLimit", MesReceiptReversalBasis.MAX_EVENTS + 1);
+		var events = db.query("""
+				SELECT c.id, o.event_id, o.fingerprint, c.total_quantity
+				FROM mom_wms.wms_finished_goods_receipt_correction c
+				LEFT JOIN mom_wms.wms_finished_goods_receipt_reverse_outbox o ON o.correction_id=c.id
+				  AND o.tenant_id=c.tenant_id AND o.factory_code=c.factory_code AND o.notice_id=c.notice_id
+				  AND o.source_mes_inbound_request_id=c.source_mes_inbound_request_id AND o.del_flag='0'
+				WHERE c.tenant_id=:tenant AND c.factory_code=:factory AND c.notice_id=:notice
+				  AND c.source_mes_inbound_request_id=:request AND c.source_request_fingerprint=:fingerprint
+				  AND c.status='EXECUTED' AND c.executed_time IS NOT NULL AND c.del_flag='0'
+				LIMIT :eventLimit
+				""", params, (row, index) -> new MesReceiptReversalBasis.Event(row.getObject("id", Long.class),
+				row.getString("event_id"), row.getString("fingerprint"), row.getBigDecimal("total_quantity")));
+		return MesReceiptReversalBasis.fingerprint(events, reversed);
+	}
+
+	/**
+	 * 实物转换可能包含多个工单的投入。匹配原工单时保留待核，直到能按实际过账原件归属各来源。
+	 */
+	private boolean transformReceiptGap(MapSqlParameterSource params) {
+		var relations = new ArrayList<>(List.of(TRANSFORM_RECEIPT, TRANSFORM_SPLIT_RECEIPT));
+		relations.addAll(TRANSFORM_SOURCES);
+		var ledgers = db.query("""
+				SELECT relation,
+				       CASE WHEN ledger IS NULL THEN 'ABSENT'
+				            WHEN pg_catalog.has_schema_privilege(split_part(relation, '.', 1), 'USAGE')
+				             AND pg_catalog.has_table_privilege(ledger, 'SELECT') THEN 'READY'
+				            ELSE 'RESTRICTED' END AS access_state
+				FROM unnest(ARRAY[:relations]::text[]) AS names(relation)
+				CROSS JOIN LATERAL (SELECT pg_catalog.to_regclass(relation) AS ledger) catalog
+				""", new MapSqlParameterSource("relations", relations),
+				(row, index) -> Map.entry(row.getString("relation"), row.getString("access_state")))
+				.stream().collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+		for (String relation : List.of(TRANSFORM_RECEIPT, TRANSFORM_SPLIT_RECEIPT)) {
+			if (transformReceiptGap(params, ledgers, relation)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** 只有本节已安装的事实源才参与。缺读取权时保留待核，SQL 表名仅取固定目录。 */
+	private boolean transformReceiptGap(MapSqlParameterSource params, Map<String, String> ledgers, String relation) {
+		String access = ledgers.get(relation);
+		if ("ABSENT".equals(access)) {
+			return false;
+		}
+		if (!"READY".equals(access)) {
+			return true;
+		}
+		if (TRANSFORM_SOURCES.stream().anyMatch(source -> !"READY".equals(ledgers.get(source)))) {
+			return true;
+		}
+		return Boolean.TRUE.equals(db.queryForObject(
+				"SELECT EXISTS (SELECT 1 FROM " + relation + " s " + TRANSFORM_RECEIPT_SCOPE + ")", params, Boolean.class));
 	}
 
 	/**
@@ -133,27 +300,15 @@ public class WmsWorkOrderReceiptTraceService {
 		if (noticePage > count) {
 			throw new CheckedException("可查看的通知已变化，请刷新工单收货记录");
 		}
-		var notice = db.queryForObject("""
-				SELECT n.id,n.state,n.warehouse_code,n.source_request_id,
-				       COALESCE(n.mes_request_fingerprint,n.source_request_fingerprint) AS receipt_fingerprint,
-				       n.notice_in_num,n.all_in_num,n.all_not_in_num,n.finished_goods_reversed_num
-				""" + visible + " ORDER BY n.id LIMIT 1 OFFSET :offset", params,
-				(row, index) -> new Original(row.getLong("id"), row.getString("state"), row.getString("warehouse_code"),
-						WmsReceiptReportSources.requestId(row.getString("source_request_id")), row.getString("receipt_fingerprint"),
-						row.getBigDecimal("notice_in_num"), row.getBigDecimal("all_in_num"),
-						row.getBigDecimal("all_not_in_num"), row.getBigDecimal("finished_goods_reversed_num")));
+		var notice = db.queryForObject(NOTICE_COLUMNS + visible + " ORDER BY n.id LIMIT 1 OFFSET :offset", params, this::original);
 		if (expectedNoticeId != null && !expectedNoticeId.equals(notice.id())) {
 			throw new CheckedException("原通知已变化，请从第一页重新核对");
 		}
 		params.addValue("notice", notice.id()).addValue("warehouse", notice.warehouse());
-		params.addValue("flowWarehouses", readablePostingWarehouses(scope, params, notice.warehouse()));
 		Product product = readProduct(params);
-		params.addValue("validOrigin", notice.identifiable(), Types.BOOLEAN)
-				.addValue("request", notice.request(), Types.VARCHAR).addValue("fingerprint", notice.fingerprint(), Types.VARCHAR)
-				.addValue("material", product.material(), Types.VARCHAR).addValue("unit", product.unit(), Types.VARCHAR);
-		var bills = readBillLedger(params);
-		params.addValue("container", containerCode, Types.VARCHAR).addValue("barcode", barcode, Types.VARCHAR);
-		var totals = totals(params);
+		var posting = readPosting(params, notice, product, readablePostingWarehouses(scope, params, notice.warehouse()),
+				containerCode, barcode, true);
+		var totals = posting.totals();
 		long offset = (movementPage - 1L) * PAGE_SIZE;
 		if (movementPage > 1 && offset >= totals.count()) {
 			throw new CheckedException("收货流水页已变化，请重新核对原通知");
@@ -161,28 +316,49 @@ public class WmsWorkOrderReceiptTraceService {
 		List<Movement> movements = movements(params, offset);
 		var correctionNumbers = movements.stream().filter(Movement::verified).map(Movement::correctionNo)
 				.filter(Objects::nonNull).distinct().toList();
+		String gap = posting.gap();
+		BigDecimal net = posting.net();
+		var result = new Notice(notice.id().toString(), notice.warehouse(), notice.request(), notice.state(),
+				product.material(), product.unit(), decimal(notice.requested()), decimal(posting.received()),
+				gap == null ? decimal(notice.requested().subtract(totals.received())) : null,
+				decimal(posting.reversed()),
+				decimal(net), gap, readReportSources(params, notice, product, net), decimal(notice.registered()),
+				gap == null ? decimal(posting.bills().awaitingPosting()) : null, gap == null ? decimal(notice.unregistered()) : null);
+		return new WmsWorkOrderReceiptTrace(scope.tenant().toString(), scope.factory(), taskId.toString(), count,
+				result, posting.bills().entries(), totals.count(), movements, writebacks.read(scope.tenant(), scope.factory(),
+					notice.warehouse(), taskId, notice.id(), correctionNumbers), totals.containerReceipt(containerCode, gap),
+				totals.barcodeReceipt(barcode, gap));
+	}
+
+	private Original original(ResultSet row, int index) throws SQLException {
+		return new Original(row.getLong("id"), row.getString("state"), row.getString("warehouse_code"),
+				WmsReceiptReportSources.requestId(row.getString("source_request_id")), row.getString("receipt_fingerprint"),
+				row.getBigDecimal("notice_in_num"), row.getBigDecimal("all_in_num"), row.getBigDecimal("all_not_in_num"),
+				row.getBigDecimal("finished_goods_reversed_num"));
+	}
+
+	/** 单张原通知与工单达成共用同一实收、红冲、未过账与原证据核对。 */
+	private WmsPosting readPosting(MapSqlParameterSource params, Original notice, Product product,
+			PostingWarehouses warehouseScope, String containerCode, String barcode, boolean includeBills) {
+		params.addValue("flowWarehouses", warehouseScope.readable())
+				.addValue("validOrigin", notice.identifiable(), Types.BOOLEAN)
+				.addValue("request", notice.request(), Types.VARCHAR).addValue("fingerprint", notice.fingerprint(), Types.VARCHAR)
+				.addValue("material", product.material(), Types.VARCHAR).addValue("unit", product.unit(), Types.VARCHAR)
+				.addValue("container", containerCode, Types.VARCHAR).addValue("barcode", barcode, Types.VARCHAR);
+		var bills = readBillLedger(params, includeBills);
+		var totals = totals(params);
 		String gap = discrepancy(notice, product, totals, bills);
 		if (gap == null && hasMissingPosting(params)) {
 			gap = "已审核入库单或已执行红冲单缺少对应的实物流水";
 		}
-		BigDecimal net = gap == null ? totals.received().subtract(totals.reversed()) : null;
-		var result = new Notice(notice.id().toString(), notice.warehouse(), notice.request(), notice.state(),
-				product.material(), product.unit(), decimal(notice.requested()), gap == null ? decimal(totals.received()) : null,
-				gap == null ? decimal(notice.requested().subtract(totals.received())) : null,
-				gap == null ? decimal(totals.reversed()) : null,
-				decimal(net), gap, readReportSources(params, notice, product, net), decimal(notice.registered()),
-				gap == null ? decimal(bills.awaitingPosting()) : null, gap == null ? decimal(notice.unregistered()) : null);
-		return new WmsWorkOrderReceiptTrace(scope.tenant().toString(), scope.factory(), taskId.toString(), count,
-				result, bills.entries(), totals.count(), movements, writebacks.read(scope.tenant(), scope.factory(),
-					notice.warehouse(), taskId, notice.id(), correctionNumbers), totals.containerReceipt(containerCode, gap),
-				totals.barcodeReceipt(barcode, gap));
+		return new WmsPosting(bills, totals, gap);
 	}
 
 	/**
 	 * 建单即登记数量，Web 草稿、待审核单和 PDA 处理中单都尚未过账。
 	 * 按入库明细逐行核物料、单位及原通知归属；明细空缺或未知状态不能按零登记解释。
 	 */
-	private BillLedger readBillLedger(MapSqlParameterSource params) {
+	private BillLedger readBillLedger(MapSqlParameterSource params, boolean includeBills) {
 		return db.query("""
 				SELECT b.id,b.bill_no,b.state,
 				       CASE WHEN count(d.id)>0 AND bool_and(coalesce(
@@ -206,7 +382,9 @@ public class WmsWorkOrderReceiptTraceService {
 			while (rows.next()) {
 				String state = rows.getString("state");
 				BigDecimal quantity = rows.getBigDecimal("quantity");
-				entries.add(new Bill(rows.getString("id"), rows.getString("bill_no"), state, decimal(quantity)));
+				if (includeBills) {
+					entries.add(new Bill(rows.getString("id"), rows.getString("bill_no"), state, decimal(quantity)));
+				}
 				if (state == null || quantity == null) {
 					complete = false;
 					continue;
@@ -222,7 +400,7 @@ public class WmsWorkOrderReceiptTraceService {
 	}
 
 	/** 原仓已按通知授权。红冲可能在移库后的仓库执行，另按冻结明细取得目标仓并逐仓核验查看权。 */
-	private List<String> readablePostingWarehouses(WmsInBillAccess.Scope scope, MapSqlParameterSource params,
+	private PostingWarehouses readablePostingWarehouses(WmsInBillAccess.Scope scope, MapSqlParameterSource params,
 			String origin) {
 		var destinations = db.queryForList("""
 				SELECT DISTINCT d.warehouse_code
@@ -233,11 +411,11 @@ public class WmsWorkOrderReceiptTraceService {
 				  AND c.status='EXECUTED' AND c.del_flag='0' AND d.warehouse_code<>:warehouse
 				""", params, String.class);
 		if (destinations.isEmpty()) {
-			return List.of(origin);
+			return new PostingWarehouses(List.of(origin), true);
 		}
 		var visible = new ArrayList<>(access.readableProductWarehouses(scope, destinations));
 		visible.add(origin);
-		return visible;
+		return new PostingWarehouses(visible, visible.size() == destinations.size() + 1);
 	}
 
 	/** 流水只读当前页，关联红冲案件在具备纠错查看权限时提供单号。 */
@@ -437,6 +615,40 @@ public class WmsWorkOrderReceiptTraceService {
 			BigDecimal requested, BigDecimal registered, BigDecimal unregistered, BigDecimal reversed) {
 		boolean identifiable() {
 			return request != null && fingerprint != null && fingerprint.matches("[a-fA-F0-9]{64}");
+		}
+	}
+
+	/** 原通知状态只在汇总入口判定；旧作废必须已有实际仓库作废凭证。 */
+	private record AttainmentOrigin(Original notice, boolean recordedVoid) {
+		boolean hasKnownState() {
+			return switch (Objects.requireNonNullElse(notice.state(), "")) {
+				case "0", "1", "2" -> true;
+				case "3" -> recordedVoid;
+				default -> false;
+			};
+		}
+	}
+
+	/** 实物流所在的实际仓范围，含已转仓后发生的红冲。 */
+	private record PostingWarehouses(List<String> readable, boolean complete) {
+	}
+
+	/** 通知过账量沿同一核账结果返回；仓库范围或原件有缺口时数量为空。 */
+	private record WmsPosting(BillLedger bills, Totals totals, String gap) {
+		static WmsPosting unverified(String gap) {
+			return new WmsPosting(null, null, gap);
+		}
+
+		BigDecimal received() {
+			return gap == null ? totals.received() : null;
+		}
+
+		BigDecimal reversed() {
+			return gap == null ? totals.reversed() : null;
+		}
+
+		BigDecimal net() {
+			return gap == null ? totals.received().subtract(totals.reversed()) : null;
 		}
 	}
 

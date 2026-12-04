@@ -10,6 +10,8 @@ import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.core.util.R;
 import com.kitex.mom.mdm.dto.MdmRouteEngineeringDTO;
 import com.kitex.mom.mdm.dto.MdmProcedureLaborStandardDTO;
+import com.kitex.mom.mdm.dto.MdmProcedureLaborQuotaDTO;
+import com.kitex.mom.mdm.support.MdmProcedureLaborQuota;
 import com.kitex.mom.mdm.support.MdmProcedureLaborStandardCodec;
 import com.kitex.mom.mdm.feign.RemoteMdmRouteEngineeringService;
 import com.kitex.mom.mes.dto.MesTaskReceiveDTO;
@@ -157,7 +159,8 @@ public class MesEngineeringPackageService {
         }
     }
 
-    private FrozenEngineering resolve(Long releaseId, String contentHash, String productCode, String factoryCode) {
+    /** 核实同厂当前仍可采用的正式生产发布版本，供工单与装配模板共用。 */
+    FrozenEngineering resolve(Long releaseId, String contentHash, String productCode, String factoryCode) {
         require(releaseId != null && releaseId > 0 && contentHash != null
                         && contentHash.matches("[0-9a-f]{64}") && text(productCode) && text(factoryCode),
                 "MES接收必须提供完整的工程版本对、产品和工厂");
@@ -206,8 +209,10 @@ public class MesEngineeringPackageService {
             JsonNode sopManifest = root.path("sopManifest");
             require(parameterCatalog.isObject() && sopManifest.isObject(),
                     "MDM工程包缺少精确参数目录或正式SOP清单");
-            return new FrozenEngineering(source, executionRouteSnapshot(procedures, frozenNodes, source.getTenantId(), factoryCode), bomChildren.toString(),
-                    parameterCatalog.toString(), sopManifest.toString());
+            Map<String, MdmProcedureLaborQuotaDTO> laborQuotas = new LinkedHashMap<>();
+            String routeSnapshot = executionRouteSnapshot(procedures, frozenNodes, source.getTenantId(), factoryCode, laborQuotas);
+            return new FrozenEngineering(source, routeSnapshot, bomChildren.toString(), parameterCatalog.toString(),
+                    sopManifest.toString(), Map.copyOf(laborQuotas));
         } catch (CheckedException ex) {
             throw ex;
         } catch (Exception ex) {
@@ -219,7 +224,8 @@ public class MesEngineeringPackageService {
      * 将联合包中的节点图和同版节点来源合成MES执行快照。
      * 图清单保存稳定节点关系；nodes清单保存同版工作中心、投料和旧附件，二者必须一一对应。
      */
-    private String executionRouteSnapshot(JsonNode procedures, JsonNode frozenNodes, String tenant, String factory) {
+    private String executionRouteSnapshot(JsonNode procedures, JsonNode frozenNodes, String tenant, String factory,
+                                          Map<String, MdmProcedureLaborQuotaDTO> laborQuotas) {
         Map<String, JsonNode> byNode = new LinkedHashMap<>();
         for (JsonNode frozen : frozenNodes) {
             String nodeCode = frozen.path("routeNodeCode").asText();
@@ -246,18 +252,25 @@ public class MesEngineeringPackageService {
                             || "0".equals(inspection.textValue()) || "1".equals(inspection.textValue()),
                     "工程节点工序质检配置无效，禁止下达");
             // 只接受同版nodes权威来源；历史缺失保持缺失，不从当前工序补齐。
-            execution.remove("laborStandard");
+            execution.remove(List.of("laborStandard", "laborQuota"));
+            MdmProcedureLaborQuotaDTO quota = MdmProcedureLaborQuota.read(frozen);
+            JsonNode laborSource = null;
             if (frozen.has("laborStandard")) {
                 require(frozen.path("laborStandard").isObject(), "工程节点标准工时来源格式损坏");
                 try {
                     var labor = JSON.treeToValue(frozen.path("laborStandard"), MdmProcedureLaborStandardDTO.class);
-                    MdmProcedureLaborStandardCodec.read(labor, tenant, factory, execution.path("processCode").asText());
+                    laborSource = MdmProcedureLaborStandardCodec.read(labor, tenant, factory, execution.path("processCode").asText());
                 } catch (CheckedException failure) {
                     throw failure;
                 } catch (Exception failure) {
                     throw new CheckedException("工程节点标准工时来源无法完整解析", failure);
                 }
                 execution.set("laborStandard", frozen.path("laborStandard").deepCopy());
+            }
+            // 定额只进入只读投影，执行路线快照仍沿用原协议和字节结构。
+            if (quota != null) {
+                MdmProcedureLaborQuota.validate(quota, laborSource);
+                laborQuotas.put(nodeCode, quota);
             }
             execution.set("mdmProcessProcedureWorkList", frozen.path("works").deepCopy());
             execution.set("mdmProcessProcedureMatList", frozen.path("materials").deepCopy());
@@ -377,6 +390,14 @@ public class MesEngineeringPackageService {
                                     String routeSnapshot,
                                     String bomSnapshot,
                                     String parameterCatalogSnapshot,
-                                    String sopManifestSnapshot) {
+                                    String sopManifestSnapshot,
+                                    /** 同一发布原包中的标准人次及折算规则，按实际稳定节点索引。 */
+                                    Map<String, MdmProcedureLaborQuotaDTO> laborQuotas) {
+
+        /** 构造已有的纯执行快照，适用于无人工定额附带证据的调用。 */
+        public FrozenEngineering(MdmRouteEngineeringDTO.ProductionPackage source, String routeSnapshot, String bomSnapshot,
+                                 String parameterCatalogSnapshot, String sopManifestSnapshot) {
+            this(source, routeSnapshot, bomSnapshot, parameterCatalogSnapshot, sopManifestSnapshot, Map.of());
+        }
     }
 }

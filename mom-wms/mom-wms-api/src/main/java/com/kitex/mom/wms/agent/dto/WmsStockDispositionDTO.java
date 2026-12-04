@@ -47,6 +47,7 @@ public final class WmsStockDispositionDTO {
         private String factoryCode;
         private String stockId;
         private LocalDateTime observedAt;
+
         private String factFingerprint;
         private String metricDefinition;
         private Stock stock;
@@ -55,6 +56,11 @@ public final class WmsStockDispositionDTO {
         private List<String> limitations = new ArrayList<>();
         private List<String> dataGaps = new ArrayList<>();
         private List<String> evidenceRefs = new ArrayList<>();
+
+        /** 对账使用完整的采样时刻，通用时间字段仍按当前部署的展示精度序列化。 */
+        public String getObservedAtExact() {
+            return observedAt == null ? null : observedAt.toString();
+        }
     }
 
     @Data

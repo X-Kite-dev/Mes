@@ -320,15 +320,8 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 			return row;
 		}
 		var lines = stockLines(selected);
-		// 新申请已核原入库余额，复核时原库存证据仍须相等。升级前的待复核申请在扣库前补核一次。
-		var submitted = operationMapper.selectOne(new LambdaQueryWrapper<WmsFinishedGoodsReceiptCorrectionOperationEntity>()
-				.eq(WmsFinishedGoodsReceiptCorrectionOperationEntity::getCorrectionId, row.getId())
-				.eq(WmsFinishedGoodsReceiptCorrectionOperationEntity::getCommandId, row.getRequestId())
-				.eq(WmsFinishedGoodsReceiptCorrectionOperationEntity::getOperationType, "SUBMIT"));
-		if (submitted == null || !JSONUtil.isTypeJSONObject(submitted.getContent())
-				|| !Integer.valueOf(4).equals(JSONUtil.parseObj(submitted.getContent()).getInt("mesSourceCheck"))) {
-			checkReportSources(current, row.getTotalQuantity(), lines);
-		}
+		// 申请时的核对不占用 MES 余额或锁定后续入库。批准须在消费质量授权及扣库前再核一次。
+		checkReportSources(current, row.getTotalQuantity(), lines);
 		consumeQualityAuthorization(current, row.getQmsDecisionReversalId(),
 				row.getQmsDecisionAuthorizationCode(), row.getRequestId());
 		Map<Long, WmsInBillEntity> bills = current.bills().stream()
@@ -1030,27 +1023,29 @@ public class WmsFinishedGoodsReceiptCorrectionServiceImpl
 				.toList();
 	}
 
-	/** 提交前只读核实原申请的 MES 报工来源，错误条码和缺证在消费质量授权、扣库之前反馈。 */
+	/**
+	 * 按原 MES 入库回执核实本次实物和前序累计红冲。整笔无条码退回也须核原报工及适用的计划份额。
+	 * 检查只读，不跨服务预占余额。MES 收件仍沿原事件重核，暂时读不到时保留原号重查。
+	 */
 	private void checkReportSources(Proof proof, BigDecimal quantity, List<StockLine> lines) {
-		BigDecimal previous = zero(proof.notice().getFinishedGoodsReversedNum());
-		// 无条码且清退原通知的全部剩余量时，所有来源都必须退清，无需为这类申请增加在线依赖。
-		if (proof.noticeQuantity().subtract(previous).compareTo(quantity) == 0
-				&& lines.stream().allMatch(line -> line.getBarcode() == null)) {
-			return;
-		}
 		var check = new MesFinishedGoodsReceiptReverseEvent.SourceCheck()
 				.setRequestId(proof.sourceMesRequestId())
 				.setFingerprint(proof.notice().getMesRequestFingerprint())
 				.setFactoryCode(proof.notice().getFactoryCode())
-				.setPreviousQuantity(previous)
+				.setPreviousQuantity(zero(proof.notice().getFinishedGoodsReversedNum()))
 				.setQuantity(quantity)
 				.setStockLines(lines);
-		R<Boolean> response = mesReverse.checkSources(check);
-		if (response != null && !response.isOk() && StrUtil.isNotBlank(response.getMsg())) {
-			throw new CheckedException(response.getMsg());
+		R<Boolean> response;
+		try {
+			response = mesReverse.checkSources(check);
+		} catch (RuntimeException unavailable) {
+			throw new CheckedException("暂时无法读取 MES 原入库回执，请保留原号，恢复后重新核对", unavailable);
 		}
-		require(response != null && response.isOk() && Boolean.TRUE.equals(response.getData()),
-				"MES 未确认原报工可红冲的实物，请核对原入库申请后重试");
+		require(response != null, "暂时无法读取 MES 原入库回执，请保留原号，恢复后重新核对");
+		if (!response.isOk() || !Boolean.TRUE.equals(response.getData())) {
+			throw new CheckedException(StrUtil.blankToDefault(response.getMsg(),
+					"MES 未确认原入库的可红冲来源，请核对原入库申请后按原号重试"));
+		}
 	}
 
 	private String reversalMode(Proof proof, List<SelectedStock> selected, BigDecimal selectedQuantity) {

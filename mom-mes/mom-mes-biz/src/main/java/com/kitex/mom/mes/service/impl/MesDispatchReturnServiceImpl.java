@@ -829,6 +829,10 @@ public class MesDispatchReturnServiceImpl
 			long segmentCount, List<MesToolingExecutionEntity> toolings,
 			long activeChangeoverCount, boolean targetOnly) {
 		List<String> blockers = new ArrayList<>();
+		// 班次修正也复用本证据。批返工要连同已占用的原判退实物办理，不能先丢弃独立派工。
+		if (MesBatchReworkPlanAuthority.owns(task)) {
+			blockers.add("批返工派工已关联原判退实物，暂不能办理普通退派或班次修正");
+		}
 		if (!Set.of("UN_RECEIVE", "RECEIVE").contains(Objects.toString(arrange.getStatus(), ""))) {
 			blockers.add("只有未接收或已接收且未开工的派工可以申请退派，当前状态=" + arrange.getStatus());
 		}

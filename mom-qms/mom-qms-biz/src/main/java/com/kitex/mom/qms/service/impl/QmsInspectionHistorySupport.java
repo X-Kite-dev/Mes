@@ -38,7 +38,8 @@ public class QmsInspectionHistorySupport {
         return factory;
     }
 
-    String requireRead() {
+    /** 核对实名用户在当前租户、工厂的 MDM 读授权，授权不可核实时拒绝读取。 */
+    public String requireRead() {
         return requireAccess("read");
     }
 

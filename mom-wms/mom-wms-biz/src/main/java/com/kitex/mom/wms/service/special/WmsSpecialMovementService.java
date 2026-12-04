@@ -1,5 +1,6 @@
 package com.kitex.mom.wms.service.special;
 
+import com.kitex.mom.wms.dto.WmsMesOutsourceDTO.Reconciliation;
 import com.kitex.mom.wms.dto.WmsSpecialMovementDTO.*;
 import com.kitex.mom.wms.service.special.WmsSpecialAccess.Scope;
 import lombok.RequiredArgsConstructor;
@@ -23,6 +24,7 @@ public class WmsSpecialMovementService {
 	private final WmsSpecialPolicyService policies;
 	private final WmsSpecialStockPosting posting;
 	private final WmsSpecialMaterialService materials;
+	private final WmsMesOutsourceService outsource;
 	private static final List<String> PERMISSIONS = List.of("view", "add", "review", "execute", "return",
 			"close",
 			"config");
@@ -62,6 +64,54 @@ public class WmsSpecialMovementService {
 		var scope = access.scope(warehouse, false);
 		repository.lockWarehouse(scope);
 		return view(scope, orderId);
+	}
+
+	/**
+	 * 按当前实名工厂和原 MES 工序读取正式委外账，逐仓沿原申请核验已登记凭据。
+	 *
+	 * @param operationId 原 MES 工序任务主键
+	 * @return 关联原单及真实数量，或明确的未安装、未登记、无权状态。核验失败时抛出异常
+	 */
+	@Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
+	public Reconciliation reconcileMesOutsource(String operationId) {
+		long operation = id(operationId);
+		var actor = access.actor();
+		WmsSpecialAccess.requireMesOutsourceUser(actor.userId());
+		if (!access.factoryAllowed(actor, false)) {
+			return new Reconciliation("FORBIDDEN", List.of());
+		}
+		if (!repository.mesOutsourceReady()) {
+			return new Reconciliation("NOT_INSTALLED", List.of());
+		}
+		var warehouses = repository.mesOutsourceLinks(actor.tenant(), actor.factory(), operation).stream()
+				.map(WmsSpecialRepository.MesOutsourceLink::warehouseCode).distinct().toList();
+		if (warehouses.isEmpty()) {
+			return new Reconciliation("NOT_REGISTERED", List.of());
+		}
+		var scopes = new LinkedHashMap<String, Scope>();
+		for (var warehouse : warehouses) {
+			var scope = actor.atWarehouse(warehouse);
+			if (!access.allowed(scope, "view")) {
+				return new Reconciliation("FORBIDDEN", List.of());
+			}
+			scopes.put(warehouse, scope);
+		}
+		// 多仓查询统一按原仓排序上锁，再取跨仓工序锁。新申请使用相同的仓锁到工序锁顺序。
+		scopes.values().forEach(repository::lockWarehouse);
+		repository.lockMesOutsource(actor.tenant(), actor.factory(), operation);
+		var links = repository.mesOutsourceLinks(actor.tenant(), actor.factory(), operation);
+		require(!links.isEmpty(), "MES委外原工序的永久绑定未能回读");
+		var newlyLinkedWarehouses = links.stream().map(WmsSpecialRepository.MesOutsourceLink::warehouseCode)
+				.distinct().filter(warehouse -> !scopes.containsKey(warehouse)).toList();
+		if (newlyLinkedWarehouses.stream().map(actor::atWarehouse).anyMatch(scope -> !access.allowed(scope, "view"))) {
+			return new Reconciliation("FORBIDDEN", List.of());
+		}
+		require(newlyLinkedWarehouses.isEmpty(), "委外工序刚登记了新的仓库申请，请刷新后核对完整原单");
+		var orders = links.stream().map(link -> {
+			var scope = scopes.get(link.warehouseCode());
+			return outsource.reconcileOrder(scope, operation, link, view(scope, link.orderId()));
+		}).toList();
+		return new Reconciliation("FOUND", orders);
 	}
 
 	/**
@@ -123,6 +173,13 @@ public class WmsSpecialMovementService {
 		return receipt;
 	}
 
+	/**
+	 * 按原仓权限办理并登记永久回执。保留的 MES 委外来源仅在首次建单时核验和绑定。
+	 *
+	 * @param command 保留原请求号和原载荷的办理指令
+	 * @param mobile 是否由实际移动端入口调用
+	 * @return 原申请办理回执，重投时返回同一已验证凭据
+	 */
 	@Transactional(rollbackFor = Exception.class, isolation = Isolation.READ_COMMITTED)
 	public Receipt perform(Command command, boolean mobile) {
 		envelope(command);
@@ -156,11 +213,16 @@ public class WmsSpecialMovementService {
 			}
 			var frozen = materials.freeze(scope, command.plan());
 			checkPlan(frozen, rule);
+			var mesSource = outsource.confirmCreate(scope, frozen);
 			after = repository.insertOrder(scope, frozen, rule, policy.version());
 			validateDocument(scope, after);
 			require(after.plan().equals(frozen) && "PENDING".equals(after.state()) &&
 							"1".equals(after.version()),
 					"申请原件保存未确认");
+			if (mesSource != null) {
+				repository.insertMesOutsourceLink(scope, after.id(), mesSource,
+						quantity(frozen.outputs().get(0).quantity()));
+			}
 		} else {
 			require(command.plan() == null, "原申请不得在办理时改写计划");
 			before = actualOrder(scope, command.orderId());
@@ -210,6 +272,7 @@ public class WmsSpecialMovementService {
 						require(operations.stream().filter(r -> !r.flows().isEmpty())
 										.noneMatch(r -> r.operatorCode().equals(scope.operator())),
 								"外协关闭须由实物操作之外的人员核对");
+						outsource.requireClosable(scope, before, previous);
 					}
 					checkClosure(before.plan(), previous, command.closeLines());
 					state = "CLOSED";

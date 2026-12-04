@@ -59,7 +59,7 @@ public class MesPickingMaterialPolicy {
 		if (task == null) {
 			throw new CheckedException("生产工单[" + entity.getTaskCode() + "]不存在");
 		}
-		reworkMaterialPlans.assertReady(task);
+		reworkMaterialPlans.assertMaterialPreparationReady(task);
 		// 主单和每条明细都以已授权工单为归属来源，不能接受客户端的租户或工厂。
 		entity.setFactoryCode(task.getFactoryCode());
 		entity.setTenantId(task.getTenantId());

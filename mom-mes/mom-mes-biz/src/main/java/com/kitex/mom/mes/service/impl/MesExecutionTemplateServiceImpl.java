@@ -11,6 +11,7 @@ import com.kitex.common.core.exception.CheckedException;
 import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.service.MomUser;
 import com.kitex.common.security.util.SecurityUtils;
+import com.kitex.mom.mdm.dto.MdmPhysicalTransformStandardDTO;
 import com.kitex.mom.mes.dto.*;
 import com.kitex.mom.mes.entity.MesExecutionTemplateEntity;
 import com.kitex.mom.mes.entity.MesTaskArrangeEntity;
@@ -20,6 +21,7 @@ import com.kitex.mom.mes.enums.ReportModeEnum;
 import com.kitex.mom.mes.mapper.MesExecutionTemplateMapper;
 import com.kitex.mom.mes.mapper.MesTaskArrangeMapper;
 import com.kitex.mom.mes.service.MesExecutionTemplateService;
+import jakarta.annotation.Resource;
 import com.kitex.mom.mes.service.MesIdentifierBindingGroupService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -54,6 +56,10 @@ public class MesExecutionTemplateServiceImpl
     private final MesIdentifierNodeReadiness nodeReadiness;
     private final MesPhysicalTransformPolicyValidator physicalTransformPolicyValidator;
     private final MesPhysicalTransformEngineeringFreezeService physicalTransformEngineering;
+
+    /** 专用装配工程边界；普通模板仍沿既有构造和处理链。 */
+    @Resource
+    private MesAssemblySlotEngineering assemblySlotEngineering;
 
     @Override
     public IPage<MesExecutionTemplateEntity> queryPage(Page<MesExecutionTemplateEntity> page,
@@ -174,6 +180,11 @@ public class MesExecutionTemplateServiceImpl
     @Override
     @Transactional(rollbackFor = Exception.class)
     public MesExecutionTemplateEntity saveDraft(MesExecutionTemplateEntity input) {
+        return saveDraft(input, false);
+    }
+
+    /** 复制是新草稿。原版本不可再引用时可复制其余配置，由编辑人重新选择工程。 */
+    private MesExecutionTemplateEntity saveDraft(MesExecutionTemplateEntity input, boolean copying) {
         String factoryCode = factoryAccess.require("write");
         normalizeAndValidate(input);
         baseMapper.lockTemplate(factoryCode, input.getTemplateCode());
@@ -196,6 +207,13 @@ public class MesExecutionTemplateServiceImpl
         if (existing != null && !existing.getTemplateCode().equals(input.getTemplateCode())) {
             throw new CheckedException("模板编码不可修改，请另建模板");
         }
+        if (existing != null) {
+            requireRevision(existing, input.getRevisionNo());
+        }
+        validatePhysicalDraftSelection(input, existing, factoryCode, copying);
+        if (input.getAssemblySlotPolicy() != null) {
+            assemblySlotEngineering.verify(input, factoryCode, false);
+        }
         if (existing == null) {
             Integer maxVersion = list(new LambdaQueryWrapper<MesExecutionTemplateEntity>()
                     .eq(MesExecutionTemplateEntity::getTenantId, TenantContextHolder.getTenantId())
@@ -207,7 +225,6 @@ public class MesExecutionTemplateServiceImpl
             input.setRevisionNo(1L);
             input.setStatus(DRAFT);
         } else {
-            requireRevision(existing, input.getRevisionNo());
             input.setRevisionNo(nextRevision(existing));
             input.setVersionNo(existing.getVersionNo());
             input.setStatus(DRAFT);
@@ -221,6 +238,59 @@ public class MesExecutionTemplateServiceImpl
             throw new CheckedException("生产执行模板草稿保存失败，请重新读取核对");
         }
         return getById(input.getId());
+    }
+
+    /**
+     * 新引用或改绑时按当前组织核精确发布版本。原身份、原范围和原规则未动时保留历史引用。
+     *
+     * @param desired 本次规范化后的草稿
+     * @param existing 已锁定的上一修订，新建或复制为空
+     * @param factoryCode 本次已验证写权限的实际工厂
+     * @param copying 复制时允许原版本失配后仅保留其余配置
+     */
+    private void validatePhysicalDraftSelection(
+            MesExecutionTemplateEntity desired, MesExecutionTemplateEntity existing, String factoryCode, boolean copying) {
+        Long selectedId = desired.getPhysicalTransformStandardId();
+        if (selectedId == null) {
+            return;
+        }
+        if (existing != null
+                && selectedId.equals(existing.getPhysicalTransformStandardId())
+                && Objects.equals(desired.getMaterialCode(), existing.getMaterialCode())
+                && Objects.equals(desired.getProcessRouteCode(), existing.getProcessRouteCode())
+                && Objects.equals(desired.getRouteNodeCode(), existing.getRouteNodeCode())
+                && Objects.equals(desired.getRouteCode(), existing.getRouteCode())
+                && Objects.equals(desired.getReportMode(), existing.getReportMode())
+                && Objects.equals(desired.getPhysicalTransformPolicy(),
+                        physicalTransformPolicyValidator.normalize(existing.getPhysicalTransformPolicy(), existing))) {
+            return;
+        }
+        if (desired.getProcessRouteCode() == null || desired.getRouteNodeCode() == null) {
+            if (copying) {
+                desired.setPhysicalTransformStandardId(null);
+                return;
+            }
+            throw new CheckedException("新引用转换工程版本须先选择精确工程路线和节点，或清除原版本");
+        }
+        var query = new MdmPhysicalTransformStandardDTO.TemplateOptionsQuery();
+        query.setExpectedTenantId(TenantContextHolder.getTenantId().toString());
+        query.setExpectedFactoryCode(factoryCode);
+        query.setMaterialCode(desired.getMaterialCode());
+        query.setProcessRouteCode(desired.getProcessRouteCode());
+        query.setRouteNodeCode(desired.getRouteNodeCode());
+        query.setProcessCode(desired.getRouteCode());
+        query.setPolicyJson(desired.getPhysicalTransformPolicy());
+        query.setSelectedId(selectedId.toString());
+        query.setSize(1);
+        var selected = physicalTransformEngineering.templateOptions(query).selected();
+        if (selected == null || !selected.selectable() || !"RELEASED".equals(selected.status())
+                || !query.getSelectedId().equals(selected.id())) {
+            if (copying) {
+                desired.setPhysicalTransformStandardId(null);
+                return;
+            }
+            throw new CheckedException("转换工程版本已退役或与当前物料、节点和规则不符，请重新选择或清除");
+        }
     }
 
     @Override
@@ -243,7 +313,7 @@ public class MesExecutionTemplateServiceImpl
         copy.setCreateTime(null);
         copy.setUpdateBy(null);
         copy.setUpdateTime(null);
-        return saveDraft(copy);
+        return saveDraft(copy, true);
     }
 
     @Override
@@ -278,6 +348,9 @@ public class MesExecutionTemplateServiceImpl
                     TenantContextHolder.getTenantId(), template.getFactoryCode(), template.getProcessRouteCode()));
         }
         physicalTransformPolicyValidator.assertPublicationAvailable(template.getPhysicalTransformPolicy());
+        if (template.getAssemblySlotPolicy() != null) {
+            assemblySlotEngineering.verify(template, template.getFactoryCode(), true);
+        }
         MesIdentifierNodePolicyDTO nodePolicy = identifierNodePolicyValidator
                 .normalize(template.getIdentifierNodePolicy(), template);
         if (!"NONE".equals(nodePolicy.getAction())) {
@@ -479,6 +552,10 @@ public class MesExecutionTemplateServiceImpl
 		}
 		contract.setIdentifierNodePolicy(identifierBindingGroupService.freezeForDispatch(
 				task, arrange, contract.getIdentifierNodePolicy()));
+		// 返工处理原判退总成。装配组件从原实物移交履历继承，不能按当前生产模板重新出生槽位。
+		if (!"REWORK".equals(task.getResourceType()) && matched != null && matched.getAssemblySlotPolicy() != null) {
+			contract.setAssemblySlots(assemblySlotEngineering.freeze(matched, task, arrange));
+		}
 		arrange.setReportMode(contract.getReportMode())
 				.setExecutionTemplateId(contract.getTemplateId())
 				.setExecutionTemplateCode(contract.getTemplateCode())
@@ -592,6 +669,9 @@ public class MesExecutionTemplateServiceImpl
         contract.setPhysicalTransformPolicy(physicalTransformPolicyValidator.readFrozen(arrange));
         contract.setPhysicalTransformStandard(physicalTransformEngineering.readFrozen(arrange,
                 contract.getPhysicalTransformPolicy().getConfigurationJson()));
+        if (contract.getAssemblySlots() != null) {
+            contract.setAssemblySlots(MesAssemblySlotEngineering.readFrozen(arrange));
+        }
         BigDecimal notice = Objects.requireNonNullElse(arrange.getNoticeNum(), BigDecimal.ZERO);
         BigDecimal completed = Objects.requireNonNullElse(arrange.getCompleteNum(), BigDecimal.ZERO);
         BigDecimal upper = Boolean.TRUE.equals(contract.getOverReportAllowed())
@@ -759,8 +839,9 @@ public class MesExecutionTemplateServiceImpl
 				&& !template.getEffectiveTo().isAfter(template.getEffectiveFrom())) {
 			throw new CheckedException("模板失效时间必须晚于生效时间");
 		}
-		template.setIdentifierNodePolicy(identifierNodePolicyValidator.configurationJson(
-				identifierNodePolicyValidator.normalize(template.getIdentifierNodePolicy(), template)));
+		var nodePolicy = identifierNodePolicyValidator.normalize(template.getIdentifierNodePolicy(), template);
+		template.setIdentifierNodePolicy(identifierNodePolicyValidator.configurationJson(nodePolicy));
+		template.setAssemblySlotPolicy(MesAssemblySlotEngineering.normalize(template, nodePolicy.getAction()));
 		template.setPhysicalTransformPolicy(
 				physicalTransformPolicyValidator.normalize(template.getPhysicalTransformPolicy(), template));
 		if (MesPhysicalTransformPolicyValidator.NONE.equals(template.getPhysicalTransformPolicy())

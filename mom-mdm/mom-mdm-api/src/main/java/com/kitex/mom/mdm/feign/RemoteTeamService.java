@@ -14,6 +14,15 @@ import java.util.List;
 public interface RemoteTeamService {
 
     /**
+     * 按当前实际工厂读取班组档案及成员，沿原档案读取权限和租户上下文。
+     * @param factoryCode 派工所属工厂
+     * @param id 可选的原班组 ID，确定绑定时按主键复核
+     */
+    @GetMapping("/mdmTeam/details")
+    R<List<MdmTeamEntity>> scopedCrewDetails(@RequestParam("factoryCode") String factoryCode,
+                                            @RequestParam(value = "id", required = false) Long id);
+
+    /**
      * 根据类型查询班组及班组下的用户
      *
      * @param type 类型

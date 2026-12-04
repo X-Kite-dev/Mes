@@ -124,7 +124,7 @@ public class MesMaterialListDetailServiceImpl extends ServiceImpl<MesMaterialLis
         if (task == null) {
             throw new CheckedException("当前工厂未找到原生产工单");
         }
-        reworkMaterialPlans.assertReady(task);
+        reworkMaterialPlans.assertMaterialPreparationReady(task);
         var head = materialLists.selectOne(new LambdaQueryWrapper<MesMaterialListEntity>()
                 .eq(MesMaterialListEntity::getId, found.getMaterialListId())
                 .eq(MesMaterialListEntity::getTaskId, task.getId()).eq(MesMaterialListEntity::getTenantId, tenant)
@@ -393,7 +393,7 @@ public class MesMaterialListDetailServiceImpl extends ServiceImpl<MesMaterialLis
     }
 
     private boolean createReworkDetails(Long listId, com.kitex.mom.mes.entity.MesTaskEntity task, BigDecimal quantity) {
-        reworkMaterialPlans.assertReady(task);
+        reworkMaterialPlans.assertMaterialPreparationReady(task);
         if (quantity == null || task.getNoticeNum() == null || quantity.compareTo(task.getNoticeNum()) != 0)
             throw new com.kitex.common.core.exception.CheckedException("返工用料数量须等于批准工单数量");
         var bom = com.kitex.mom.mes.util.MesMaterialSubstituteResolver.flattenBom(task.getBomSnapshot());

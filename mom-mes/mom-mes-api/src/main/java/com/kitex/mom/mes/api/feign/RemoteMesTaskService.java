@@ -22,6 +22,11 @@ import java.util.List;
 @FeignClient(contextId = "remoteMesTaskService", value = Constants.Name)
 public interface RemoteMesTaskService {
 
+    /** 按 PLAN 已核的原计划回读返工创建、完工、复检归属分录。 */
+    @InternalCall(userTokenRequired = true)
+    @PostMapping("/mesAgentQuery/internal/rework-plan")
+    R<MesReworkPlanPage> reworkPlan(@RequestBody MesReworkPlanPage.Query query);
+
     /**
      * 根据生产计划生成生产工单
      *
@@ -43,8 +48,18 @@ public interface RemoteMesTaskService {
     @PostMapping("/mesTask/rework")
     R<String> addRework(@RequestBody MesTaskReceiveDTO receive);
 
+	/** 实名质检人员接续已提交的批返工原件，重复交付回读同一 MES 工单。 */
+	@InternalCall(userTokenRequired = true)
+	@PostMapping("/mesTask/internal/batch-rework-draft")
+	R<String> addBatchReworkDraft(@RequestBody MesBatchReworkDraftDTO.Command command);
+
     @PostMapping("/mesTask/rework/inspection-result")
     R<Void> syncReworkInspection(@RequestBody MesReworkInspectionResultDTO result);
+
+    /** 按新完成世代和真实 QMS 结果事件交付逐件复检结论。 */
+    @InternalCall
+    @PostMapping("/mesTask/piece-rework-inspection-result")
+    R<Boolean> syncPieceReworkEpochResult(@RequestBody MesPieceReworkEpochResultDTO result);
 
     /**
      * 独立服务写签名；接收端仍须验签并执行原数量门禁。
@@ -76,6 +91,12 @@ public interface RemoteMesTaskService {
     @GetMapping("/mesDispatchHistory/{arrangeId}/report-output/{reportId}/handover-source")
     R<MesDispatchReportOutputDTO.HandoverSource> handoverSource(@PathVariable("arrangeId") String arrangeId,
             @PathVariable("reportId") String reportId);
+
+    /** QMS检验岗按已点收的检验任务和原报检号核对一笔原报工。 */
+    @GetMapping("/mesDispatchHistory/{arrangeId}/report-output/{reportId}/quantity-inspection-original")
+    R<MesDispatchReportOutputDTO.HandoverSource> quantityInspectionOriginal(@PathVariable("arrangeId") String arrangeId,
+            @PathVariable("reportId") String reportId, @RequestParam("inspectionId") String inspectionId,
+            @RequestParam("sourceRequestId") String sourceRequestId);
 
     /** 实名质量人员通过 QMS 的已复核原申请保全或解除指定库存。 */
     @InternalCall(userTokenRequired = true)

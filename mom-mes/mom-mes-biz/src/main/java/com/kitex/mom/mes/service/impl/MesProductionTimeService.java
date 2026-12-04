@@ -49,21 +49,56 @@ public class MesProductionTimeService {
 	 * 仅包内统计编排复用，不能把工厂请求头或原原因键当作授权，也不对外返回全量来源。
 	 */
 	Snapshot capture(Query input) {
-		String factory = access.require("read");
-		Query query = normalize(input);
-		Long tenant = TenantContextHolder.getTenantId();
-		require(tenant != null && tenant > 0 && !TenantContextHolder.getTenantSkip(), "统计缺少真实租户上下文");
-		LocalDateTime observed = LocalDateTime.now();
+		ReadScope scope = readScope(input);
+		String factory = scope.factory();
+		Query query = scope.query();
+		Long tenant = scope.tenant();
 		List<Fact> facts = new ArrayList<>();
 		// 精确工件统计不能把整条派工的加工、暂停或人员时间当作工件实测时间。
 		if (query.getIdentifier() == null) {
-			add(facts, mapper.segments(tenant, factory, query, 20001));
-			add(facts, mapper.labor(tenant, factory, query, 20001));
+			boolean classifiedLabor = mapper.preparationLedgerExists();
+			// 班组的准备时间从对应台账核对，运行及直接加工沿原统计口径。
+			add(facts, classifiedLabor ? mapper.segmentsWithPreparationLedger(tenant, factory, query, 20001)
+					: mapper.segments(tenant, factory, query, 20001));
+			add(facts, classifiedLabor ? mapper.processingLabor(tenant, factory, query, 20001)
+					: mapper.labor(tenant, factory, query, 20001));
+			if (classifiedLabor) {
+				add(facts, mapper.preparationLabor(tenant, factory, query, 20001));
+			}
 			add(facts, mapper.pauses(tenant, factory, query, 20001));
 		}
 		add(facts, mapper.workpieces(tenant, factory, query, 20001));
 		long orphaned = mapper.orphanedSources(tenant, factory, query);
-		return new Snapshot(query, factory, observed, List.copyOf(facts), orphaned);
+		return new Snapshot(query, factory, scope.observedAt(), List.copyOf(facts), orphaned);
+	}
+
+	/**
+	 * 人员报表只读取原申报及其审批状态。工件没有派工人员分摊规则，精确实物范围不提供人员统计。
+	 */
+	Snapshot capturePersonLabor(Query input) {
+		ReadScope scope = readScope(input);
+		Query query = scope.query();
+		require(query.getIdentifier() == null && !"WORKPIECE".equals(query.getGroupBy()),
+				"人员工时须使用工单、工序或派工范围");
+		require(query.getStartTime().getNano() % 1000 == 0 && query.getEndTime().getNano() % 1000 == 0,
+				"工时范围最多支持六位小数秒");
+		List<Fact> facts = new ArrayList<>();
+		add(facts, mapper.personLabor(scope.tenant(), scope.factory(), query, mapper.preparationLedgerExists(), 20001));
+		long orphaned = mapper.orphanedPersonLabor(scope.tenant(), scope.factory(), query);
+		return new Snapshot(query, scope.factory(), scope.observedAt(), List.copyOf(facts), orphaned);
+	}
+
+	/** 确定一次读取的同组织范围。授权先于所有事实读取。 */
+	ReadScope readScope(Query input) {
+		String factory = access.require("read");
+		Query query = normalize(input);
+		Long tenant = TenantContextHolder.getTenantId();
+		require(tenant != null && tenant > 0 && !TenantContextHolder.getTenantSkip(), "统计缺少真实租户上下文");
+		return new ReadScope(query, tenant, factory, LocalDateTime.now());
+	}
+
+	/** 本次工时读取授权与原范围，由各实际时间来源共用。 */
+	record ReadScope(Query query, Long tenant, String factory, LocalDateTime observedAt) {
 	}
 
 	/**
@@ -96,7 +131,8 @@ public class MesProductionTimeService {
 				&& source.getEndTime().isAfter(source.getStartTime()), "请选择正向的统计起止时间");
 		Query query = new Query().setStartTime(source.getStartTime()).setEndTime(source.getEndTime())
 				.setTaskCode(code(source.getTaskCode())).setProduceTaskCode(code(source.getProduceTaskCode()))
-				.setArrangeCode(code(source.getArrangeCode())).setWorkshopCode(code(source.getWorkshopCode()))
+				.setArrangeCode(code(source.getArrangeCode())).setArrangeId(arrangeId(source.getArrangeId()))
+				.setWorkshopCode(code(source.getWorkshopCode()))
 				.setShiftCode(code(source.getShiftCode()))
 				.setIdentifier(identifier(source.getIdentifier()))
 				.setIdentifierType(identifier(source.getIdentifierType()))
@@ -106,6 +142,8 @@ public class MesProductionTimeService {
 		require((query.getIdentifier() == null) == (query.getIdentifierType() == null),
 				"请同时指定生产标识类型和标识号");
 		require(query.getIdentifier() == null || query.getTaskCode() != null, "按生产标识统计必须指定工单");
+		require(query.getArrangeId() == null || query.getTaskCode() != null && query.getProduceTaskCode() != null
+				&& query.getArrangeCode() != null, "按派工主键查看工时必须同时指定工单、工序任务和派工编码");
 		require(Set.of("TASK", "PROCESS", "ARRANGE", "WORKPIECE").contains(query.getGroupBy()), "不支持的工时分组");
 		require(query.getDetailPage() > 0 && query.getDetailPage() <= 100000
 				&& query.getDetailSize() > 0 && query.getDetailSize() <= 200, "明细页码无效，每页1至200条");
@@ -113,6 +151,20 @@ public class MesProductionTimeService {
 		require(Duration.between(query.getStartTime(), query.getEndTime()).compareTo(Duration.ofDays(days)) <= 0,
 				"全工厂统计最多31天，指定工单最多366天，请缩小范围");
 		return query;
+	}
+
+	/** 仅接受原派工主键的十进制文本，无符号前缀且在正 bigint 范围内。 */
+	private String arrangeId(String raw) {
+		if (raw == null) {
+			return null;
+		}
+		require(raw.matches("[1-9][0-9]{0,18}"), "派工主键格式无效");
+		try {
+			Long.parseLong(raw);
+			return raw;
+		} catch (NumberFormatException failure) {
+			throw new CheckedException("派工主键超出有效范围");
+		}
 	}
 
 	/**

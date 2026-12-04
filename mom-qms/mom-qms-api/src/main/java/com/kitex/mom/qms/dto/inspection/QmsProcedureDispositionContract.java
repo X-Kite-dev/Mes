@@ -18,6 +18,11 @@ public final class QmsProcedureDispositionContract {
                     .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                     .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                     .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
+    /** 单件正式处置号沿用原申请的 UUID，以便质量处置与 MES 判退永远指向同一件。 */
+    public static final String PIECE_REWORK_PREFIX = "PIECE-RW-";
+    private static final Set<String> ACCEPTED = Set.of("RELEASE", "CONCESSION");
+    private static final Set<String> WITH_REWORK = Set.of("RELEASE", "CONCESSION", "REWORK");
+
     public static final Set<String> SOURCE_FIELDS =
             Set.of(
                     "sourceTaskCode",
@@ -180,7 +185,9 @@ public final class QmsProcedureDispositionContract {
             JsonNode source) {
         check(identity != null && command != null && identity.time() != null, "处置缺少实际身份/命令/时间");
         Map<String, Object> j = new TreeMap<>();
-        j.put("schemaVersion", 1);
+        boolean mixed = "REWORK".equals(command.getHandleResult())
+                || Arrays.asList(source.path("handleResult").asText("").split(",")).contains("REWORK");
+        j.put("schemaVersion", mixed ? 2 : 1);
         j.put("receiptId", str(identity.receiptId()));
         j.put("tenantId", str(identity.tenantId()));
         j.put("factoryCode", identity.factoryCode());
@@ -217,7 +224,7 @@ public final class QmsProcedureDispositionContract {
             JsonNode j = JSON.readTree(raw);
             fields(j, FIELDS);
             check(
-                    j.path("schemaVersion").isInt() && j.get("schemaVersion").intValue() == 1,
+                    j.path("schemaVersion").isInt() && Set.of(1, 2).contains(j.get("schemaVersion").intValue()),
                     "处置原件版本无效");
             for (String k :
                     List.of(
@@ -233,11 +240,14 @@ public final class QmsProcedureDispositionContract {
                     kind = text(j, "kind"),
                     reason = text(j, "reason"),
                     actorName = text(j, "handledByName");
+            boolean piece = "REWORK".equals(kind);
+            boolean mixed = j.get("schemaVersion").intValue() == 2;
+            Set<String> allowed = mixed ? WITH_REWORK : ACCEPTED;
             check(
                     !factory.isBlank()
                             && factory.length() <= 100
                             && request.matches("[A-Za-z0-9_-]{16,100}")
-                            && Set.of("RELEASE", "CONCESSION").contains(kind)
+                            && allowed.contains(kind)
                             && !reason.isBlank()
                             && reason.equals(reason.strip())
                             && reason.length() <= 200
@@ -277,13 +287,13 @@ public final class QmsProcedureDispositionContract {
                             && quantity > 0
                             && handled >= 0
                             && handled < total
-                            && usable == handled
+                            && usable >= 0 && usable <= handled
                             && quantity <= total - handled,
                     "处置量超出真实待处置量或既有数量不明确");
             check(
                     "UN_QUALIFIED".equals(text(before, "result"))
                             && "UNHANDLED".equals(text(before, "status")),
-                    "仅待处置不合格可增加可用量");
+                    "仅待处置的不合格任务可继续处置");
             if (!before.get("latestInspectionTime").isNull())
                 check(
                         time.toEpochMilli() >= before.get("latestInspectionTime").longValue(),
@@ -295,19 +305,30 @@ public final class QmsProcedureDispositionContract {
                 check(prior != null && !prior.isEmpty(), "已有处置量缺少原类型");
                 kinds.addAll(Arrays.asList(prior.split(",", -1)));
                 check(
-                        Set.of("RELEASE", "CONCESSION").containsAll(kinds)
+                        allowed.containsAll(kinds)
                                 && String.join(",", kinds).equals(prior),
-                        "原处置不是可核对的纯接受链");
+                        "原处置类型与已确认的累计量不符");
+            }
+            boolean priorRework = kinds.contains("REWORK");
+            check(mixed == (piece || priorRework) && priorRework == (handled > usable),
+                    "处置版本或已返工数量与原件不一致");
+            if (piece) {
+                check(quantity == 1 && request.matches(PIECE_REWORK_PREFIX
+                                + "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
+                        "单件返工须关联原申请且处置量为一件");
             }
             kinds.add(kind);
             ObjectNode after = (ObjectNode) before.deepCopy();
             int next = Math.addExact(handled, quantity);
-            after.put("usableNum", Math.addExact(usable, quantity))
+            after.put("usableNum", piece ? usable : Math.addExact(usable, quantity))
                     .put("handleNum", next)
                     .put("handleResult", String.join(",", kinds));
-            if (next == total)
-                after.put("result", kinds.contains("CONCESSION") ? "RECEIVE" : "RELEASE")
-                        .put("status", "FINISHED");
+            if (next == total) {
+                after.put("status", "FINISHED");
+                if (!kinds.contains("REWORK")) {
+                    after.put("result", kinds.contains("CONCESSION") ? "RECEIVE" : "RELEASE");
+                }
+            }
             return new Parsed(
                     j,
                     before,

@@ -9,6 +9,7 @@ import com.kitex.common.data.tenant.TenantContextHolder;
 import com.kitex.common.security.component.PermissionService;
 import com.kitex.common.security.util.SecurityUtils;
 import com.kitex.mom.qms.dto.QmsInspectionPieceReinspectionDTO.*;
+import com.kitex.mom.qms.dto.inspection.QmsPieceReworkEpochDTO;
 import com.kitex.mom.qms.entity.QmsInspectionProcedureTaskEntity;
 import com.kitex.mom.qms.mapper.QmsInspectionPieceMapper;
 import com.kitex.mom.qms.mapper.QmsInspectionPieceReinspectionMapper;
@@ -148,12 +149,37 @@ public class QmsInspectionPieceReinspectionService {
 		if (!installed()) {
 			return view("SCHEMA_UNAVAILABLE", taskId, pieceId, null, List.of());
 		}
+		if (QmsPieceReworkEpochDTO.isEpochSource(task.getSourceRequestId())) {
+			return epochHistory(task, pieceKey);
+		}
+
 		var bound = current(pieceKey);
 		if (bound != null) {
 			require(Objects.equals(bound.getTaskId(), task.getId()), "实物关联的任务索引不一致");
 			return view("BOUND", taskId, pieceId, null, history(bound));
 		}
 		return proposal(taskId, pieceId);
+	}
+
+	/** 从本次不可变结果还原实际原样本与复检样本，当前样本的实名人员即该次核对人员。 */
+	private View epochHistory(QmsInspectionProcedureTaskEntity task, Long pieceId) {
+		var link = mapper.epochLink(task.getTenantId(), task.getFactoryCode(), task.getId(), pieceId);
+		require(link != null, "新复检缺少可核验的原件采样关联");
+		Summary source = summary(pieces.checked(link.getSourceTaskId(), link.getSourcePieceId()));
+		Summary current = summary(pieces.checked(task.getId(), pieceId));
+		var command = new Command(current.taskId(), current.pieceId(), source.pieceId(),
+				link.getOrderId().toString(), link.getCompletionFingerprint(),
+				source.basisFingerprint(), current.basisFingerprint());
+		var previous = current(link.getSourcePieceId());
+		var chain = new ArrayList<Evidence>();
+		chain.add(new Evidence(VERSION, task.getTenantId().toString(), task.getFactoryCode(),
+				command, source, current, previous == null ? null : previous.getPayloadFingerprint(),
+				current.actorId(), current.actorName(), current.collectedAt()));
+		if (previous != null) {
+			ancestors(source, pieceId);
+			chain.addAll(history(previous));
+		}
+		return view("BOUND", current.taskId(), current.pieceId(), null, chain);
 	}
 
 	/**
@@ -196,17 +222,21 @@ public class QmsInspectionPieceReinspectionService {
 						&& Objects.equals(
 						receipt.snapshot().originalTaskId(), order.getInspectionTaskId()),
 				"原始完工回执的复检来源不一致");
-		var candidates =
-				pieceRows.byIdentifier(
-						order.getInspectionTaskId(),
-						current.piece().identifier(),
-						TenantContextHolder.getTenantId(),
-						FactoryContextHolder.getFactoryCode());
-		require(candidates != null && candidates.size() <= 1, "来源任务的实物标识不唯一");
-		if (candidates.isEmpty()) {
-			return view("SOURCE_NOT_IDENTIFIED", taskId, pieceId, null, List.of());
+		var origin = pieces.reworkOrigin(current.task());
+		Long sourceId;
+		if (origin != null) {
+			require(origin.canonical().equals(current.piece().identifier()), "复检采样与原处置的规范码不符");
+			sourceId = origin.pieceId();
+		} else {
+			var candidates = pieceRows.byIdentifier(order.getInspectionTaskId(), current.piece().identifier(),
+					order.getTenantId(), order.getFactoryCode());
+			require(candidates != null && candidates.size() <= 1, "来源任务的实物标识不唯一");
+			if (candidates.isEmpty()) {
+				return view("SOURCE_NOT_IDENTIFIED", taskId, pieceId, null, List.of());
+			}
+			sourceId = candidates.get(0).getId();
 		}
-		var source = pieces.checked(order.getInspectionTaskId(), candidates.get(0).getId());
+		var source = pieces.checked(order.getInspectionTaskId(), sourceId);
 		var used =
 				mapper.bySource(
 						TenantContextHolder.getTenantId(),
@@ -282,6 +312,11 @@ public class QmsInspectionPieceReinspectionService {
 		valid(command);
 		require(installed(), "逐件复检关联尚未启用");
 		var task = parent(id(command.taskId()), true);
+		if (QmsPieceReworkEpochDTO.isEpochSource(task.getSourceRequestId())) {
+			var bound = epochHistory(task, id(command.pieceId()));
+			require(bound.history().get(0).command().equals(command), "该次复检已绑定不同的实际原件");
+			return bound;
+		}
 		var existing = current(id(command.pieceId()));
 		if (existing != null) {
 			var original = decode(existing);
@@ -381,7 +416,7 @@ public class QmsInspectionPieceReinspectionService {
 						&& e.current().taskId().equals(e.command().taskId())
 						&& e.current().pieceId().equals(e.command().pieceId())
 						&& e.source().pieceId().equals(e.command().sourcePieceId())
-						&& e.source().identifier().equals(e.current().identifier())
+						&& samePhysicalPiece(e, row)
 						&& e.source()
 						.basisFingerprint()
 						.equals(e.command().sourceBasisFingerprint())
@@ -394,6 +429,16 @@ public class QmsInspectionPieceReinspectionService {
 						&& id(e.boundAt()) > 0,
 				"逐件复检索引、实物或确认人不一致");
 		return e;
+	}
+
+	/** 首检外码与复检规范码不同时，须由同厂子任务的原返工申请证明首检样本身份。 */
+	private boolean samePhysicalPiece(Evidence evidence, Row row) {
+		if (evidence.source().identifier().equals(evidence.current().identifier())) {
+			return true;
+		}
+		var origin = pieces.reworkOrigin(parent(row.getTaskId(), false));
+		return origin != null && origin.pieceId().equals(row.getSourcePieceId())
+				&& origin.canonical().equals(evidence.current().identifier());
 	}
 
 	/**

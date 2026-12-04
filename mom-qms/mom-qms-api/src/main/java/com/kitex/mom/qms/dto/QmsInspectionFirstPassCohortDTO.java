@@ -166,6 +166,8 @@ public final class QmsInspectionFirstPassCohortDTO {
 	 * @param excludedSampleCount     该节点已核实复检记录数，可与有原首轮的同一身份并存。
 	 * @param coverage                已核实原首轮完成数除登记数，十进制文本；登记数0时为null。
 	 * @param verifiedFirstRoundYield 合格原首轮数除已核实原首轮完成数，十进制文本；分母0为null。
+	 * @param pendingOriginalConflicts 已有一条已核实首轮且仍有候选可能竞争原归属的登记件数。
+	 * @param strictFirstRoundYield   覆盖完整且原归属无待核时，首轮合格数除全体登记件数；不可出数时为null。
 	 */
 	@com.fasterxml.jackson.annotation.JsonInclude(
 			com.fasterxml.jackson.annotation.JsonInclude.Include.ALWAYS)
@@ -179,7 +181,9 @@ public final class QmsInspectionFirstPassCohortDTO {
 			String excludedReinspection,
 			String excludedSampleCount,
 			String coverage,
-			String verifiedFirstRoundYield) {
+			String verifiedFirstRoundYield,
+			String pendingOriginalConflicts,
+			String strictFirstRoundYield) {
 	}
 
 	/**

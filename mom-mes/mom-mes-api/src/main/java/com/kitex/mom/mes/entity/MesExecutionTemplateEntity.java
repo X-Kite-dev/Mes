@@ -1,6 +1,7 @@
 package com.kitex.mom.mes.entity;
 
 import com.baomidou.mybatisplus.annotation.FieldFill;
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableName;
 import com.fasterxml.jackson.annotation.JsonFormat;
@@ -114,6 +115,11 @@ public class MesExecutionTemplateEntity extends BaseEntity<MesExecutionTemplateE
     @com.fasterxml.jackson.databind.annotation.JsonSerialize(using = com.fasterxml.jackson.databind.ser.std.ToStringSerializer.class)
     @com.baomidou.mybatisplus.annotation.TableField(updateStrategy = com.baomidou.mybatisplus.annotation.FieldStrategy.ALWAYS)
     private Long physicalTransformStandardId;
+
+    /** 逐件装配槽位的草稿或发布配置；空值表示该模板不启用装配占用与报工门。 */
+    @Schema(description = "选定已发布工程包和精确BOM行的装配槽位配置JSON；空值不启用")
+    @TableField(updateStrategy = FieldStrategy.ALWAYS)
+    private String assemblySlotPolicy;
 
     @Schema(description = "是否允许分批报工")
     private Boolean partialReportAllowed;

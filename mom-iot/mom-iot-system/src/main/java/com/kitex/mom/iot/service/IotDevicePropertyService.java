@@ -94,6 +94,18 @@ public interface IotDevicePropertyService extends IService<IotDevicePropertyEnti
     boolean updateDeviceProperties(String deviceId, Map<String, Object> properties, Map<String, String> qualityCodes);
 
     /**
+     * 保存实际网关设备属性，并在同事务冻结已在产品物模型注册的运行观察。
+     *
+     * @param gatewayId 可信网关回调中的真实网关主键
+     * @param deviceId 属性所属的实际设备编码
+     * @param properties 原始属性
+     * @param qualityCodes 网关提供的原始质量
+     * @return 是否成功保存属性
+     */
+    boolean updateGatewayDeviceProperties(Long gatewayId, String deviceId, Map<String, Object> properties,
+                                          Map<String, String> qualityCodes);
+
+    /**
      * 获取设备属性
      *
      * @param productId 产品ID
