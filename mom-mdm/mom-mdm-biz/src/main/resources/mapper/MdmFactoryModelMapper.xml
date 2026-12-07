@@ -62,6 +62,29 @@
         ORDER BY sort ASC, create_time ASC
     </select>
 
+    <!-- 先在租户全部启用工厂中识别重码，再按真实节点主键匹配当前用户授权。 -->
+    <select id="selectAuthorizedFactories" resultMap="BaseResultMap">
+        WITH active_factories AS (
+            SELECT id, code, name, level, type, sort, status, create_time, tenant_id,
+                   COUNT(*) OVER (PARTITION BY code) AS code_count
+            FROM mom_mdm.mdm_factory_model
+            WHERE tenant_id = #{tenantId}
+              AND type = 'FACTORY' AND status = TRUE AND del_flag = '0'
+              AND NULLIF(btrim(code), '') IS NOT NULL
+        )
+        SELECT f.id, f.code, f.name, f.level, f.type, f.sort, f.status, f.create_time
+        FROM active_factories f
+        WHERE f.code_count = 1 AND f.level = 2
+          AND EXISTS (
+              SELECT 1
+              FROM mom_mdm.mdm_user_factory_model_bind b
+              WHERE b.tenant_id = f.tenant_id AND b.user_id = #{userId} AND b.factory_model_id = f.id
+                AND b.status = TRUE AND b.del_flag = '0'
+                AND lower(b.permission_type) IN ('read', 'write', 'admin')
+          )
+        ORDER BY f.sort ASC, f.create_time ASC, f.id ASC
+    </select>
+
     <!-- 工厂归属沿父链确定。按级别向下递增，避免错误的循环父链进入查询。 -->
     <select id="selectEnabledFactoryDescendantsByType" resultMap="BaseResultMap">
         WITH RECURSIVE factory_nodes AS (

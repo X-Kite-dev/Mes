@@ -53,6 +53,13 @@ public interface MdmFactoryModelService extends IService<MdmFactoryModelEntity> 
     List<MdmFactoryModelTreeVO> getNodesByType(String type);
 
     /**
+     * 查询当前实名用户在登录租户内具有读权限的实际工厂。
+     *
+     * @return 编码唯一且启用的已授权工厂
+     */
+    List<MdmFactoryModelTreeVO> getSelectableFactories();
+
+    /**
      * 在当前实名用户有读取授权的工厂树中查询指定类型的启用节点。
      *
      * @param type        工厂建模节点类型

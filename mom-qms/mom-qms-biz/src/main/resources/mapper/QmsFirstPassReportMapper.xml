@@ -1,0 +1,154 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.kitex.mom.qms.mapper.QmsFirstPassReportMapper">
+	<sql id="owned">
+		r.tenant_id = #{owner.tenant} AND r.factory_code = #{owner.factory} AND r.user_id = #{owner.user}
+		AND r.expires_at > clock_timestamp()
+	</sql>
+	<sql id="runFields">
+		'id', r.id::text, 'phase', r.phase, 'tenantId', r.tenant_id::text, 'factoryCode', r.factory_code,
+		'productCode', r.product_code, 'processCode', r.process_code,
+		'reportedFrom', to_char(r.reported_from, 'YYYY-MM-DD"T"HH24:MI:SS'),
+		'reportedTo', to_char(r.reported_to, 'YYYY-MM-DD"T"HH24:MI:SS'),
+		'expiresAt', to_char(r.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), 'message', r.message
+	</sql>
+	<select id="available" resultType="boolean" useCache="false">
+		SELECT coalesce(has_function_privilege(to_regprocedure(
+			'mom_qms.reported_first_pass_product_scope_547(bigint,text,text,text,timestamp,timestamp)'), 'EXECUTE'), false)
+		AND (SELECT bool_and(coalesce(has_table_privilege(to_regclass('mom_qms.qms_fpy_product_report_run_547'), p), false))
+			FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) AS p)
+		AND (SELECT bool_and(coalesce(has_table_privilege(to_regclass('mom_qms.qms_fpy_product_report_row_547'), p), false))
+			FROM unnest(ARRAY['SELECT','INSERT']) AS p)
+	</select>
+	<insert id="enqueue">
+		INSERT INTO mom_qms.qms_fpy_product_report_run_547
+			(id, tenant_id, factory_code, user_id, product_code, process_code, reported_from, reported_to)
+		SELECT CAST(#{request.id} AS uuid), #{owner.tenant}, #{owner.factory}, #{owner.user}, #{request.product}, #{request.process},
+			#{request.from}, #{request.to}
+		WHERE (SELECT count(*) FROM mom_qms.qms_fpy_product_report_run_547 r
+			WHERE r.phase IN ('QUEUED','RUNNING') AND r.expires_at > clock_timestamp()) &lt; 100
+		ON CONFLICT DO NOTHING
+	</insert>
+	<select id="readRun" resultType="string" useCache="false">
+		SELECT (jsonb_build_object(<include refid="runFields" />,
+			'observedAt', NULL, 'unresolvedCount', 0, 'units', '[]'::jsonb) || coalesce(r.summary, '{}'::jsonb))::text
+		FROM mom_qms.qms_fpy_product_report_run_547 r
+		WHERE <include refid="owned" /> AND r.id = CAST(#{id} AS uuid)
+	</select>
+	<select id="recent" resultType="string" useCache="false">
+		SELECT jsonb_build_object(<include refid="runFields" />,
+			'observedAt', r.summary->>'observedAt', 'unresolvedCount', coalesce(r.summary->'unresolvedCount','0'::jsonb),
+			'units', '[]'::jsonb)::text
+		FROM mom_qms.qms_fpy_product_report_run_547 r
+		WHERE <include refid="owned" />
+		ORDER BY r.created_at DESC, r.id DESC LIMIT 5
+	</select>
+	<select id="readPage" resultType="string" useCache="false">
+		WITH target AS MATERIALIZED (
+			SELECT r.id FROM mom_qms.qms_fpy_product_report_run_547 r
+			WHERE <include refid="owned" /> AND r.id = CAST(#{id} AS uuid) AND r.phase = 'READY'
+		), filtered AS MATERIALIZED (
+			SELECT s.ordinal, s.body
+			FROM target r JOIN mom_qms.qms_fpy_product_report_row_547 s ON s.run_id = r.id
+			WHERE s.kind = #{filter.kind}
+			<if test="filter.unit != null">AND s.unit = #{filter.unit}</if>
+			<if test="filter.day != null">AND s.reported_day = #{filter.day}</if>
+			<if test="filter.orderCode != null">
+				AND s.order_code = #{filter.orderCode} AND s.node_code = #{filter.routeNodeCode}
+			</if>
+			<if test="filter.dimension == 'SHIFT' or filter.dimension == 'SHIFT_LINE'">
+				AND s.shift_code IS NOT DISTINCT FROM CAST(#{filter.shiftCode} AS text)
+			</if>
+			<if test="filter.dimension == 'LINE' or filter.dimension == 'SHIFT_LINE'">
+				AND s.line_code IS NOT DISTINCT FROM CAST(#{filter.lineCode} AS text)
+				AND s.line_id IS NOT DISTINCT FROM CAST(#{filter.lineId} AS text)
+			</if>
+		)
+		SELECT jsonb_build_object('runId', t.id::text, 'total', (SELECT count(*) FROM filtered),
+			'page', CAST(#{filter.page} AS integer), 'size', CAST(#{filter.size} AS integer),
+			'rows', (SELECT coalesce(jsonb_agg(x.body ORDER BY x.ordinal), '[]'::jsonb) FROM (
+				SELECT ordinal, body FROM filtered ORDER BY ordinal LIMIT #{filter.size} OFFSET #{filter.offset}) x))::text
+		FROM target t
+	</select>
+	<select id="tryDispatchLock" resultType="boolean" useCache="false">
+		SELECT pg_try_advisory_xact_lock(547, 26721)
+	</select>
+	<update id="exhaustExpiredLeases">
+		UPDATE mom_qms.qms_fpy_product_report_run_547
+		SET phase = 'FAILED', lease_token = NULL, lease_until = NULL, updated_at = clock_timestamp(),
+			message = '报表执行中断，请重新生成'
+		WHERE phase = 'RUNNING' AND lease_until &lt;= clock_timestamp() AND attempts >= 2
+	</update>
+	<delete id="purgeExpired">
+		DELETE FROM mom_qms.qms_fpy_product_report_run_547 r
+		USING (SELECT id FROM mom_qms.qms_fpy_product_report_run_547 WHERE expires_at &lt;= clock_timestamp()
+			ORDER BY expires_at, id LIMIT 8 FOR UPDATE SKIP LOCKED) expired
+		WHERE r.id = expired.id
+	</delete>
+	<update id="claim">
+		WITH next_run AS (
+			SELECT r.id FROM mom_qms.qms_fpy_product_report_run_547 r
+			WHERE r.expires_at > clock_timestamp() + interval '3 minutes' AND r.attempts &lt; 2
+				AND (r.phase = 'QUEUED' OR (r.phase = 'RUNNING' AND r.lease_until &lt;= clock_timestamp()))
+				AND NOT EXISTS (SELECT 1 FROM mom_qms.qms_fpy_product_report_run_547 work
+					WHERE work.phase = 'RUNNING' AND work.lease_until > clock_timestamp())
+			ORDER BY r.created_at, r.id LIMIT 1 FOR UPDATE SKIP LOCKED
+		)
+		UPDATE mom_qms.qms_fpy_product_report_run_547 r
+		SET phase = 'RUNNING', lease_token = CAST(#{token} AS uuid), lease_until = clock_timestamp() + interval '3 minutes',
+			attempts = r.attempts + 1, message = NULL, updated_at = clock_timestamp()
+		FROM next_run n WHERE r.id = n.id
+	</update>
+	<select id="claimed" resultType="string" useCache="false">
+		SELECT jsonb_build_object('id', r.id::text, 'token', r.lease_token::text, 'tenant', r.tenant_id, 'factory', r.factory_code,
+			'product', r.product_code, 'process', r.process_code,
+			'from', to_char(r.reported_from, 'YYYY-MM-DD"T"HH24:MI:SS'), 'to', to_char(r.reported_to, 'YYYY-MM-DD"T"HH24:MI:SS'))::text
+		FROM mom_qms.qms_fpy_product_report_run_547 r
+		WHERE r.phase = 'RUNNING' AND r.lease_token = CAST(#{token} AS uuid) AND r.lease_until > clock_timestamp()
+	</select>
+	<select id="snapshotTime" resultType="string" useCache="false">
+		SELECT to_char(transaction_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+	</select>
+	<sql id="lease">
+		r.id = CAST(#{job.id} AS uuid) AND r.tenant_id = #{job.tenant} AND r.factory_code = #{job.factory}
+		AND r.phase = 'RUNNING' AND r.lease_token = CAST(#{job.token} AS uuid) AND r.lease_until > clock_timestamp()
+		AND r.expires_at > clock_timestamp()
+	</sql>
+	<insert id="insertRows" timeout="30">
+		WITH target AS MATERIALIZED (
+			SELECT r.id, CAST(#{product} AS jsonb) AS payload
+			FROM mom_qms.qms_fpy_product_report_run_547 r WHERE <include refid="lease" />
+		), originals AS (
+			SELECT r.id, 'ORIGINAL' AS kind, u.value->>'unit' AS unit, o.value->>'orderCode' AS order_code,
+				o.value->>'routeNodeCode' AS node_code, v.value->>'reportedAt' AS reported_at,
+				v.value #>> '{attribution,shiftCode}' AS shift_code, v.value #>> '{attribution,lineCode}' AS line_code,
+				v.value #>> '{attribution,lineId}' AS line_id,
+				jsonb_build_object('orderCode', o.value->>'orderCode', 'routeNodeCode', o.value->>'routeNodeCode', 'row', v.value) AS body,
+				v.value->>'sourceKind' AS source_kind, CAST(v.value->>'reportId' AS bigint) AS source_id
+			FROM target r
+			CROSS JOIN LATERAL jsonb_array_elements(r.payload->'units') u(value)
+			CROSS JOIN LATERAL jsonb_array_elements(u.value->'orders') o(value)
+			CROSS JOIN LATERAL jsonb_array_elements(o.value->'rows') v(value)
+			UNION ALL
+			SELECT r.id, 'UNRESOLVED', NULL, v.value->>'orderCode', NULL, v.value->>'reportedAt', NULL, NULL, NULL, v.value,
+				v.value->>'sourceKind', CAST(v.value->>'reportId' AS bigint)
+			FROM target r CROSS JOIN LATERAL jsonb_array_elements(r.payload->'unresolvedRows') v(value)
+		)
+		INSERT INTO mom_qms.qms_fpy_product_report_row_547
+			(run_id, ordinal, kind, unit, order_code, node_code, reported_day, shift_code, line_code, line_id, body)
+		SELECT id, CAST(row_number() OVER (ORDER BY kind, reported_at NULLS LAST, source_kind, source_id) AS integer),
+			kind, unit, order_code, node_code, CAST(left(reported_at,10) AS date), shift_code, line_code, line_id, body
+		FROM originals
+	</insert>
+	<update id="finish">
+		UPDATE mom_qms.qms_fpy_product_report_run_547 r
+		SET phase = 'READY', lease_token = NULL, lease_until = NULL, message = NULL,
+			summary = CAST(#{summary} AS jsonb), updated_at = clock_timestamp()
+		WHERE <include refid="lease" />
+	</update>
+	<update id="fail">
+		UPDATE mom_qms.qms_fpy_product_report_run_547 r
+		SET phase = 'FAILED', lease_token = NULL, lease_until = NULL, message = #{message}, updated_at = clock_timestamp()
+		WHERE <include refid="lease" />
+	</update>
+</mapper>

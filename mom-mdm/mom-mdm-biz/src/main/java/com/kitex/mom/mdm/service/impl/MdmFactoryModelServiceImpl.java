@@ -57,26 +57,36 @@ import java.util.stream.Collectors;
 public class MdmFactoryModelServiceImpl extends ServiceImpl<MdmFactoryModelMapper, MdmFactoryModelEntity>
         implements MdmFactoryModelService {
 
+    // 目录查询按租户过滤；缓存也必须按租户分区，跳过租户过滤的查询不参与缓存。
+    private static final String TENANT_CONTEXT = "T(com.kitex.common.data.tenant.TenantContextHolder)";
+
+    private static final String CATALOG_CACHE_TENANT = TENANT_CONTEXT + ".getTenantId()";
+
+    private static final String CACHE_CATALOG = CATALOG_CACHE_TENANT + " != null && "
+            + CATALOG_CACHE_TENANT + " > 0 && !" + TENANT_CONTEXT + ".getTenantSkip()";
+
     private final RemotePrintService remotePrintService;
 
     private final MdmUserFactoryModelBindMapper factoryBindings;
 
     @Override
-    @Cacheable(value = "factoryModelTree", key = "'all'")
+    @Cacheable(value = "factoryModelTree", key = CATALOG_CACHE_TENANT + " + ':all'", condition = CACHE_CATALOG)
     public List<MdmFactoryModelTreeVO> getFactoryModelTree() {
         List<MdmFactoryModelEntity> allNodes = baseMapper.selectTreeList();
         return buildTree(allNodes);
     }
 
     @Override
-    @Cacheable(value = "factoryModelTree", key = "'children:' + #parentId")
+    @Cacheable(value = "factoryModelTree", key = CATALOG_CACHE_TENANT + " + ':children:' + #parentId",
+            condition = CACHE_CATALOG)
     public List<MdmFactoryModelTreeVO> getChildrenByParentId(Long parentId) {
         List<MdmFactoryModelEntity> children = baseMapper.selectByParentId(parentId);
         return children.stream().map(this::convertToTreeVO).collect(Collectors.toList());
     }
 
     @Override
-    @Cacheable(value = "factoryModelNodes", key = "'level:' + #level")
+    @Cacheable(value = "factoryModelNodes", key = CATALOG_CACHE_TENANT + " + ':level:' + #level",
+            condition = CACHE_CATALOG)
     public List<MdmFactoryModelTreeVO> getNodesByLevel(Integer level) {
         List<MdmFactoryModelEntity> nodes = baseMapper.selectByLevel(level);
         return nodes.stream().map(this::convertToTreeVO).collect(Collectors.toList());
@@ -86,6 +96,24 @@ public class MdmFactoryModelServiceImpl extends ServiceImpl<MdmFactoryModelMappe
     public List<MdmFactoryModelTreeVO> getNodesByType(String type) {
         List<MdmFactoryModelEntity> nodes = baseMapper.selectByType(type);
         return nodes.stream().map(this::convertToTreeVO).collect(Collectors.toList());
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(readOnly = true)
+    public List<MdmFactoryModelTreeVO> getSelectableFactories() {
+        var authentication = SecurityUtils.getAuthentication();
+        var user = SecurityUtils.getUser(authentication);
+        Long tenantId = TenantContextHolder.getTenantId();
+        if (authentication == null || !authentication.isAuthenticated() || user == null
+                || user.getId() == null || user.getId() <= 0 || tenantId == null || tenantId <= 0
+                || !tenantId.equals(user.getTenantId()) || TenantContextHolder.getTenantSkip()) {
+            throw new CheckedException("请以当前租户的实名账号登录后选择工厂");
+        }
+
+        return baseMapper.selectAuthorizedFactories(tenantId, user.getId()).stream()
+                .map(this::convertToTreeVO)
+                .toList();
     }
 
     /** {@inheritDoc} */
@@ -162,7 +190,8 @@ public class MdmFactoryModelServiceImpl extends ServiceImpl<MdmFactoryModelMappe
     }
 
     @Override
-    @Cacheable(value = "factoryModelNodes", key = "'type:' + #type")
+    @Cacheable(value = "factoryModelNodes", key = CATALOG_CACHE_TENANT + " + ':type:' + #type",
+            condition = CACHE_CATALOG)
     public List<MdmFactoryModelTreeVO> getNodesByTypeWithCache(String type) {
         return getNodesByType(type);
     }
@@ -179,7 +208,8 @@ public class MdmFactoryModelServiceImpl extends ServiceImpl<MdmFactoryModelMappe
     }
 
     @Override
-    @Cacheable(value = "factoryModelCount", key = "'type:' + #type")
+    @Cacheable(value = "factoryModelCount", key = CATALOG_CACHE_TENANT + " + ':type:' + #type",
+            condition = CACHE_CATALOG)
     public Integer countNodesByType(String type) {
         LambdaQueryWrapper<MdmFactoryModelEntity> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(MdmFactoryModelEntity::getType, type);

@@ -1,0 +1,319 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.kitex.mom.qms.mapper.QmsTerminalQualityScopeMapper">
+	<resultMap id="scope" type="com.kitex.mom.qms.mapper.QmsTerminalQualityScopeMapper$Scope">
+		<constructor>
+			<arg column="state" javaType="java.lang.String"/>
+			<arg column="reason" javaType="java.lang.String"/>
+			<arg column="order_id" javaType="java.lang.Long"/>
+			<arg column="order_code" javaType="java.lang.String"/>
+			<arg column="operation_id" javaType="java.lang.Long"/>
+			<arg column="operation_code" javaType="java.lang.String"/>
+			<arg column="route_node_code" javaType="java.lang.String"/>
+			<arg column="process_code" javaType="java.lang.String"/>
+			<arg column="product_code" javaType="java.lang.String"/>
+			<arg column="unit" javaType="java.lang.String"/>
+			<arg column="engineering_release_id" javaType="java.lang.Long"/>
+			<arg column="engineering_hash" javaType="java.lang.String"/>
+			<arg column="inspection_configuration" javaType="java.lang.String"/>
+			<arg column="inspection_stages_json" javaType="java.lang.String"/>
+		</constructor>
+	</resultMap>
+
+	<resultMap id="originGap" type="com.kitex.mom.qms.mapper.QmsTerminalQualityScopeMapper$OriginGap">
+		<constructor>
+			<arg column="source_kind" javaType="java.lang.String"/>
+			<arg column="report_id" javaType="java.lang.String"/>
+			<arg column="request_id" javaType="java.lang.String"/>
+			<arg column="arrange_code" javaType="java.lang.String"/>
+			<arg column="reported_at" javaType="java.time.LocalDateTime"/>
+			<arg column="mode" javaType="java.lang.String"/>
+			<arg column="unit" javaType="java.lang.String"/>
+			<arg column="quantity" javaType="java.math.BigDecimal"/>
+			<arg column="reason" javaType="java.lang.String"/>
+			<arg column="blocks_node_read" javaType="java.lang.Boolean"/>
+		</constructor>
+	</resultMap>
+
+	<select id="available" resultType="boolean" useCache="false">
+		SELECT coalesce(has_schema_privilege(to_regnamespace('mom_mes'),'USAGE'),false)
+			AND coalesce(has_table_privilege(to_regclass('mom_mes.mes_task'),'SELECT'),false)
+			AND coalesce(has_table_privilege(to_regclass('mom_mes.mes_produce_task'),'SELECT'),false)
+			AND NOT EXISTS (
+				SELECT 1
+				FROM (VALUES
+					('mom_mes.mes_task','engineering_release_id'),
+					('mom_mes.mes_task','engineering_bundle_snapshot'),
+					('mom_mes.mes_task','engineering_content_hash'),
+					('mom_mes.mes_task','rework_request_id'),
+					('mom_mes.mes_task','rework_material_plan_id'),
+					('mom_mes.mes_task','source_task_code'),
+					('mom_mes.mes_task','source_produce_task_code'),
+					('mom_mes.mes_task','source_inspection_type'),
+					('mom_mes.mes_task','source_inspection_task_id'),
+					('mom_mes.mes_task','source_handle_record_id'),
+					('mom_mes.mes_produce_task','source_route_node_code'),
+					('mom_mes.mes_produce_task','last_route'),
+					('mom_mes.mes_produce_task','is_inspection')
+				) AS required(table_name,column_name)
+				WHERE NOT EXISTS (
+					SELECT 1 FROM pg_catalog.pg_attribute attribute
+					WHERE attribute.attrelid = to_regclass(required.table_name)
+						AND attribute.attname = required.column_name AND attribute.attnum &gt; 0
+						AND NOT attribute.attisdropped
+				)
+			)
+	</select>
+
+	<!-- 节点函数为 INVOKER，只有产品宽报表的 EXECUTE 不代表能运行这里的节点读取。 -->
+	<select id="nodeEvidenceAvailable" resultType="boolean" useCache="false">
+		SELECT coalesce(has_schema_privilege(to_regnamespace('mom_mes'),'USAGE'),false)
+			AND coalesce(has_schema_privilege(to_regnamespace('mom_qms'),'USAGE'),false)
+			AND coalesce(
+				obj_description(
+					to_regprocedure('mom_qms.reported_first_pass_node_scope_547(bigint,text,text,text,timestamp,timestamp,integer)'),
+					'pg_proc'
+				) = 'MOM547 原节点完整首判及班线归属 V1',false)
+			AND NOT EXISTS (
+				SELECT 1 FROM (VALUES
+					('mom_qms.reported_first_pass_node_scope_547(bigint,text,text,text,timestamp,timestamp,integer)'),
+					('mom_qms.reported_first_pass_node_base_547(bigint,text,text,text,timestamp,timestamp,integer)'),
+					('mom_qms.reported_first_pass_piece_row_547(bigint,text,text,text,text,text,text,jsonb)'),
+					('mom_qms.quantity_first_pass_current_537(bigint,text,bigint)'),
+					('mom_qms.merged_quantity_report_541(bigint,text,bigint)'),
+					('mom_qms.frozen_quantity_identifier_542(bigint,text,bigint,text)'),
+					('mom_mes.reported_piece_origin_544(bigint,text,bigint,text,text,text,text,text,text)'),
+					('mom_mes.reported_piece_ng_origin_544(bigint,text,bigint,text,text,text,text,text)'),
+					('mom_qms.reported_piece_first_pass_544(bigint,text,bigint,text,text,text,bigint,text,text)'),
+					('mom_mes.reported_output_attribution_545(bigint,text,text,bigint,text,text)')
+				) AS required(signature)
+				WHERE NOT coalesce(has_function_privilege(to_regprocedure(required.signature),'EXECUTE'),false)
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM (VALUES
+					('mom_mes.mes_task'), ('mom_mes.mes_produce_task'), ('mom_mes.mes_task_arrange'),
+					('mom_mes.mes_task_report'), ('mom_mes.mes_task_report_unqualified'),
+					('mom_mes.mes_production_output_birth'), ('mom_mes.mes_production_ng_birth'),
+					('mom_mes.mes_production_ng_capture'), ('mom_mes.mes_warehouse_inout'),
+					('mom_mes.mes_report_command'), ('mom_mes.mes_report_reverse_request'),
+					('mom_mes.mes_report_reverse_scope'), ('mom_mes.mes_station_pass_record'),
+					('mom_mes.mes_outsource_report_use_521'), ('mom_mes.mes_outsource_ng_reverse_527'),
+					('mom_mes.mes_manufacturing_piece'), ('mom_mes.mes_packaging_adoption'),
+					('mom_mes.mes_packaging_seal_member'), ('mom_mes.mes_packaging_seal'),
+					('mom_mes.mes_packaging_staged_origin_544'), ('mom_mes.mes_wrap'), ('mom_mes.mes_wrap_record'),
+					('mom_mes.mes_production_feed_batch'), ('mom_mes.mes_production_feed_output'),
+					('mom_mes.mes_dispatch_allocation'), ('mom_mes.mes_dispatch_command'),
+					('mom_mes.mes_arrange_timing_event'), ('mom_qms.qms_quantity_first_seal_537'),
+					('mom_qms.qms_quantity_first_decision_537'), ('mom_qms.qms_quantity_unit_decision_538')
+				) AS required(table_name)
+				WHERE NOT coalesce(has_table_privilege(to_regclass(required.table_name),'SELECT'),false)
+			)
+	</select>
+
+	<!-- 原报工曾经只存单号，工单和实际工序候选都核历史同码，不能靠活行选一个。 -->
+	<select id="resolve" resultMap="scope" useCache="false">
+		WITH RECURSIVE input AS (
+			SELECT CAST(#{tenant} AS bigint) AS tenant_id, CAST(#{factory} AS text) AS factory,
+				CAST(#{orderCode} AS text) AS order_code, CAST(#{orderId,jdbcType=BIGINT} AS bigint) AS asked_id
+		), request AS (
+			SELECT * FROM input
+			WHERE tenant_id &gt; 0 AND nullif(btrim(factory),'') IS NOT NULL AND length(factory) &lt;= 100
+				AND factory = btrim(factory) AND nullif(btrim(order_code),'') IS NOT NULL AND order_code = btrim(order_code)
+				AND length(order_code) &lt;= 100 AND (asked_id IS NULL OR asked_id &gt; 0)
+		), matches AS MATERIALIZED (
+			SELECT t.*
+			FROM request r
+			JOIN mom_mes.mes_task t ON (t.tenant_id,t.factory_code,t.code) = (r.tenant_id,r.factory,r.order_code)
+			ORDER BY t.id LIMIT 2
+		), original AS MATERIALIZED (
+			SELECT m.*, CASE WHEN m.engineering_release_id &gt; 0
+					AND m.engineering_bundle_snapshot IS NOT NULL
+					AND m.engineering_content_hash = encode(sha256(convert_to(m.engineering_bundle_snapshot,'UTF8')),'hex')
+				THEN m.engineering_bundle_snapshot::jsonb END AS bundle
+			FROM matches m CROSS JOIN request r
+			WHERE (SELECT count(*) FROM matches) = 1 AND m.del_flag = '0'
+				AND (r.asked_id IS NULL OR m.id = r.asked_id)
+		), nodes AS MATERIALIZED (
+			SELECT j.value-&gt;&gt;'routeNodeCode' AS node_code, j.value-&gt;&gt;'processCode' AS process_code,
+				j.value-&gt;'isInspection' AS inspection_switch, j.value-&gt;'preRouteNodeCodes' AS predecessors,
+				j.value-&gt;'nextRouteNodeCodes' AS successors
+			FROM original o
+			CROSS JOIN LATERAL jsonb_array_elements(
+				CASE WHEN jsonb_typeof(o.bundle#&gt;'{graph,procedureList}') = 'array'
+					THEN CASE WHEN jsonb_array_length(o.bundle#&gt;'{graph,procedureList}') BETWEEN 1 AND 2000
+						THEN o.bundle#&gt;'{graph,procedureList}' ELSE '[]'::jsonb END
+					ELSE '[]'::jsonb END
+			) j(value)
+		), successors AS MATERIALIZED (
+			SELECT n.node_code AS origin_code, e.node_code AS target_code
+			FROM nodes n CROSS JOIN LATERAL jsonb_array_elements_text(
+				CASE WHEN jsonb_typeof(n.successors) = 'array' THEN n.successors ELSE '[]'::jsonb END) e(node_code)
+		), predecessors AS MATERIALIZED (
+			SELECT e.node_code AS origin_code, n.node_code AS target_code
+			FROM nodes n CROSS JOIN LATERAL jsonb_array_elements_text(
+				CASE WHEN jsonb_typeof(n.predecessors) = 'array' THEN n.predecessors ELSE '[]'::jsonb END) e(node_code)
+		), terminal_node AS MATERIALIZED (
+			SELECT n.* FROM nodes n WHERE n.successors = '[]'::jsonb
+		), reaches_terminal(node_code) AS (
+			SELECT n.node_code FROM terminal_node n
+			UNION
+			SELECT s.origin_code FROM successors s JOIN reaches_terminal v ON v.node_code = s.target_code
+		), graph AS (
+			SELECT count(*) AS node_count, count(DISTINCT n.node_code) AS unique_count,
+				bool_and(coalesce(n.node_code ~ '^RN-[1-9][0-9]{0,18}$' AND nullif(btrim(n.process_code),'') IS NOT NULL
+					AND jsonb_typeof(n.predecessors) = 'array' AND jsonb_typeof(n.successors) = 'array',false)) AS complete_nodes
+			FROM nodes n
+		), terminal_task AS MATERIALIZED (
+			SELECT p.* FROM original o
+			JOIN mom_mes.mes_produce_task p ON (p.tenant_id,p.factory_code,p.task_code) = (o.tenant_id,o.factory_code,o.code)
+			WHERE p.del_flag = '0' AND p.last_route IS TRUE
+			ORDER BY p.id LIMIT 2
+		), status AS (
+			SELECT CASE
+				WHEN NOT EXISTS (SELECT 1 FROM request) THEN 'INVALID_SCOPE'
+				WHEN (SELECT count(*) FROM matches) &gt; 1 THEN 'ORDER_AMBIGUOUS'
+				WHEN NOT EXISTS (SELECT 1 FROM matches WHERE del_flag = '0') THEN 'ORDER_NOT_FOUND'
+				WHEN o.id IS NULL THEN 'ORDER_ID_MISMATCH'
+				WHEN o.resource_type = 'REWORK' OR nullif(btrim(o.rework_request_id),'') IS NOT NULL
+					OR o.rework_material_plan_id IS NOT NULL OR nullif(btrim(o.source_task_code),'') IS NOT NULL
+					OR nullif(btrim(o.source_produce_task_code),'') IS NOT NULL
+					OR nullif(btrim(o.source_inspection_type),'') IS NOT NULL
+					OR o.source_inspection_task_id IS NOT NULL OR o.source_handle_record_id IS NOT NULL
+					THEN 'NOT_ORIGINAL_ORDER'
+				WHEN o.bundle IS NULL OR (o.bundle-&gt;&gt;'schemaVersion',o.bundle-&gt;&gt;'tenantId',o.bundle-&gt;&gt;'factoryCode',
+						o.bundle#&gt;&gt;'{bom,productCode}')
+					IS DISTINCT FROM ('MOM_ROUTE_ENGINEERING_V1',o.tenant_id::text,o.factory_code,o.mat_code)
+					OR nullif(btrim(o.mat_code),'') IS NULL OR nullif(btrim(o.bundle#&gt;&gt;'{bom,unit}'),'') IS NULL
+					OR g.node_count = 0 OR g.unique_count != g.node_count OR g.complete_nodes IS DISTINCT FROM true
+					THEN 'ENGINEERING_UNVERIFIED'
+				WHEN (SELECT count(*) FROM terminal_node) != 1 OR (SELECT count(*) FROM terminal_task) != 1
+					OR (SELECT count(*) FROM reaches_terminal) != g.node_count
+					OR EXISTS (SELECT 1 FROM successors WHERE origin_code IS NULL OR target_code IS NULL OR origin_code = target_code)
+					OR EXISTS (SELECT 1 FROM successors GROUP BY origin_code,target_code HAVING count(*) &gt; 1)
+					OR EXISTS (
+						SELECT origin_code,target_code FROM successors EXCEPT ALL SELECT origin_code,target_code FROM predecessors
+					)
+					OR EXISTS (
+						SELECT origin_code,target_code FROM predecessors EXCEPT ALL SELECT origin_code,target_code FROM successors
+					)
+					THEN 'TERMINAL_UNVERIFIED'
+				WHEN NOT EXISTS (
+					SELECT 1 FROM terminal_node n CROSS JOIN terminal_task p
+					WHERE (p.source_route_node_code,p.route_code) = (n.node_code,n.process_code)
+						AND nullif(btrim(p.code),'') IS NOT NULL AND p.mat_code = o.mat_code
+						AND NOT EXISTS (
+							SELECT 1 FROM mom_mes.mes_produce_task other
+							WHERE (other.tenant_id,other.factory_code,other.task_code) = (o.tenant_id,o.factory_code,o.code)
+								AND other.id != p.id AND (other.code = p.code OR other.source_route_node_code = n.node_code)
+						)
+				) THEN 'TERMINAL_UNVERIFIED'
+				ELSE 'READY'
+			END AS state
+			FROM graph g LEFT JOIN original o ON true
+		)
+		SELECT s.state,
+			CASE s.state
+				WHEN 'INVALID_SCOPE' THEN '请输入当前工厂的精确工单号及有效原主键'
+				WHEN 'ORDER_NOT_FOUND' THEN '当前工厂未找到指定生产工单'
+				WHEN 'ORDER_ID_MISMATCH' THEN '工单号与所选原工单主键不一致'
+				WHEN 'ORDER_AMBIGUOUS' THEN '同厂工单编码曾重复使用，原报工归属待核'
+				WHEN 'NOT_ORIGINAL_ORDER' THEN '所选工单为返工或续接来源，不能作为原生产工单统计'
+				WHEN 'ENGINEERING_UNVERIFIED' THEN '原工程发布、稳定节点或冻结物料与单位待核'
+				WHEN 'TERMINAL_UNVERIFIED' THEN '冻结图或实际工单无法核定唯一产出末序'
+			END AS reason,
+			o.id AS order_id, o.code AS order_code, p.id AS operation_id, p.code AS operation_code,
+			n.node_code AS route_node_code, n.process_code, o.mat_code AS product_code,
+			o.bundle#&gt;&gt;'{bom,unit}' AS unit, o.engineering_release_id, o.engineering_content_hash AS engineering_hash,
+			CASE WHEN s.state = 'READY' THEN
+				CASE WHEN n.inspection_switch = '"0"'::jsonb AND p.is_inspection::text = '0' THEN 'NONE'
+					WHEN n.inspection_switch = '"1"'::jsonb AND p.is_inspection::text = '1' THEN 'REQUIRED'
+					ELSE 'UNVERIFIED' END
+			END AS inspection_configuration,
+			CASE WHEN s.state = 'READY' AND n.inspection_switch = '"0"'::jsonb AND p.is_inspection::text = '0'
+				THEN '[]' END AS inspection_stages_json
+		FROM status s
+		LEFT JOIN original o ON s.state = 'READY'
+		LEFT JOIN terminal_node n ON s.state = 'READY'
+		LEFT JOIN terminal_task p ON s.state = 'READY'
+	</select>
+
+	<select id="nodeEvidence" resultType="java.lang.String" useCache="false">
+		SELECT mom_qms.reported_first_pass_node_scope_547(
+			#{tenant},#{factory},#{orderCode},#{routeNodeCode},#{fromAt},#{toAt},#{limit}
+		)::text
+	</select>
+
+	<!-- 无完整时点的末序行会阻断 547。先显式返回原号，已知非末序不掺入总体。 -->
+	<select id="originGaps" resultMap="originGap" useCache="false">
+		WITH original AS MATERIALIZED (
+			SELECT t.code AS order_code, terminal.code AS terminal_code,
+				CASE WHEN t.engineering_content_hash = encode(sha256(convert_to(t.engineering_bundle_snapshot,'UTF8')),'hex')
+					THEN t.engineering_bundle_snapshot::jsonb #&gt; '{graph,procedureList}' END AS procedure_list
+			FROM mom_mes.mes_task t
+			JOIN mom_mes.mes_produce_task terminal
+				ON (terminal.tenant_id,terminal.factory_code,terminal.task_code,terminal.id,terminal.last_route,terminal.del_flag)
+					= (t.tenant_id,t.factory_code,t.code,#{operationId},true,'0')
+			WHERE (t.tenant_id,t.factory_code,t.id,t.del_flag) = (#{tenant},#{factory},#{orderId},'0')
+				AND NOT EXISTS (
+					SELECT 1 FROM mom_mes.mes_task conflict
+					WHERE (conflict.tenant_id,conflict.factory_code,conflict.code) = (t.tenant_id,t.factory_code,t.code)
+						AND conflict.id != t.id
+				)
+		), frozen_nodes AS MATERIALIZED (
+			SELECT o.order_code, n.value-&gt;&gt;'routeNodeCode' AS node_code, n.value-&gt;&gt;'processCode' AS process_code
+			FROM original o CROSS JOIN LATERAL jsonb_array_elements(
+				CASE WHEN jsonb_typeof(o.procedure_list) = 'array' THEN o.procedure_list ELSE '[]'::jsonb END
+			) n(value)
+		), originals AS (
+			SELECT 'REPORT'::text AS source_kind, r.id, r.request_id, r.arrange_code, r.produce_task_code,
+				r.report_mode, r.report_unit, r.report_num AS quantity, o.order_code, o.terminal_code,
+				coalesce(r.timing_accepted_at,r.report_time,r.create_time) AS reported_at
+			FROM original o
+			JOIN mom_mes.mes_task_report r ON (r.tenant_id,r.factory_code,r.task_code) = (#{tenant},#{factory},o.order_code)
+			WHERE r.del_flag IS DISTINCT FROM '1'
+			UNION ALL
+			SELECT 'NG', r.id, r.request_id, r.arrange_code, r.produce_task_code,
+				r.report_mode, r.report_unit, r.unqualified_num, o.order_code, o.terminal_code,
+				coalesce(r.timing_accepted_at,r.report_time,r.create_time)
+			FROM original o
+			JOIN mom_mes.mes_task_report_unqualified r
+				ON (r.tenant_id,r.factory_code,r.task_code) = (#{tenant},#{factory},o.order_code)
+			WHERE r.del_flag IS DISTINCT FROM '1'
+		), candidates AS (
+			SELECT r.*,
+				coalesce(r.produce_task_code = r.terminal_code
+					AND NOT coalesce(isfinite(r.reported_at),false),false) AS blocks_node_read,
+				CASE WHEN r.produce_task_code = r.terminal_code AND r.reported_at IS NULL THEN '末序原报工缺全部业务时点'
+					WHEN r.produce_task_code = r.terminal_code AND NOT isfinite(r.reported_at) THEN '末序原报工没有有限业务时点'
+					WHEN nullif(btrim(r.produce_task_code),'') IS NULL THEN '原报工缺少工序任务编码'
+					WHEN (SELECT count(*) FROM mom_mes.mes_produce_task p
+						WHERE (p.tenant_id,p.factory_code,p.task_code,p.code)
+							= (#{tenant},#{factory},r.order_code,r.produce_task_code)) != 1
+						OR NOT EXISTS (
+							SELECT 1 FROM mom_mes.mes_produce_task p
+							JOIN frozen_nodes n ON (n.order_code,n.node_code,n.process_code) = (p.task_code,p.source_route_node_code,p.route_code)
+							WHERE (p.tenant_id,p.factory_code,p.task_code,p.code,p.del_flag)
+								= (#{tenant},#{factory},r.order_code,r.produce_task_code,'0')
+								AND NOT EXISTS (
+									SELECT 1 FROM mom_mes.mes_produce_task sibling
+									WHERE (sibling.tenant_id,sibling.factory_code,sibling.task_code,sibling.source_route_node_code)
+										= (p.tenant_id,p.factory_code,p.task_code,p.source_route_node_code) AND sibling.id != p.id
+								)
+						)
+						THEN '原报工无法唯一关联原工单的稳定工序节点'
+				END AS reason
+			FROM originals r
+			WHERE NOT coalesce(isfinite(r.reported_at),false)
+				OR (r.reported_at &gt;= #{fromAt} AND r.reported_at &lt; #{toAt})
+		)
+		SELECT r.source_kind, r.id::text AS report_id, nullif(btrim(r.request_id),'') AS request_id,
+			nullif(btrim(r.arrange_code),'') AS arrange_code,
+			CASE WHEN isfinite(r.reported_at) THEN r.reported_at END AS reported_at, nullif(btrim(r.report_mode),'') AS mode,
+			nullif(btrim(r.report_unit),'') AS unit,
+			CASE WHEN r.quantity &gt; 0 AND r.quantity &lt; 'Infinity'::numeric THEN r.quantity END AS quantity,
+			r.reason, r.blocks_node_read
+		FROM candidates r WHERE r.reason IS NOT NULL
+		ORDER BY r.blocks_node_read DESC, reported_at NULLS FIRST, r.source_kind, r.id
+		LIMIT #{limit}
+	</select>
+</mapper>

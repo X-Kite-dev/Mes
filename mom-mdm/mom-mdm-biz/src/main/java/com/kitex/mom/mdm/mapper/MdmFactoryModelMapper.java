@@ -1,7 +1,8 @@
 package com.kitex.mom.mdm.mapper;
 
-import com.kitex.mom.mdm.dto.MdmReportRuleOption;
+import com.baomidou.mybatisplus.annotation.InterceptorIgnore;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.kitex.mom.mdm.dto.MdmReportRuleOption;
 import com.kitex.mom.mdm.entity.MdmFactoryModelEntity;
 import com.kitex.mom.mdm.vo.MdmFactoryModelAncestorVO;
 import org.apache.ibatis.annotations.Mapper;
@@ -32,6 +33,17 @@ public interface MdmFactoryModelMapper extends BaseMapper<MdmFactoryModelEntity>
      * 查询指定类型的所有节点
      */
     List<MdmFactoryModelEntity> selectByType(@Param("type") String type);
+
+    /**
+     * 按已校验的登录租户和用户查找可读工厂。查询自身限定组织，切换工厂时不受上一工厂的请求头影响。
+     *
+     * @param tenantId 当前登录租户
+     * @param userId 当前实名用户
+     * @return 编码唯一且具有有效授权的启用工厂
+     */
+    @InterceptorIgnore(tenantLine = "true", dataPermission = "true")
+    List<MdmFactoryModelEntity> selectAuthorizedFactories(@Param("tenantId") Long tenantId,
+                                                         @Param("userId") Long userId);
 
     /**
      * 沿已确认的工厂根节点和启用祖先查询同租户指定类型子节点。

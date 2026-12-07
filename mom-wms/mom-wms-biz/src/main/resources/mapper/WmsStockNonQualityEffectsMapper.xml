@@ -1,0 +1,257 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.kitex.mom.wms.agent.mapper.WmsStockNonQualityEffectsMapper">
+	<!-- 原件及每层关联均用真实租户、工厂、实际仓和业务主键限定。调用服务先验仓权。 -->
+	<select id="stock" resultType="com.kitex.mom.wms.agent.mapper.WmsStockNonQualityEffectsMapper$Stock">
+		SELECT s.site_code AS site, s.mat_code AS material, s.mat_batch AS batch, s.mat_unit AS unit,
+		       CASE WHEN s.mat_num::text NOT IN ('NaN', 'Infinity', '-Infinity') THEN s.mat_num::numeric END AS qty,
+		       s.del_flag::text AS deleted
+		FROM mom_wms.wms_live_stock s
+		WHERE (s.tenant_id, s.factory_code, s.warehouse_code, s.id)
+			= (#{scope.tenantId}, #{scope.factoryCode}, #{query.warehouseCode}, #{query.stockId})
+	</select>
+
+	<select id="canReadAllocationReceipts" resultType="boolean">
+		SELECT COALESCE(pg_catalog.has_function_privilege(
+			pg_catalog.to_regprocedure('mom_wms.read_allocation_stock_evidence_475(bigint,text,text,bigint,bigint)'),
+			'EXECUTE'), false)
+			AND EXISTS (
+				SELECT 1 FROM pg_catalog.pg_attribute a
+				WHERE a.attrelid = pg_catalog.to_regclass('mom_wms.wms_inout_flow')
+					AND a.attname = 'target_stock_id' AND a.attnum &gt; 0 AND NOT a.attisdropped
+			)
+	</select>
+
+	<select id="canReadCountApprovals" resultType="boolean">
+		SELECT COALESCE(pg_catalog.has_table_privilege(
+			pg_catalog.to_regclass('mom_wms.wms_inventory_adjustment_approval'), 'SELECT'), false)
+	</select>
+
+	<!-- 普通出库用实际扣库键；入库用第475节的出生键或原超量退回的专用库存键。 -->
+	<select id="allocationFlows" resultType="com.kitex.mom.wms.agent.mapper.WmsStockNonQualityEffectsMapper$AllocationFlow">
+		SELECT f.id AS flow_id, b.id AS bill_id, b.bill_no,
+		       b.old_warehouse_code AS source_warehouse, b.new_warehouse_code AS target_warehouse,
+		       b.allocation_state, b.source_deducted, b.issue_time, f.operate_type AS direction,
+		       f.transfer_action AS action, f.source_stock_id, f.target_stock_id, f.source_flow_id,
+		       f.site_code AS site, f.mat_code AS material, f.mat_batch AS batch, f.mat_unit AS unit,
+		       CASE WHEN f.mat_num::text NOT IN ('NaN', 'Infinity', '-Infinity')
+		           THEN f.mat_num::text::numeric END AS qty,
+		       f.create_time AS occurred_at, f.del_flag::text AS deleted,
+		       COALESCE(f.transfer_action = 'ISSUE' AND EXISTS (
+		           SELECT 1 FROM mom_wms.wms_inout_flow sibling
+		           WHERE (sibling.tenant_id, sibling.factory_code, sibling.warehouse_code, sibling.bill_id,
+		                  sibling.source_stock_id) = (f.tenant_id, f.factory_code, f.warehouse_code, f.bill_id,
+		                                              f.source_stock_id)
+		               AND sibling.id != f.id AND sibling.del_flag = '0' AND sibling.bill_type = 'allocation'
+		               AND sibling.operate_type = 'out' AND sibling.transfer_action = 'ISSUE'
+		       ), false) AS duplicate_issue
+		FROM mom_wms.wms_inout_flow f
+		LEFT JOIN mom_wms.wms_allocation_bill b
+			ON (b.tenant_id, b.factory_code, b.id, b.bill_no) = (f.tenant_id, f.factory_code, f.bill_id, f.bill_no)
+			AND b.del_flag = '0'
+			AND CASE WHEN f.operate_type = 'out' OR f.transfer_action IN ('CANCEL_RETURN', 'OVER_RETURN')
+				THEN b.old_warehouse_code = f.warehouse_code ELSE b.new_warehouse_code = f.warehouse_code END
+		WHERE (f.tenant_id, f.factory_code, f.warehouse_code)
+			= (#{scope.tenantId}, #{scope.factoryCode}, #{query.warehouseCode})
+			AND f.bill_type = 'allocation' AND f.stock_proof_type IS DISTINCT FROM 'ORGANIZATION_TRANSFER'
+			AND (
+				(#{outbound} AND f.operate_type = 'out' AND f.source_stock_id = #{query.stockId})
+				OR (#{outbound} AND f.operate_type = 'in' AND (
+					(f.transfer_action = 'CANCEL_RETURN' AND f.target_stock_id = #{query.stockId})
+					OR (f.transfer_action = 'OVER_RETURN' AND f.source_stock_id = #{query.stockId})
+				))
+				OR (#{inbound} AND f.operate_type = 'in' AND f.target_stock_id = #{query.stockId}
+					AND COALESCE(f.transfer_action, '') NOT IN ('CANCEL_RETURN', 'OVER_RETURN'))
+			)
+			AND (f.create_time &gt;= #{since} OR f.create_time IS NULL
+				OR (f.operate_type = 'in'
+					AND f.transfer_action IN ('RECEIVE', 'CANCEL_RETURN', 'OVER_ACCEPT', 'OVER_RETURN'))
+				OR (#{outbound} AND f.operate_type = 'out' AND f.transfer_action = 'ISSUE'
+					AND (b.last_receipt_time &gt;= #{since} OR b.return_time &gt;= #{since} OR b.finish_time &gt;= #{since})))
+		ORDER BY f.create_time NULLS FIRST, f.id
+		LIMIT #{limit}
+	</select>
+
+	<!-- 复用第475节既有读权限及出生校验。原单游标定位精确流水，输出仅采用该条凭证。 -->
+	<select id="allocationReceipts" resultType="com.kitex.mom.wms.agent.mapper.WmsStockNonQualityEffectsMapper$AllocationReceipt">
+		WITH lookup(warehouse_code, bill_id, source_flow_id, inbound_flow_id) AS MATERIALIZED (VALUES
+			<foreach collection="lookups" item="lookup" separator=",">
+				(#{lookup.warehouse}::text, #{lookup.billId}::bigint,
+				 #{lookup.sourceFlowId,jdbcType=BIGINT}::bigint, #{lookup.inboundFlowId,jdbcType=BIGINT}::bigint)
+			</foreach>
+		), selected AS MATERIALIZED (
+			SELECT DISTINCT f.id
+			FROM mom_wms.wms_inout_flow f
+			JOIN lookup k ON (f.warehouse_code, f.bill_id) = (k.warehouse_code, k.bill_id)
+				AND (f.source_flow_id = k.source_flow_id OR f.id = k.inbound_flow_id
+					OR (k.source_flow_id IS NOT NULL AND f.source_flow_id IS NULL))
+			WHERE (f.tenant_id, f.factory_code) = (#{scope.tenantId}, #{scope.factoryCode})
+				AND f.bill_type = 'allocation' AND f.operate_type = 'in'
+				AND f.stock_proof_type IS DISTINCT FROM 'ORGANIZATION_TRANSFER'
+			ORDER BY f.id
+			LIMIT #{limit}
+		)
+		SELECT f.id AS flow_id, f.bill_id, f.source_flow_id, f.warehouse_code AS warehouse,
+		       f.site_code AS site, f.transfer_action AS action, f.mat_code AS material,
+		       f.mat_batch AS batch, f.mat_unit AS unit,
+		       CASE WHEN f.mat_num::text NOT IN ('NaN', 'Infinity', '-Infinity')
+		           THEN f.mat_num::text::numeric END AS qty,
+		       f.create_time AS occurred_at, (proof.doc -&gt;&gt; 'sourceFlowId')::bigint AS proved_source_flow_id,
+		       s.id AS proved_stock_id, proof.doc -&gt;&gt; 'originStatus' AS origin_status,
+		       CASE WHEN s.mat_num::text NOT IN ('NaN', 'Infinity', '-Infinity')
+		           THEN s.mat_num::numeric END AS current_qty,
+		       s.del_flag::text AS deleted
+		FROM selected ids
+		JOIN mom_wms.wms_inout_flow f ON f.id = ids.id
+		LEFT JOIN LATERAL (
+			SELECT r.doc
+			FROM jsonb_array_elements(mom_wms.read_allocation_stock_evidence_475(
+				f.tenant_id, f.factory_code, f.warehouse_code, f.bill_id,
+				CASE WHEN f.id &gt; 1 THEN f.id - 1 END
+			) -&gt; 'records') AS r(doc)
+			WHERE r.doc -&gt;&gt; 'flowId' = f.id::text
+		) proof ON true
+		LEFT JOIN mom_wms.wms_live_stock s
+			ON (s.tenant_id, s.factory_code, s.warehouse_code, s.id)
+				= (f.tenant_id, f.factory_code, f.warehouse_code, (proof.doc -&gt;&gt; 'targetStockId')::bigint)
+			AND s.del_flag IN ('0', '1')
+		ORDER BY f.id
+	</select>
+
+	<sql id="countBill">
+		<choose>
+			<when test="outbound">mom_wms.wms_out_bill</when>
+			<otherwise>mom_wms.wms_in_bill</otherwise>
+		</choose>
+	</sql>
+	<sql id="oppositeCountBill">
+		<choose>
+			<when test="outbound">mom_wms.wms_in_bill</when>
+			<otherwise>mom_wms.wms_out_bill</otherwise>
+		</choose>
+	</sql>
+	<sql id="countBillDetail">
+		<choose>
+			<when test="outbound">mom_wms.wms_out_bill_detail</when>
+			<otherwise>mom_wms.wms_in_bill_detail</otherwise>
+		</choose>
+	</sql>
+
+	<!-- 盘点明细数是所在库位或批次的汇总。仅以已过账的逐库存行流水给原库存记调账量。 -->
+	<select id="countFlows" resultType="com.kitex.mom.wms.agent.mapper.WmsStockNonQualityEffectsMapper$CountFlow">
+		<bind name="direction" value="outbound ? 'out' : 'in'"/>
+		<bind name="stockProof" value="outbound ? 'OUTBOUND' : 'INBOUND'"/>
+		WITH selected AS MATERIALIZED (
+			SELECT f.* FROM mom_wms.wms_inout_flow f
+			WHERE (f.tenant_id, f.factory_code, f.warehouse_code, f.source_stock_id)
+				= (#{scope.tenantId}, #{scope.factoryCode}, #{query.warehouseCode}, #{query.stockId})
+				AND f.bill_type IN ('inventory', 'other_inventory') AND f.operate_type = #{direction}
+				AND (f.create_time &gt;= #{since} OR f.create_time IS NULL
+				<if test="!outbound">
+					OR (f.bill_type = 'other_inventory' AND f.stock_proof_type = 'INBOUND'
+						AND (f.source_in_bill_id, f.source_in_bill_detail_id) = (f.bill_id, f.bill_detail_id))
+				</if>
+				)
+			ORDER BY f.create_time NULLS FIRST, f.id
+			LIMIT #{limit}
+		)
+		SELECT f.id AS flow_id, p.id AS plan_id, p.plan_no,
+		       CASE WHEN p.id IS NOT NULL THEN d.id END AS line_id,
+		       b.id AS bill_id, b.bill_no, l.id AS bill_line_id, f.site_code AS site,
+		       f.mat_code AS material, f.mat_batch AS batch, f.mat_unit AS unit,
+		       CASE WHEN f.mat_num::text NOT IN ('NaN', 'Infinity', '-Infinity')
+		           THEN f.mat_num::text::numeric END AS qty,
+		       f.create_time AS occurred_at,
+		       COALESCE(f.del_flag = '0' AND f.bill_type = 'other_inventory' AND b.state = '2'
+		           AND f.stock_proof_type = #{stockProof} AND f.source_flow_id IS NULL
+		           AND b.bill_no = 'IC-' || d.id AND NULLIF(btrim(p.plan_no), '') IS NOT NULL
+		           AND p.status = '1' AND p.handle_state IN ('0', '1')
+		           AND d.status = '1' AND d.pl_status = '1'
+		           AND (d.site_code, d.mat_code, d.mat_unit) = (f.site_code, f.mat_code, f.mat_unit)
+		           AND (NULLIF(btrim(d.mat_batch), '') IS NULL OR d.mat_batch = f.mat_batch)
+		           AND (l.site_code, l.mat_code, l.mat_unit) = (f.site_code, f.mat_code, f.mat_unit)
+		           AND (NULLIF(btrim(l.mat_batch), '') IS NULL OR l.mat_batch = f.mat_batch)
+		           AND approval.status = 'POSTED' AND approval.posted_time &gt;= f.create_time
+		           AND (approval.expected_current_number, approval.expected_inventory_num)
+		               = (d.current_number, d.inventory_num)
+		           <if test="!outbound">
+		           	AND (f.source_in_bill_id, f.source_in_bill_detail_id) = (b.id, l.id)
+		           	AND EXISTS (
+		           		SELECT 1 FROM mom_wms.wms_live_stock s
+		           		WHERE (s.tenant_id, s.factory_code, s.warehouse_code, s.id)
+		           			= (f.tenant_id, f.factory_code, f.warehouse_code, f.source_stock_id)
+		           			AND (s.source_in_bill_id, s.source_in_bill_detail_id, s.site_code, s.mat_code, s.mat_unit)
+		           				= (b.id, l.id, f.site_code, f.mat_code, f.mat_unit)
+		           			AND s.mat_batch IS NOT DISTINCT FROM f.mat_batch AND s.del_flag IN ('0', '1')
+		           	)
+		           </if>
+		           AND proof.valid AND proof.line_qty = l.mat_num::text::numeric
+		           AND proof.bill_qty &gt; 0 AND proof.bill_qty =
+		           <choose>
+		           	<when test="outbound">d.current_number::text::numeric - d.inventory_num::text::numeric</when>
+		           	<otherwise>d.inventory_num::text::numeric - d.current_number::text::numeric</otherwise>
+		           </choose>
+		           AND NOT EXISTS (
+		               SELECT 1 FROM <include refid="oppositeCountBill"/> o
+		               WHERE (o.tenant_id, o.factory_code, o.warehouse_code, o.document_table, o.document_id)
+		                   = (b.tenant_id, b.factory_code, b.warehouse_code, b.document_table, b.document_id)
+		                   AND o.del_flag = '0'
+		           )
+		           AND NOT EXISTS (
+		               SELECT 1 FROM <include refid="countBill"/> o
+		               WHERE (o.tenant_id, o.factory_code, o.warehouse_code, o.document_table, o.document_id)
+		                   = (b.tenant_id, b.factory_code, b.warehouse_code, b.document_table, b.document_id)
+		                   AND o.del_flag = '0' AND o.id != b.id
+		           ), false) AS formally_posted
+		FROM selected f
+		LEFT JOIN <include refid="countBill"/> b
+			ON (b.tenant_id, b.factory_code, b.warehouse_code, b.id, b.bill_no, b.bill_type)
+				= (f.tenant_id, f.factory_code, f.warehouse_code, f.bill_id, f.bill_no, f.bill_type)
+			AND b.document_table = 'wms_inventory_detail' AND b.del_flag = '0'
+		LEFT JOIN mom_wms.wms_inside_inventory_plan_detail d
+			ON (d.tenant_id, d.factory_code, d.warehouse_code, d.id)
+				= (b.tenant_id, b.factory_code, b.warehouse_code, b.document_id)
+			AND d.del_flag = '0'
+		LEFT JOIN mom_wms.wms_inside_inventory_plan p
+			ON (p.tenant_id, p.factory_code, p.warehouse_code, p.id)
+				= (d.tenant_id, d.factory_code, d.warehouse_code, d.plan_id)
+			AND p.del_flag = '0'
+		LEFT JOIN <include refid="countBillDetail"/> l
+			ON (l.tenant_id, l.factory_code, l.warehouse_code, l.bill_id, l.id)
+				= (b.tenant_id, b.factory_code, b.warehouse_code, b.id, f.bill_detail_id)
+			AND l.del_flag = '0'
+		LEFT JOIN LATERAL (
+			SELECT a.status, a.posted_time, a.expected_current_number, a.expected_inventory_num
+			FROM mom_wms.wms_inventory_adjustment_approval a
+			WHERE (a.tenant_id, a.factory_code, a.warehouse_code, a.plan_id, a.plan_detail_id)
+				= (d.tenant_id, d.factory_code, d.warehouse_code, p.id, d.id)
+				AND a.del_flag = '0'
+			ORDER BY a.id DESC LIMIT 1
+		) approval ON true
+		LEFT JOIN LATERAL (
+			SELECT SUM(q.qty) AS bill_qty, SUM(q.qty) FILTER (WHERE q.bill_detail_id = l.id) AS line_qty,
+			       COUNT(DISTINCT q.operation_request_id) = COUNT(*) AND BOOL_AND(q.valid) AS valid
+			FROM (
+				SELECT m.bill_detail_id, m.operation_request_id,
+				       CASE WHEN m.mat_num::text NOT IN ('NaN', 'Infinity', '-Infinity')
+				           THEN m.mat_num::text::numeric END AS qty,
+				       COALESCE(m.del_flag = '0' AND m.stock_proof_type = #{stockProof}
+				           AND m.bill_no = b.bill_no AND m.source_stock_id &gt; 0 AND m.source_flow_id IS NULL
+				           AND m.mat_num &gt; 0 AND m.mat_num::text NOT IN ('NaN', 'Infinity', '-Infinity')
+				           AND (m.site_code, m.mat_code, m.mat_unit) = (d.site_code, d.mat_code, d.mat_unit)
+				           AND (NULLIF(btrim(d.mat_batch), '') IS NULL OR m.mat_batch = d.mat_batch)
+				           AND m.operation_request_id =
+				           <choose>
+				           	<when test="outbound">'OUT-STOCK:' || m.bill_detail_id || ':' || m.source_stock_id</when>
+				           	<otherwise>'IN-STOCK:' || m.bill_detail_id</otherwise>
+				           </choose>
+				           , false) AS valid
+				FROM mom_wms.wms_inout_flow m
+				WHERE (m.tenant_id, m.factory_code, m.warehouse_code, m.bill_id)
+					= (b.tenant_id, b.factory_code, b.warehouse_code, b.id)
+					AND m.bill_type = 'other_inventory' AND m.operate_type = #{direction}
+			) q
+		) proof ON true
+		ORDER BY f.create_time NULLS FIRST, f.id
+	</select>
+</mapper>

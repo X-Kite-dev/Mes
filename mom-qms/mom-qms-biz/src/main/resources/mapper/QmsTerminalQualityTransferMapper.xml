@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.kitex.mom.qms.mapper.QmsTerminalQualityTransferMapper">
+	<select id="findMesOriginalInbound" resultType="com.kitex.mom.qms.mapper.QmsTerminalQualityTransferMapper$OriginalInbound" useCache="false">
+		WITH requested AS (
+			<choose>
+				<when test="reportIds != null and reportIds.size &gt; 0">
+					SELECT DISTINCT v.id FROM (VALUES
+					<foreach collection="reportIds" item="id" separator=",">
+						(CAST(#{id} AS bigint))
+					</foreach>
+					) AS v(id) WHERE v.id &gt; 0
+				</when>
+				<otherwise>SELECT CAST(NULL AS bigint) AS id WHERE FALSE</otherwise>
+			</choose>
+		), report_origins AS (
+			SELECT k.id AS requested_id, r.id AS report_id, r.tenant_id, r.factory_code,
+			       r.task_code, r.produce_task_code, r.arrange_code, r.mat_code, r.report_unit,
+			       r.request_id, r.transfer_code, r.report_num, origin.id AS report_birth_id,
+			       origin.created_xid, origin.facts AS original_report
+			FROM requested k
+			LEFT JOIN mom_mes.mes_task_report r
+			  ON (r.id, r.tenant_id, r.factory_code) = (k.id, #{tenant}, #{factory})
+			 AND r.del_flag = '0' AND r.execution_kind = 'NORMAL' AND r.route_return_id IS NULL
+			LEFT JOIN mom_mes.mes_production_output_birth origin
+			  ON (origin.source_id, origin.tenant_id, origin.factory_code, origin.output_kind)
+			   = (r.id, r.tenant_id, r.factory_code, 'GOOD')
+		), stock_origins AS (
+			SELECT o.requested_id, b.stock_id, b.report_birth_id, b.created_xid,
+			       b.facts AS original_stock, b.arrange_facts AS original_dispatch,
+			       count(*) OVER (PARTITION BY o.requested_id) AS matches
+			FROM report_origins o
+			JOIN mom_mes.mes_production_good_stock_birth b
+			  ON (b.tenant_id, b.factory_code, b.source_report_id) = (o.tenant_id, o.factory_code, o.report_id)
+		), flow_origins AS (
+			<!-- 后续流水与报工不是同一事务，不能改写首次线边库记账或当作其替代凭证。 -->
+			SELECT o.requested_id, b.stock_id, b.original_stock, b.original_dispatch, f.flow_id,
+			       f.facts AS original_flow, count(*) OVER (PARTITION BY o.requested_id) AS matches
+			FROM report_origins o
+			JOIN stock_origins b ON b.requested_id = o.requested_id AND b.matches = 1
+			 AND (b.report_birth_id, b.created_xid) = (o.report_birth_id, o.created_xid)
+			JOIN mom_mes.mes_production_good_flow_birth f
+			  ON (f.tenant_id, f.factory_code, f.source_stock_id, f.source_report_id, f.created_xid)
+			   = (o.tenant_id, o.factory_code, b.stock_id, o.report_id, o.created_xid)
+			 AND f.facts-&gt;&gt;'operate_type' = 'in' AND f.facts-&gt;&gt;'biz_type' = 'process_product_in'
+		), verified AS (
+			SELECT o.requested_id, f.stock_id, f.flow_id, i.operate_num, i.create_time
+			FROM report_origins o
+			JOIN flow_origins f ON f.requested_id = o.requested_id AND f.matches = 1
+			JOIN mom_mes.mes_warehouse_inout i
+			  ON (i.id, i.tenant_id, i.factory_code, i.source_stock_id, i.source_report_id)
+			   = (f.flow_id, o.tenant_id, o.factory_code, f.stock_id, o.report_id)
+			WHERE o.report_num &gt; 0 AND NULLIF(btrim(o.report_unit), '') IS NOT NULL
+			  AND i.operate_num = o.report_num AND i.stock_before_num = 0 AND i.stock_after_num = i.operate_num
+			  AND i.bill_id = o.report_id AND i.bill_no = o.arrange_code AND i.produce_task_code = o.produce_task_code
+			  AND i.mat_code = o.mat_code AND i.mat_unit = o.report_unit
+			  AND i.resource_no IS NOT DISTINCT FROM o.request_id
+			  AND i.mat_barcode IS NOT DISTINCT FROM o.transfer_code
+			  AND i.mat_batch IS NOT DISTINCT FROM (f.original_dispatch-&gt;&gt;'batch_no')
+			  AND i.site_code = f.original_dispatch-&gt;&gt;'route_code' AND i.create_time IS NOT NULL
+			  AND (i.operate_type, i.biz_type, i.stock_proof_version, i.allocation_policy, i.del_flag)
+			    = ('in', 'process_product_in', 'STOCK_LINE_V1', 'NEW_STOCK_LINE', '0')
+			  AND f.original_dispatch @&gt; jsonb_build_object('tenant_id', o.tenant_id, 'factory_code', o.factory_code,
+			      'code', o.arrange_code, 'task_code', o.task_code, 'produce_task_code', o.produce_task_code,
+			      'mat_code', o.mat_code, 'last_route', TRUE)
+			  AND f.original_stock-&gt;&gt;'mat_detail_type' IN ('PRODUCT', 'SEMI_FINISHED')
+			  AND f.original_stock @&gt; jsonb_build_object('id', f.stock_id, 'tenant_id', o.tenant_id,
+			      'factory_code', o.factory_code, 'source_report_id', o.report_id, 'bill_no', o.arrange_code,
+			      'produce_task_code', o.produce_task_code, 'mat_code', o.mat_code, 'mat_unit', o.report_unit,
+			      'site_code', i.site_code, 'route_code', i.site_code, 'mat_batch', i.mat_batch,
+			      'mat_barcode', i.mat_barcode, 'num', i.operate_num, 'del_flag', '0')
+			  AND o.original_report @&gt; jsonb_build_object('id', o.report_id, 'tenant_id', o.tenant_id,
+			      'factory_code', o.factory_code, 'task_code', o.task_code, 'produce_task_code', o.produce_task_code,
+			      'arrange_code', o.arrange_code, 'mat_code', o.mat_code, 'report_unit', o.report_unit,
+			      'transfer_code', o.transfer_code, 'request_id', o.request_id, 'report_num', i.operate_num,
+			      'execution_kind', 'NORMAL', 'del_flag', '0')
+			  <!-- 核原流水关键字段，避免后续新增列使历史完整原文失配。 -->
+			  AND f.original_flow @&gt; jsonb_build_object('id', i.id, 'tenant_id', i.tenant_id, 'factory_code', i.factory_code,
+			      'source_stock_id', i.source_stock_id, 'source_report_id', i.source_report_id,
+			      'bill_id', i.bill_id, 'bill_no', i.bill_no, 'produce_task_code', i.produce_task_code,
+			      'mat_code', i.mat_code, 'mat_unit', i.mat_unit, 'mat_barcode', i.mat_barcode, 'mat_batch', i.mat_batch,
+			      'site_code', i.site_code, 'resource_no', i.resource_no, 'operate_type', i.operate_type, 'biz_type', i.biz_type,
+			      'stock_proof_version', i.stock_proof_version, 'allocation_policy', i.allocation_policy, 'del_flag', i.del_flag,
+			      'operate_num', i.operate_num, 'stock_before_num', i.stock_before_num, 'stock_after_num', i.stock_after_num,
+			      'create_time', i.create_time)
+		)
+		SELECT CAST(o.requested_id AS varchar) AS report_id,
+		       CASE WHEN v.flow_id IS NOT NULL THEN 'VERIFIED' ELSE 'PENDING' END AS state,
+		       o.report_unit AS unit, v.operate_num AS quantity, CAST(o.report_birth_id AS varchar) AS report_birth_id,
+		       CAST(v.stock_id AS varchar) AS stock_id, CAST(v.flow_id AS varchar) AS flow_id, v.create_time AS moved_at,
+		       CASE WHEN v.flow_id IS NOT NULL THEN NULL
+		            WHEN o.report_id IS NULL THEN '未找到当前工厂的原正常报工'
+		            WHEN o.report_birth_id IS NULL THEN '缺原报工出生凭证'
+		            ELSE '缺同事务唯一末序库存出生及原入库流水，或原件不一致' END AS issue
+		FROM report_origins o
+		LEFT JOIN verified v ON v.requested_id = o.requested_id
+		ORDER BY o.requested_id
+	</select>
+</mapper>

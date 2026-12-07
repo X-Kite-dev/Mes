@@ -143,13 +143,20 @@ public class MdmMatUnitConversionServiceImpl extends ServiceImpl<MdmMatUnitConve
         require(!row.getNonStandardUnit().equals(row.getStandardUnit()), "同单位无需配置换算");
         require(row.getRatio() != null && row.getRatio().matches("[0-9]+(?:\\.[0-9]+)?")
                 && new BigDecimal(row.getRatio()).signum() > 0, "换算比率必须为大于0的普通十进制数");
+
+        // 校验物料的基本单位，并保留换算记录所需的名称和规格快照。
         List<MdmMaterialEntity> matches = materials.selectList(Wrappers.<MdmMaterialEntity>lambdaQuery()
-                .eq(MdmMaterialEntity::getTenantId, tenant).eq(MdmMaterialEntity::getFactoryCode, factory)
-                .eq(MdmMaterialEntity::getMaterialCode, row.getMatCode()).last("LIMIT 2"));
+                .select(MdmMaterialEntity::getBasicUnit, MdmMaterialEntity::getMaterialName,
+                        MdmMaterialEntity::getSpecificationModel)
+                .eq(MdmMaterialEntity::getTenantId, tenant)
+                .eq(MdmMaterialEntity::getFactoryCode, factory)
+                .eq(MdmMaterialEntity::getMaterialCode, row.getMatCode())
+                .last("LIMIT 2"));
         require(matches.size() == 1, "物料未唯一归属当前工厂");
-        require(Objects.equals(matches.get(0).getBasicUnit(), row.getStandardUnit()), "标准单位必须为物料的基本单位");
-        row.setMatName(matches.get(0).getMaterialName());
-        row.setMatSpec(matches.get(0).getSpecificationModel());
+        MdmMaterialEntity material = matches.get(0);
+        require(Objects.equals(material.getBasicUnit(), row.getStandardUnit()), "标准单位必须为物料的基本单位");
+        row.setMatName(material.getMaterialName());
+        row.setMatSpec(material.getSpecificationModel());
     }
 
     /** 旧非法比例可以修复，但仍需经过工程引用保护，不将旧值猜成0。 */

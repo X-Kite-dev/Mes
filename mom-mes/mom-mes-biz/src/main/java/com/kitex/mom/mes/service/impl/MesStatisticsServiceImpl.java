@@ -65,7 +65,8 @@ public class MesStatisticsServiceImpl implements MesStatisticsService {
     @Override
     public List<WorkOrderStatisticsDTO> getWorkOrderStatistics(MesStatisticsRange range) {
         // 到期工单队列的当前执行状态；无计划结束时间不归入任何日期，不回退到建单日。
-        List<MesTaskEntity> tasks = taskService.list(timeFilter(MesTaskEntity::getPlanEndDate, range));
+        List<MesTaskEntity> tasks = taskService.list(timeFilter(MesTaskEntity::getPlanEndDate, range)
+                .select(MesTaskEntity::getPlanEndDate, MesTaskEntity::getStatus, MesTaskEntity::getFinishTime));
         Map<LocalDate, List<MesTaskEntity>> tasksByDate = tasks.stream()
                 .collect(Collectors.groupingBy(task -> task.getPlanEndDate().toLocalDate()));
         LocalDateTime observedAt = LocalDateTime.now();
@@ -282,10 +283,7 @@ public class MesStatisticsServiceImpl implements MesStatisticsService {
     /** {@inheritDoc} */
     @Override
     public Map<String, Object> getTaskNum(MesStatisticsRange range) {
-        // 查询指定时间范围内的工单
-        List<MesTaskEntity> tasks = taskService.list(timeFilter(MesTaskEntity::getCreateTime, range));
-
-        long currentSum = tasks.size();
+        long currentSum = taskService.count(timeFilter(MesTaskEntity::getCreateTime, range));
 
         Map<String, Object> result = new HashMap<>();
         result.put("currentMonthSum", String.valueOf(currentSum));
@@ -341,6 +339,8 @@ public class MesStatisticsServiceImpl implements MesStatisticsService {
     @Override
     public List<MesTaskProcessVO> getTaskProgressList(MesStatisticsRange range, Integer limit) {
         List<MesTaskEntity> tasks = taskService.list(timeFilter(MesTaskEntity::getCreateTime, range)
+                .select(MesTaskEntity::getCode, MesTaskEntity::getStatus, MesTaskEntity::getNoticeNum,
+                        MesTaskEntity::getCompleteNum)
                 .orderByDesc(MesTaskEntity::getCreateTime, MesTaskEntity::getId)
                 .last("LIMIT " + (limit != null ? limit : 10)));
 

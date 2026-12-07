@@ -1,0 +1,637 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.kitex.mom.qms.mapper.QmsTerminalQualityDispositionMapper">
+	<resultMap id="disposition" type="com.kitex.mom.qms.mapper.QmsTerminalQualityDispositionMapper$Disposition">
+		<constructor>
+			<arg column="source_kind" javaType="java.lang.String"/>
+			<arg column="report_id" javaType="java.lang.String"/>
+			<arg column="state" javaType="java.lang.String"/>
+			<arg column="quantity" javaType="java.math.BigDecimal"/>
+			<arg column="quality_event_id" javaType="java.lang.String"/>
+			<arg column="rework_report_id" javaType="java.lang.String"/>
+			<arg column="completion_version" javaType="java.lang.String"/>
+			<arg column="disposition_receipt_id" javaType="java.lang.String"/>
+			<arg column="verification_receipt_id" javaType="java.lang.String"/>
+			<arg column="reason" javaType="java.lang.String"/>
+		</constructor>
+	</resultMap>
+
+	<!-- 缺一项权限即保留待核，避免将未读取实际处置误认作不存在处置。 -->
+	<select id="available" resultType="boolean" useCache="false">
+		SELECT NOT EXISTS (
+				SELECT 1 FROM (VALUES ('mom_mes'), ('mom_qms')) AS required(name)
+				LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = required.name
+				WHERE coalesce(has_schema_privilege(n.oid, 'USAGE'), false) = false
+			)
+			AND
+			NOT EXISTS (
+				SELECT 1 FROM (VALUES
+					('mom_mes.mes_task'),
+					('mom_mes.mes_produce_task'),
+					('mom_mes.mes_task_report'),
+					('mom_mes.mes_task_report_unqualified'),
+					('mom_mes.mes_inventory_quality_case'),
+					('mom_mes.mes_case_disposition_receipt'),
+					('mom_mes.mes_warehouse_live_stock'),
+					('mom_mes.mes_warehouse_inout'),
+					('mom_mes.mes_wip_transfer'),
+					('mom_mes.mes_wip_transfer_operation'),
+					('mom_mes.mes_production_ng_capture'),
+					('mom_mes.mes_production_output_birth'),
+					('mom_mes.mes_task_arrange'),
+					('mom_mes.mes_quality_stock_proof'),
+					('mom_mes.mes_rework_piece_posting'),
+					('mom_mes.mes_rework_piece_execution'),
+					('mom_mes.mes_rework_piece_return'),
+					('mom_mes.mes_report_reverse_request'),
+					('mom_mes.mes_piece_rework_recall_intent'),
+					('mom_mes.mes_rework_completion_attempt'),
+					('mom_mes.mes_piece_rework_epoch_outbox'),
+					('mom_mes.mes_piece_rework_epoch_result_receipt'),
+					('mom_qms.qms_inspection_event'),
+					('mom_qms.qms_inspection_piece'),
+					('mom_qms.qms_inspection_piece_reinspection'),
+					('mom_qms.qms_rework_order'),
+					('mom_qms.qms_rework_result_outbox'),
+					('mom_qms.qms_piece_rework_epoch_result_outbox')
+				) AS relation(name)
+				WHERE coalesce(has_table_privilege(to_regclass(relation.name), 'SELECT'), false) = false
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM (VALUES
+					('mom_mes.manual_scrap_verified_source_543(bigint,text,bigint,text,text,text,numeric)'),
+					('mom_mes.piece_rework_completed_attempt_468(bigint,text,bigint)'),
+					('mom_qms.rework_piece_loss_fact_549(bigint,text,bigint,text,timestamp,bigint)')
+				) AS verifier(signature)
+				WHERE coalesce(has_function_privilege(to_regprocedure(verifier.signature), 'EXECUTE'), false) = false
+			)
+	</select>
+
+	<!-- 让步扩展缺原件权限时，仍可以用既有报废及返工查询。 -->
+	<select id="exceptionAvailable" resultType="boolean" useCache="false">
+		SELECT NOT EXISTS (
+			SELECT 1 FROM (VALUES
+				('mom_mes.mes_production_ng_stock_mutation'),
+				('mom_mes.mes_outsource_ng_reverse_527'),
+				('mom_qms.qms_bad_info'),
+				('mom_qms.qms_bad_info_detail'),
+				('mom_qms.qms_bad_operation'),
+				('mom_qms.qms_mrb_proposal'),
+				('mom_qms.qms_mes_receipt_reconcile')
+			) AS relation(name)
+			WHERE coalesce(has_table_privilege(to_regclass(relation.name), 'SELECT'), false) = false
+		)
+	</select>
+
+	<sql id="terminalOrigins">
+		WITH requested(source_kind, report_id) AS (
+			SELECT NULL::text, NULL::bigint WHERE false
+			<foreach collection="reportIds" item="id" nullable="true">
+				UNION ALL SELECT 'REPORT', CAST(#{id} AS bigint)
+			</foreach>
+			<foreach collection="ngIds" item="id" nullable="true">
+				UNION ALL SELECT 'NG', CAST(#{id} AS bigint)
+			</foreach>
+		), terminal AS (
+			SELECT t.id AS order_id, t.code AS order_code, t.mat_code, p.code AS operation_code
+			FROM mom_mes.mes_task t
+			JOIN mom_mes.mes_produce_task p
+				ON (p.tenant_id,p.factory_code,p.task_code,p.id,p.del_flag,p.last_route)
+					= (t.tenant_id,t.factory_code,t.code,#{operationId},'0',true)
+			WHERE (t.tenant_id,t.factory_code,t.id,t.del_flag) = (#{tenant},#{factory},#{orderId},'0')
+				AND (SELECT count(*) FROM requested) BETWEEN 1 AND 500
+				AND NOT EXISTS (
+					SELECT 1 FROM mom_mes.mes_produce_task other
+					WHERE (other.tenant_id,other.factory_code,other.task_code,other.del_flag,other.last_route)
+						= (t.tenant_id,t.factory_code,t.code,'0',true) AND other.id != p.id
+				)
+		), origin AS MATERIALIZED (
+			SELECT DISTINCT i.source_kind, i.report_id, t.*, r.report_mode, r.transfer_code AS identifier,
+				r.report_num AS quantity
+			FROM requested i CROSS JOIN terminal t
+			JOIN mom_mes.mes_task_report r
+				ON (r.tenant_id,r.factory_code,r.task_code,r.produce_task_code,r.mat_code,r.report_unit,r.del_flag)
+					= (#{tenant},#{factory},t.order_code,t.operation_code,t.mat_code,#{unit},'0')
+			WHERE i.source_kind = 'REPORT' AND r.id = i.report_id AND r.status = 'EFFECTIVE'
+				AND r.report_num = r.effective_report_num AND r.corrected_report_num = 0
+				AND r.report_num &gt; 0 AND r.report_num &lt; 'Infinity'::numeric
+			UNION ALL
+			SELECT DISTINCT i.source_kind, i.report_id, t.*, r.report_mode, r.transfer_code, r.unqualified_num
+			FROM requested i CROSS JOIN terminal t
+			JOIN mom_mes.mes_task_report_unqualified r
+				ON (r.tenant_id,r.factory_code,r.task_code,r.produce_task_code,r.mat_code,r.report_unit,r.del_flag)
+					= (#{tenant},#{factory},t.order_code,t.operation_code,t.mat_code,#{unit},'0')
+			WHERE i.source_kind = 'NG' AND r.id = i.report_id
+				AND r.unqualified_num &gt; 0 AND r.unqualified_num &lt; 'Infinity'::numeric
+		)
+	</sql>
+
+	<!-- 实物报废只依原 EXECUTE、独立 VERIFY_PASS、案件和真实库存凭证。审核制程单不再次产生报废。 -->
+	<sql id="scrapFacts">
+		, cases AS MATERIALIZED (
+			SELECT o.*, c.id AS case_id,
+				coalesce(c.quantity = o.quantity AND c.mat_code = o.mat_code AND c.mat_unit = #{unit}
+					AND (o.report_mode NOT IN ('ONE_CODE','PACKAGE_ONE_CODE')
+						OR (o.quantity = 1 AND nullif(btrim(o.identifier),'') IS NOT NULL AND c.mat_barcode = o.identifier)),
+					false) AS whole_origin
+			FROM origin o
+			JOIN mom_mes.mes_inventory_quality_case c
+				ON (c.tenant_id,c.factory_code,c.del_flag) = (#{tenant},#{factory},'0')
+				AND (
+					(o.source_kind = 'REPORT' AND c.source_report_id = o.report_id
+						AND coalesce(c.origin_type,'TRANSFER') = 'TRANSFER')
+					OR
+					(o.source_kind = 'NG' AND c.source_unqualified_report_id = o.report_id
+						AND c.origin_type = 'PRODUCTION_NG')
+				)
+		), scrap_proofs AS MATERIALIZED (
+			SELECT c.source_kind, c.report_id, x.id AS execution_id, x.quantity,
+				proof.body-&gt;&gt;'verificationId' AS verification_id
+			FROM cases c
+			JOIN mom_mes.mes_case_disposition_receipt x
+				ON (x.tenant_id,x.factory_code,x.case_id,x.stage,x.action,x.del_flag)
+					= (#{tenant},#{factory},c.case_id,'EXECUTE','SMASH','0')
+			CROSS JOIN LATERAL (
+				SELECT mom_mes.manual_scrap_verified_source_543(
+					#{tenant},#{factory},x.id,c.order_code,c.mat_code,#{unit},x.quantity
+				) AS body
+				WHERE c.whole_origin
+			) proof
+			WHERE x.quantity = c.quantity
+				AND proof.body-&gt;&gt;'reportId' = c.report_id::text
+				AND proof.body-&gt;&gt;'operationCode' = c.operation_code
+				AND proof.body-&gt;&gt;'caseId' = c.case_id::text
+		), dispositions AS MATERIALIZED (
+			SELECT c.source_kind, c.report_id, count(*) AS case_count, bool_and(c.whole_origin) AS whole_origin,
+				max(p.execution_id) AS execution_id, max(p.verification_id) AS verification_id,
+				max(p.quantity) AS quantity
+			FROM cases c LEFT JOIN scrap_proofs p
+				ON (p.source_kind,p.report_id) = (c.source_kind,c.report_id)
+			GROUP BY c.source_kind,c.report_id
+		)
+	</sql>
+
+	<!-- 现场执行先预约。独立复核实际扣隔离账并生放行后代，QMS 关闭时仍须指向相同决策及回执。 -->
+	<sql id="mrbAcceptance">
+		, acceptance_attempts AS MATERIALIZED (
+			SELECT c.source_kind, c.report_id, c.case_id, c.order_code, c.operation_code, c.mat_code,
+				c.quantity, c.report_mode, c.identifier, x.id AS execution_id, x.ncr_id, x.detail_id,
+				x.decision_key, x.decision_snapshot, x.action, x.operator_id AS executor_id,
+				x.operator_code AS executor_code, x.decider_id, x.decider_code, x.create_time AS executed_at,
+				v.id AS verification_id, v.result_stock_id, v.operator_code AS verifier_code,
+				v.create_time AS verified_at, v.request_id AS verify_request_id,
+				v.production_ng_created_xid AS verified_xid
+			FROM cases c
+			JOIN mom_mes.mes_case_disposition_receipt x
+				ON (x.tenant_id,x.factory_code,x.case_id,x.stage,x.del_flag) = (#{tenant},#{factory},c.case_id,'EXECUTE','0')
+				AND x.action IN ('RELEASE','CONCESSION')
+			JOIN mom_mes.mes_case_disposition_receipt v
+				ON (v.execution_receipt_id,v.tenant_id,v.factory_code,v.case_id,v.ncr_id,v.detail_id,
+					v.decision_key,v.stage,v.action,v.del_flag)
+					= (x.id,x.tenant_id,x.factory_code,x.case_id,x.ncr_id,x.detail_id,x.decision_key,'VERIFY_PASS',x.action,'0')
+			WHERE c.whole_origin AND (x.quantity,v.quantity) = (c.quantity,c.quantity)
+				AND (x.before_quantity,x.after_quantity,v.before_quantity,v.after_quantity)
+					= (c.quantity,c.quantity,c.quantity,0::numeric)
+				AND x.execution_receipt_id IS NULL AND x.result_stock_id IS NULL AND v.result_stock_id IS NOT NULL
+				AND x.previous_stock_receipt_id IS NULL AND v.previous_stock_receipt_id IS NULL
+				AND v.sequence_no = x.sequence_no + 1 AND v.create_time &gt;= x.create_time
+				AND x.decider_id &gt; 0 AND x.operator_id &gt; 0 AND v.operator_id &gt; 0
+				AND v.operator_id NOT IN (x.operator_id,x.decider_id) AND x.operator_id != x.decider_id
+				AND v.operator_code NOT IN (x.operator_code,x.decider_code) AND x.operator_code != x.decider_code
+				AND (v.decision_snapshot,v.decider_id,v.decider_code) = (x.decision_snapshot,x.decider_id,x.decider_code)
+				AND NOT EXISTS (
+					SELECT 1 FROM mom_mes.mes_case_disposition_receipt sibling
+					WHERE sibling.case_id = c.case_id AND (
+						(sibling.tenant_id,sibling.factory_code,sibling.del_flag) IS DISTINCT FROM (x.tenant_id,x.factory_code,'0')
+						OR sibling.sequence_no &gt; v.sequence_no
+						OR (sibling.sequence_no &lt; x.sequence_no AND (sibling.after_quantity != sibling.before_quantity
+							OR sibling.stage = 'VERIFY_PASS'))
+					)
+				)
+		), formal_acceptance AS MATERIALIZED (
+			SELECT a.*, c.tenant_id, c.factory_code, c.stock_id, c.source_stock_id, c.mat_batch, c.mat_barcode,
+				c.location_code, c.origin_type, c.source_snapshot, c.transfer_id, c.receipt_id, c.receiver_id, c.receiver_code,
+				c.reason, c.production_ng_capture_id, c.initial_inflow_id,
+				released.source_report_id, released.source_unqualified_report_id
+			FROM acceptance_attempts a
+			JOIN mom_mes.mes_inventory_quality_case c
+				ON (c.tenant_id,c.factory_code,c.id,c.del_flag) = (#{tenant},#{factory},a.case_id,'0')
+			JOIN mom_qms.qms_bad_info n
+				ON (n.tenant_id,n.factory_code,n.id,n.resource_task_id,n.del_flag,n.status,n.hold_sync_status)
+					= (c.tenant_id,c.factory_code,a.ncr_id,c.id,'0','CLOSED','SUCCESS')
+				AND n.resource_type = CASE a.source_kind WHEN 'NG' THEN 'MES_PRODUCTION_NG' ELSE 'MES_WIP_TRANSFER' END
+				AND (n.mat_code,n.quantity_unit,n.location_code,n.num,n.judged_num,n.disposed_num,n.closed_num,n.un_judge_num)
+					= (a.mat_code,#{unit},c.location_code,a.quantity,a.quantity,a.quantity,a.quantity,0::numeric)
+				AND n.batch_no IS NOT DISTINCT FROM c.mat_batch
+			JOIN mom_qms.qms_bad_info_detail d
+				ON (d.tenant_id,d.factory_code,d.id,d.bad_id,d.resource_type,d.resource_task_id,d.del_flag,d.status)
+					= (n.tenant_id,n.factory_code,a.detail_id,n.id,n.resource_type,c.id,'0','CLOSED')
+				AND (d.mat_code,d.quantity_unit,d.judge_num,d.handle_result,d.mes_decision_key,d.mes_decider_user_id,d.handle_person_id)
+					= (a.mat_code,#{unit},a.quantity,a.action,a.decision_key,a.decider_id,a.decider_code)
+				AND (d.mes_receipt_id,d.verification_result,d.mes_executor_code,d.verifier_code)
+					= (a.verification_id,'PASS',a.executor_code,a.verifier_code)
+				<!-- MES 回执跨服务传输保留到秒，回执身份仍按永久主键及原决策匹配。 -->
+				AND date_trunc('second',d.verification_time) = date_trunc('second',a.verified_at)
+				AND d.batch_no IS NOT DISTINCT FROM c.mat_batch AND d.procedure_piece_id IS NULL
+			JOIN mom_qms.qms_mrb_proposal p
+				ON (p.tenant_id,p.factory_code,p.id,p.bad_id,p.detail_id,p.status,p.del_flag)
+					= (n.tenant_id,n.factory_code,d.mrb_proposal_id,n.id,d.id,'APPLIED','0')
+				AND (p.execution_request_id,p.executor_id) = (a.decision_key,a.decider_id)
+			JOIN mom_qms.qms_mes_receipt_reconcile q
+				ON (q.tenant_id,q.factory_code,q.case_id,q.bad_id,q.detail_id,q.decision_key,q.del_flag)
+					= (n.tenant_id,n.factory_code,c.id,n.id,d.id,a.decision_key,'0')
+				AND q.decision_snapshot = a.decision_snapshot AND q.status != 'SUPERSEDED'
+			JOIN mom_mes.mes_warehouse_live_stock root
+				ON (root.tenant_id,root.factory_code,root.id,root.quality_case_id,root.quality_disposition_receipt_id)
+					= (c.tenant_id,c.factory_code,c.stock_id,c.id,a.verification_id)
+				AND (root.num,root.del_flag,root.status,root.inspection_status) = (0::numeric,'1','1','PENDING')
+				AND (root.mat_code,root.mat_unit,root.physical_location_code) = (a.mat_code,#{unit},c.location_code)
+				AND (root.mat_batch,root.mat_barcode,root.source_report_id,root.source_unqualified_report_id,root.production_ng_capture_id)
+					IS NOT DISTINCT FROM (c.mat_batch,c.mat_barcode,c.source_report_id,c.source_unqualified_report_id,c.production_ng_capture_id)
+				AND nullif(btrim(root.judge_status),'') IS NULL
+			JOIN mom_mes.mes_warehouse_live_stock released
+				ON (released.tenant_id,released.factory_code,released.id,released.quality_origin_case_id,released.quality_release_receipt_id)
+					= (c.tenant_id,c.factory_code,a.result_stock_id,c.id,a.verification_id)
+				AND (released.num,released.del_flag,released.status,released.inspection_status) = (a.quantity,'0','0','RELEASED')
+				AND (released.mat_code,released.mat_unit,released.physical_location_code,released.produce_task_code)
+					= (a.mat_code,#{unit},c.location_code,root.produce_task_code)
+				AND (released.mat_batch,released.mat_barcode,released.source_report_id,released.source_unqualified_report_id,released.production_ng_capture_id)
+					IS NOT DISTINCT FROM (c.mat_batch,c.mat_barcode,c.source_report_id,c.source_unqualified_report_id,c.production_ng_capture_id)
+				AND released.quality_case_id IS NULL AND released.quality_disposition_receipt_id IS NULL
+				AND nullif(btrim(released.judge_status),'') IS NULL
+			WHERE (a.action = 'RELEASE' OR (d.mes_concession_unrestricted IS TRUE AND nullif(btrim(d.handle_file),'') IS NOT NULL
+				AND a.decision_snapshot::jsonb-&gt;'concessionUnrestricted' = 'true'::jsonb
+				AND a.decision_snapshot::jsonb-&gt;&gt;'file' = d.handle_file))
+				AND (a.decision_snapshot::jsonb-&gt;&gt;'ncr',a.decision_snapshot::jsonb-&gt;&gt;'detail',
+					a.decision_snapshot::jsonb-&gt;&gt;'case',a.decision_snapshot::jsonb-&gt;&gt;'key',
+					a.decision_snapshot::jsonb-&gt;&gt;'action',a.decision_snapshot::jsonb-&gt;&gt;'deciderId')
+					= (n.id::text,d.id::text,c.id::text,a.decision_key,a.action,a.decider_id::text)
+				AND a.decision_snapshot::jsonb-&gt;'quantity' = to_jsonb(a.quantity)
+				AND NOT EXISTS (
+					SELECT 1 FROM mom_qms.qms_bad_info_detail other
+					WHERE (other.tenant_id,other.factory_code,other.bad_id,other.del_flag) = (n.tenant_id,n.factory_code,n.id,'0')
+						AND other.id != d.id
+				)
+				AND EXISTS (
+					SELECT 1 FROM mom_qms.qms_bad_operation op
+					WHERE (op.tenant_id,op.factory_code,op.bad_id,op.detail_id,op.ncr_no,op.request_id,
+						op.operation_type,op.before_status,op.after_status,op.del_flag)
+						= (n.tenant_id,n.factory_code,n.id,d.id,n.ncr_no,'MES-RECEIPT:' || a.execution_id,
+							'MES_SYNC','WAIT_EXECUTION','WAIT_VERIFY','0')
+				)
+				AND EXISTS (
+					SELECT 1 FROM mom_qms.qms_bad_operation op
+					WHERE (op.tenant_id,op.factory_code,op.bad_id,op.detail_id,op.ncr_no,op.request_id,
+						op.operation_type,op.before_status,op.after_status,op.del_flag)
+						= (n.tenant_id,n.factory_code,n.id,d.id,n.ncr_no,'MES-RECEIPT:' || a.verification_id,
+							'MES_SYNC','WAIT_VERIFY','CLOSED','0')
+				)
+				AND NOT EXISTS (
+					SELECT 1 FROM mom_mes.mes_inventory_quality_case successor
+					WHERE (successor.tenant_id,successor.factory_code,successor.source_stock_id,successor.del_flag)
+						= (c.tenant_id,c.factory_code,a.result_stock_id,'0')
+				)
+		), actual_acceptance AS (
+			<!-- 转运隔离由原实收回执和当前全量放行子库存证明，缺后代可核证据则保留待核。 -->
+			SELECT a.source_kind, a.report_id, a.execution_id, a.verification_id, a.action
+			FROM formal_acceptance a
+			JOIN mom_mes.mes_task_report r
+				ON (r.tenant_id,r.factory_code,r.id,r.task_code,r.produce_task_code,r.mat_code,r.report_unit)
+					= (a.tenant_id,a.factory_code,a.report_id,a.order_code,a.operation_code,a.mat_code,#{unit})
+			JOIN mom_mes.mes_production_output_birth birth
+				ON (birth.tenant_id,birth.factory_code,birth.source_id,birth.output_kind) = (r.tenant_id,r.factory_code,r.id,'GOOD')
+			JOIN mom_mes.mes_wip_transfer t
+				ON (t.tenant_id,t.factory_code,t.id,t.source_stock_id,t.source_report_id,t.mat_code,t.mat_unit,
+					t.arrange_code,t.produce_task_code,t.del_flag)
+					= (a.tenant_id,a.factory_code,a.transfer_id,a.source_stock_id,a.report_id,a.mat_code,#{unit},
+						r.arrange_code,a.operation_code,'0')
+			JOIN mom_mes.mes_wip_transfer_operation received
+				ON (received.tenant_id,received.factory_code,received.id,received.transfer_id,received.result_stock_id,
+					received.quality_case_id,received.operation_type,received.del_flag)
+					= (a.tenant_id,a.factory_code,a.receipt_id,t.id,a.stock_id,a.case_id,'RECEIVE_QUARANTINE','0')
+			WHERE a.source_kind = 'REPORT' AND coalesce(a.origin_type,'TRANSFER') = 'TRANSFER'
+				AND a.source_report_id = a.report_id AND a.source_unqualified_report_id IS NULL
+				AND a.production_ng_capture_id IS NULL AND a.initial_inflow_id IS NULL
+				AND r.execution_kind = 'NORMAL' AND r.route_return_id IS NULL AND r.correction_permit_id IS NULL
+				AND birth.facts @&gt; jsonb_build_object('id',r.id,'tenant_id',r.tenant_id,'factory_code',r.factory_code,
+					'task_code',r.task_code,'produce_task_code',r.produce_task_code,'arrange_code',r.arrange_code,
+					'mat_code',a.mat_code,'report_unit',CAST(#{unit} AS text),'report_num',a.quantity,'report_mode',a.report_mode,
+					'execution_kind','NORMAL','status','EFFECTIVE','del_flag','0')
+				AND t.report_mode = a.report_mode AND (t.mat_batch,t.mat_barcode) IS NOT DISTINCT FROM (a.mat_batch,a.mat_barcode)
+				AND (t.quantity,t.quarantined_quantity,t.received_quantity,t.returned_quantity,t.remaining_quantity)
+					= (a.quantity,a.quantity,0::numeric,0::numeric,0::numeric)
+				AND (t.source_snapshot,received.operator_id,received.operator_code,received.quantity,
+					received.location_code,received.reason) = (a.source_snapshot,a.receiver_id,a.receiver_code,
+					a.quantity,a.location_code,a.reason)
+				AND (received.before_remaining,received.after_remaining) = (a.quantity,0::numeric)
+				AND received.sequence_no = t.revision AND received.create_time &lt;= a.executed_at
+				AND NOT EXISTS (
+					SELECT 1 FROM mom_mes.mes_report_reverse_request reversed
+					WHERE (reversed.tenant_id,reversed.factory_code,reversed.report_id,reversed.del_flag)
+						= (a.tenant_id,a.factory_code,a.report_id,'0') AND reversed.status NOT IN ('REJECTED','WITHDRAWN')
+				)
+			UNION ALL
+			<!-- 直报不良沿原派工、同事务捕获和正式放行的 OUT/IN 及新库存出生归回原 NG。 -->
+			SELECT a.source_kind, a.report_id, a.execution_id, a.verification_id, a.action
+			FROM formal_acceptance a
+			JOIN mom_mes.mes_task_report_unqualified r
+				ON (r.tenant_id,r.factory_code,r.id,r.task_code,r.produce_task_code,r.mat_code,r.report_unit)
+					= (a.tenant_id,a.factory_code,a.report_id,a.order_code,a.operation_code,a.mat_code,#{unit})
+			JOIN mom_mes.mes_production_ng_capture h
+				ON (h.tenant_id,h.factory_code,h.id,h.source_unqualified_report_id,h.stock_id,h.case_id,h.inflow_id,
+					h.status,h.del_flag,h.actor_id,h.quantity,h.unit,h.report_mode,h.evidence_snapshot)
+					= (r.tenant_id,r.factory_code,a.production_ng_capture_id,r.id,a.stock_id,a.case_id,a.initial_inflow_id,
+						'ISOLATED','0',r.captured_actor_id,a.quantity,#{unit},a.report_mode,a.source_snapshot)
+			JOIN mom_mes.mes_production_output_birth birth
+				ON (birth.tenant_id,birth.factory_code,birth.source_id,birth.output_kind,birth.created_xid)
+					= (r.tenant_id,r.factory_code,r.id,'NG',h.created_xid)
+			JOIN mom_mes.mes_task_arrange dispatch
+				ON (dispatch.tenant_id,dispatch.factory_code,dispatch.task_code,dispatch.produce_task_code,dispatch.code,dispatch.mat_code)
+					= (r.tenant_id,r.factory_code,r.task_code,r.produce_task_code,r.arrange_code,r.mat_code)
+				AND dispatch.id::text = r.source_snapshot::jsonb-&gt;&gt;'arrangeId'
+			JOIN mom_mes.mes_warehouse_inout initial
+				ON (initial.tenant_id,initial.factory_code,initial.id,initial.source_stock_id,initial.source_unqualified_report_id,
+					initial.production_ng_capture_id,initial.production_ng_created_xid,initial.operate_type,initial.biz_type,initial.del_flag)
+					= (h.tenant_id,h.factory_code,h.inflow_id,h.stock_id,r.id,h.id,h.created_xid,'in','production_ng_quarantine','0')
+				AND (initial.mat_code,initial.mat_unit,initial.operate_num,initial.stock_before_num,initial.stock_after_num)
+					= (a.mat_code,#{unit},a.quantity,0::numeric,a.quantity)
+			JOIN mom_mes.mes_production_ng_stock_mutation m
+				ON m.proof_key = a.result_stock_id::text || ':DISPOSITION:' || a.verification_id::text
+				AND (m.tenant_id,m.factory_code,m.stock_id,m.production_ng_capture_id,m.source_unqualified_report_id,m.receipt_id,m.created_xid)
+					= (h.tenant_id,h.factory_code,a.result_stock_id,h.id,r.id,a.verification_id,a.verified_xid)
+				AND m.before_snapshot IS NULL
+				AND m.after_snapshot @&gt; jsonb_build_object('quality_origin_case_id',a.case_id,'quality_release_receipt_id',a.verification_id,
+					'mat_code',a.mat_code,'mat_unit',CAST(#{unit} AS text),'mat_barcode',a.mat_barcode,'num',a.quantity,
+					'inspection_status','RELEASED','status','0','del_flag','0')
+			WHERE a.source_kind = 'NG' AND a.origin_type = 'PRODUCTION_NG'
+				AND a.transfer_id IS NULL AND a.receipt_id IS NULL AND a.source_stock_id IS NULL
+				AND a.source_report_id IS NULL AND a.source_unqualified_report_id = r.id
+				AND a.decision_snapshot::jsonb @&gt; '{"version":"QMS_PRODUCTION_NG_DECISION_V1","origin":"PRODUCTION_NG"}'::jsonb
+				AND r.source_version = 'MES_PRODUCTION_NG_SOURCE_V1' AND r.timing_accepted_at &lt;= a.executed_at
+				AND r.source_fingerprint = encode(sha256(convert_to(r.source_version || '|' || r.source_snapshot,'UTF8')),'hex')
+				AND h.evidence_version = 'MES_PRODUCTION_NG_INVENTORY_V1'
+				AND h.evidence_fingerprint = encode(sha256(convert_to(h.evidence_version || '|' || h.evidence_snapshot,'UTF8')),'hex')
+				AND (h.evidence_snapshot::jsonb-&gt;&gt;'sourceSnapshot',h.evidence_snapshot::jsonb-&gt;&gt;'sourceFingerprint')
+					= (r.source_snapshot,r.source_fingerprint)
+				AND birth.facts @&gt; jsonb_build_object('id',r.id,'tenant_id',r.tenant_id,'factory_code',r.factory_code,
+					'task_code',r.task_code,'produce_task_code',r.produce_task_code,'arrange_code',r.arrange_code,
+					'mat_code',a.mat_code,'report_unit',CAST(#{unit} AS text),'unqualified_num',a.quantity,'source_fingerprint',r.source_fingerprint)
+				AND NOT EXISTS (
+					SELECT 1 FROM mom_mes.mes_outsource_ng_reverse_527 reversed
+					WHERE (reversed.tenant_id,reversed.factory_code,reversed.case_id) = (a.tenant_id,a.factory_code,a.case_id)
+						AND reversed.status IN ('SUBMITTED','POSTED')
+				)
+				AND (
+					SELECT count(*) = 2 AND count(*) FILTER (WHERE (f.operate_type,f.biz_type,f.source_stock_id,
+						f.stock_before_num,f.stock_after_num) = ('out','production_ng_disposition',h.stock_id,a.quantity,0::numeric)) = 1
+						AND count(*) FILTER (WHERE (f.operate_type,f.biz_type,f.source_stock_id,f.stock_before_num,f.stock_after_num)
+							= ('in','production_ng_release',a.result_stock_id,0::numeric,a.quantity)) = 1
+						AND bool_and(((f.tenant_id,f.factory_code,f.source_unqualified_report_id,f.production_ng_capture_id,
+							f.production_ng_created_xid,f.bill_id,f.resource_no,f.operate_num,f.mat_code,f.mat_unit,
+							f.produce_task_code,f.stock_proof_version,f.del_flag)
+							= (a.tenant_id,a.factory_code,r.id,h.id,a.verified_xid,a.verification_id,a.verify_request_id,a.quantity,
+								a.mat_code,#{unit},a.operation_code,'STOCK_LINE_V1','0')) IS TRUE)
+					FROM mom_mes.mes_warehouse_inout f WHERE f.quality_disposition_receipt_id = a.verification_id
+				)
+		), verified_acceptance AS (
+			SELECT source_kind, report_id, min(execution_id) AS execution_id, min(verification_id)::text AS verification_id, min(action) AS action
+			FROM actual_acceptance GROUP BY source_kind, report_id HAVING count(*) = 1
+		), acceptance_observed AS (
+			SELECT DISTINCT c.source_kind, c.report_id
+			FROM cases c
+			JOIN mom_mes.mes_case_disposition_receipt v
+				ON (v.tenant_id,v.factory_code,v.case_id,v.stage,v.del_flag) = (#{tenant},#{factory},c.case_id,'VERIFY_PASS','0')
+				AND v.action IN ('RELEASE','CONCESSION')
+		)
+	</sql>
+
+	<!-- 唯一实际正向完工和原件移交均复用 §549。已实际退回及撤回中的轮次均不能继续提供合格。 -->
+	<sql id="reworkOrigins">
+		, posted AS MATERIALIZED (
+			SELECT o.*, p.application_id, p.canonical AS posted_identifier, p.task_id AS original_task_id,
+				p.task_code AS original_order_code
+			FROM origin o
+			JOIN mom_mes.mes_rework_piece_posting p
+				ON (p.tenant_id,p.factory_code,p.report_id) = (#{tenant},#{factory},o.report_id)
+			WHERE o.source_kind = 'REPORT'
+		), active_execution AS MATERIALIZED (
+			SELECT p.report_id, e.application_id, e.rework_report_id, e.result_stock_id,
+				t.id AS rework_task_id, t.code AS rework_order_code, t.rework_request_id AS coordination,
+				t.completion_version, t.reinspection_task_id, r.quality_released_num, r.quality_pending_num,
+				r.quality_rejected_num,
+				count(*) OVER (PARTITION BY p.report_id) AS active_count,
+				EXISTS (
+					SELECT 1 FROM mom_mes.mes_piece_rework_recall_intent reservation
+					JOIN mom_mes.mes_report_reverse_request approval
+						ON (approval.tenant_id,approval.factory_code,approval.id,approval.report_id)
+							= (reservation.tenant_id,reservation.factory_code,reservation.approval_id,reservation.report_id)
+					WHERE (reservation.tenant_id,reservation.factory_code,reservation.report_id)
+						= (#{tenant},#{factory},e.rework_report_id)
+						AND approval.status NOT IN ('REJECTED','WITHDRAWN')
+				) AS recall_active
+			FROM posted p
+			JOIN mom_mes.mes_rework_piece_execution e
+				ON (e.tenant_id,e.factory_code,e.application_id) = (#{tenant},#{factory},p.application_id)
+			JOIN mom_mes.mes_task t
+				ON (t.tenant_id,t.factory_code,t.id,t.source_task_code,t.resource_type,t.del_flag,t.status)
+					= (e.tenant_id,e.factory_code,e.rework_task_id,p.order_code,'REWORK','0','FINISH')
+			JOIN mom_mes.mes_task_report r
+				ON (r.tenant_id,r.factory_code,r.id,r.task_code,r.produce_task_code,r.mat_code,r.report_unit,r.transfer_code)
+					= (e.tenant_id,e.factory_code,e.rework_report_id,t.code,e.produce_task_code,p.mat_code,#{unit},p.identifier)
+			WHERE (r.status,r.del_flag,r.report_num,r.effective_report_num,r.corrected_report_num)
+					= ('EFFECTIVE','0',1::numeric,1::numeric,0::numeric)
+				AND NOT EXISTS (
+					SELECT 1 FROM mom_mes.mes_rework_piece_return returned
+					WHERE (returned.tenant_id,returned.factory_code,returned.rework_report_id)
+						= (e.tenant_id,e.factory_code,e.rework_report_id)
+				)
+		), rework_completion AS MATERIALIZED (
+			SELECT e.*, c.completion_outbox_id, c.qms_completion_receipt_id,
+				c.qms_inspection_id, verified.evidence::jsonb AS evidence
+			FROM active_execution e
+			LEFT JOIN LATERAL (
+				SELECT candidate.*
+				FROM (
+					SELECT completed.*, count(*) OVER () AS total
+					FROM mom_mes.piece_rework_completed_attempt_468(#{tenant},#{factory},e.rework_report_id) completed
+				) candidate
+				WHERE candidate.total = 1
+					AND (candidate.rework_task_id,candidate.application_id,candidate.completion_version,candidate.qms_inspection_id)
+						= (e.rework_task_id,e.application_id,e.completion_version,e.reinspection_task_id)
+			) c ON true
+			LEFT JOIN mom_mes.mes_rework_completion_attempt initial
+				ON (initial.tenant_id,initial.factory_code,initial.rework_report_id,initial.completion_outbox_id)
+					= (#{tenant},#{factory},e.rework_report_id,c.completion_outbox_id)
+				AND c.completion_version = 0
+			LEFT JOIN mom_mes.mes_piece_rework_epoch_outbox next_attempt
+				ON (next_attempt.tenant_id,next_attempt.factory_code,next_attempt.rework_report_id,next_attempt.id)
+					= (#{tenant},#{factory},e.rework_report_id,c.completion_outbox_id)
+				AND c.completion_version &gt; 0
+			LEFT JOIN LATERAL mom_qms.rework_piece_loss_fact_549(
+				#{tenant},#{factory},e.rework_report_id,'POST',
+				coalesce(initial.create_time,next_attempt.create_time),c.completion_outbox_id
+			) verified ON c.completion_outbox_id IS NOT NULL AND verified.quantity = 1 AND verified.issue IS NULL
+			WHERE e.active_count = 1
+		), rework_result AS MATERIALIZED (
+			SELECT c.*, native.id AS quality_event_id, epoch.conclusion AS epoch_conclusion,
+				initial.result_id AS initial_qualified
+			FROM rework_completion c
+			JOIN posted p ON p.report_id = c.report_id
+			LEFT JOIN mom_qms.qms_inspection_event native
+				ON (native.tenant_id,native.factory_code,native.task_id,native.inspection_type,native.event_type,native.id::text)
+					= (#{tenant},#{factory},c.qms_inspection_id,'PROCEDURE','RESULT',c.evidence-&gt;&gt;'reinspectionEventId')
+				AND native.fingerprint = encode(sha256(convert_to(native.payload,'UTF8')),'hex')
+				AND NOT EXISTS (
+					SELECT 1 FROM mom_qms.qms_inspection_event inactive
+					WHERE (inactive.tenant_id,inactive.factory_code,inactive.task_id,inactive.inspection_type)
+						= (native.tenant_id,native.factory_code,native.task_id,native.inspection_type)
+						AND inactive.sequence_no &gt; native.sequence_no
+						AND inactive.event_type != 'DISPOSITION'
+				)
+			LEFT JOIN LATERAL (
+				SELECT receipt.conclusion
+				FROM mom_mes.mes_piece_rework_epoch_result_receipt receipt
+				JOIN mom_qms.qms_piece_rework_epoch_result_outbox sent
+					ON (sent.tenant_id,sent.factory_code,sent.id,sent.receipt_id,sent.inspection_id,sent.sequence_no,
+						sent.fingerprint,sent.conclusion,sent.total,sent.usable,sent.handled)
+						= (receipt.tenant_id,receipt.factory_code,receipt.result_event_id,receipt.completion_receipt_id,
+							receipt.inspection_id,receipt.result_sequence,receipt.result_fingerprint,receipt.conclusion,
+							receipt.total_quantity,receipt.usable_quantity,receipt.handled_quantity)
+				WHERE (receipt.tenant_id,receipt.factory_code,receipt.epoch_outbox_id,receipt.inspection_id,receipt.completion_receipt_id)
+						= (#{tenant},#{factory},c.completion_outbox_id,c.qms_inspection_id,c.qms_completion_receipt_id)
+					AND sent.result_inspection_event_id = native.id
+					AND sent.original_piece_id::text = c.evidence-&gt;&gt;'inspectionPieceId'
+					AND receipt.total_quantity = 1 AND receipt.usable_quantity = 1 AND receipt.handled_quantity = 1
+					AND (
+						(receipt.conclusion = 'QUALIFIED' AND native.payload::jsonb-&gt;'qualified' = 'true'::jsonb)
+						OR (receipt.conclusion IN ('RELEASE','RECEIVE') AND sent.disposition_record_id IS NOT NULL
+							AND native.payload::jsonb-&gt;'qualified' = 'false'::jsonb)
+					)
+					AND NOT EXISTS (
+						SELECT 1 FROM mom_qms.qms_piece_rework_epoch_result_outbox successor
+						WHERE (successor.tenant_id,successor.factory_code,successor.receipt_id)
+							= (sent.tenant_id,sent.factory_code,sent.receipt_id)
+							AND successor.sequence_no &gt; sent.sequence_no
+					)
+			) epoch ON c.completion_version &gt; 0
+			LEFT JOIN LATERAL (
+				SELECT sent.id AS result_id
+				FROM mom_qms.qms_rework_order coordination
+				JOIN mom_qms.qms_rework_result_outbox sent
+					ON (sent.tenant_id,sent.factory_code,sent.order_id) = (coordination.tenant_id,coordination.factory_code,coordination.id)
+				JOIN mom_qms.qms_inspection_piece_reinspection linked
+					ON (linked.tenant_id,linked.factory_code,linked.task_id,linked.coordination_id)
+						= (coordination.tenant_id,coordination.factory_code,c.qms_inspection_id,coordination.id)
+				JOIN mom_qms.qms_inspection_piece measured
+					ON (measured.tenant_id,measured.factory_code,measured.task_id,measured.id,measured.identifier)
+						= (linked.tenant_id,linked.factory_code,linked.task_id,linked.current_piece_id,p.identifier)
+				WHERE (coordination.tenant_id,coordination.factory_code,coordination.request_id,coordination.inspection_type,
+						coordination.reinspection_task_id,coordination.del_flag)
+						= (#{tenant},#{factory},c.coordination,'PROCEDURE',c.qms_inspection_id,'0')
+					AND linked.source_piece_id::text = c.evidence-&gt;&gt;'inspectionPieceId'
+					AND linked.payload_fingerprint = encode(sha256(convert_to(linked.payload,'UTF8')),'hex')
+					AND native.payload::jsonb-&gt;'qualified' = 'true'::jsonb
+					AND sent.status = 'DELIVERED' AND sent.sequence_no = 1
+					AND sent.fingerprint = encode(sha256(convert_to(sent.payload,'UTF8')),'hex')
+					AND sent.payload::jsonb-&gt;'result' @&gt; jsonb_build_object(
+						'result','QUALIFIED','inspectionType','PROCEDURE','requestId',c.coordination,
+						'totalNum',1,'usableNum',1,'handleNum',1)
+					AND sent.payload::jsonb#&gt;&gt;'{result,qmsTaskId}' = c.qms_inspection_id::text
+					AND NOT EXISTS (
+						SELECT 1 FROM mom_qms.qms_rework_result_outbox successor
+						WHERE (successor.tenant_id,successor.factory_code,successor.order_id)
+							= (sent.tenant_id,sent.factory_code,sent.order_id)
+							AND successor.sequence_no &gt; sent.sequence_no
+					)
+					AND 1 = (
+						SELECT count(*) FROM mom_mes.mes_quality_stock_proof effect
+						WHERE (effect.tenant_id,effect.factory_code,effect.source_report_id,effect.source_stock_id,
+							effect.result_stock_id,effect.mat_code,effect.mat_unit,effect.mat_barcode,effect.quantity,
+							effect.after_inspection_status,effect.del_flag)
+							= (#{tenant},#{factory},c.rework_report_id,c.result_stock_id,c.result_stock_id,
+							  p.mat_code,#{unit},p.identifier,1::numeric,'RELEASED','0')
+							AND effect.decision_snapshot::jsonb-&gt;'passed' = 'true'::jsonb
+							AND effect.decision_snapshot::jsonb#&gt;&gt;'{items,0,inspectionId}' = c.qms_inspection_id::text
+					)
+			) initial ON c.completion_version = 0
+		)
+	</sql>
+
+	<select id="findDispositions" resultMap="disposition" useCache="false">
+		<include refid="terminalOrigins"/>
+		<include refid="scrapFacts"/>
+		<if test="includeMrbAcceptance">
+			<include refid="mrbAcceptance"/>
+		</if>
+		<include refid="reworkOrigins"/>
+		, classified AS (
+			SELECT o.source_kind, o.report_id, o.quantity, s.execution_id, s.verification_id,
+				result.quality_event_id, result.rework_report_id, result.completion_version,
+				<choose>
+					<when test="includeMrbAcceptance">
+						accepted.execution_id AS acceptance_execution_id,
+						accepted.verification_id AS acceptance_verification_id, accepted.action AS acceptance_action,
+					</when>
+					<otherwise>
+						NULL::bigint AS acceptance_execution_id,
+						NULL::text AS acceptance_verification_id, NULL::text AS acceptance_action,
+					</otherwise>
+				</choose>
+				CASE
+					WHEN s.case_count &gt; 1 OR s.whole_origin IS FALSE THEN 'UNVERIFIED'
+					WHEN p.application_id IS NOT NULL AND s.execution_id IS NOT NULL THEN 'UNVERIFIED'
+					<if test="includeMrbAcceptance">
+						WHEN observed.report_id IS NOT NULL AND (p.application_id IS NOT NULL OR s.execution_id IS NOT NULL)
+							THEN 'UNVERIFIED'
+						WHEN accepted.execution_id IS NOT NULL THEN 'EXCEPTION_ACCEPTED'
+						WHEN observed.report_id IS NOT NULL THEN 'UNVERIFIED'
+					</if>
+					WHEN s.execution_id IS NOT NULL THEN 'FINAL_REJECTED'
+					WHEN p.application_id IS NULL THEN 'PENDING'
+					WHEN p.report_mode NOT IN ('ONE_CODE','PACKAGE_ONE_CODE') OR p.report_mode IS NULL
+						OR p.quantity != 1 OR p.original_task_id != p.order_id
+						OR p.original_order_code != p.order_code
+						OR nullif(btrim(p.identifier),'') IS NULL OR p.posted_identifier != p.identifier
+						OR EXISTS (SELECT 1 FROM active_execution e WHERE e.report_id = o.report_id AND e.active_count &gt; 1)
+						THEN 'UNVERIFIED'
+					WHEN result.recall_active THEN 'PENDING'
+					WHEN (result.quality_released_num,result.quality_pending_num,result.quality_rejected_num)
+						= (1::numeric,0::numeric,0::numeric)
+						AND (result.epoch_conclusion = 'QUALIFIED' OR result.initial_qualified IS NOT NULL) THEN 'QUALIFIED'
+					WHEN (result.quality_released_num,result.quality_pending_num,result.quality_rejected_num)
+						= (1::numeric,0::numeric,0::numeric)
+						AND result.epoch_conclusion IN ('RELEASE','RECEIVE') THEN 'EXCEPTION_ACCEPTED'
+					ELSE 'PENDING'
+				END AS state
+			FROM origin o
+			LEFT JOIN dispositions s ON (s.source_kind,s.report_id) = (o.source_kind,o.report_id)
+			<if test="includeMrbAcceptance">
+				LEFT JOIN verified_acceptance accepted ON (accepted.source_kind,accepted.report_id) = (o.source_kind,o.report_id)
+				LEFT JOIN acceptance_observed observed ON (observed.source_kind,observed.report_id) = (o.source_kind,o.report_id)
+			</if>
+			LEFT JOIN posted p ON p.report_id = o.report_id AND o.source_kind = 'REPORT'
+			LEFT JOIN rework_result result ON result.report_id = p.report_id
+			WHERE s.report_id IS NOT NULL OR p.report_id IS NOT NULL
+		)
+		SELECT source_kind, report_id::text, state,
+			CASE WHEN state IN ('QUALIFIED','FINAL_REJECTED','EXCEPTION_ACCEPTED') THEN quantity END AS quantity,
+			CASE WHEN state IN ('QUALIFIED','EXCEPTION_ACCEPTED') THEN quality_event_id::text END AS quality_event_id,
+			rework_report_id::text, completion_version::text,
+			CASE WHEN state = 'FINAL_REJECTED' THEN execution_id::text
+				WHEN state = 'EXCEPTION_ACCEPTED' THEN acceptance_execution_id::text END AS disposition_receipt_id,
+			CASE WHEN state = 'FINAL_REJECTED' THEN verification_id
+				WHEN state = 'EXCEPTION_ACCEPTED' THEN acceptance_verification_id END AS verification_receipt_id,
+			CASE
+				WHEN state = 'UNVERIFIED' THEN '处置或返工候选无法按同一原份额核清'
+				WHEN state = 'FINAL_REJECTED' THEN '同一原份额已实际报废并完成独立复核'
+				WHEN state = 'QUALIFIED' THEN '同一原件当前返工轮复检已确认合格并生效'
+				WHEN state = 'EXCEPTION_ACCEPTED' AND acceptance_action = 'RELEASE' THEN '同一隔离原份额经 MRB 放行并完成独立复核'
+				WHEN state = 'EXCEPTION_ACCEPTED' AND acceptance_action = 'CONCESSION' THEN '同一隔离原份额按 MRB 无限制让步接收并完成独立复核'
+				WHEN state = 'EXCEPTION_ACCEPTED' THEN '同一原件当前返工轮按正式例外接收'
+				WHEN rework_report_id IS NOT NULL THEN '当前返工仍待复检实际生效或复核撤回'
+				ELSE '原实物仍待处置，或返工已实际退回等待后续办理'
+			END AS reason
+		FROM classified
+		ORDER BY source_kind, report_id
+	</select>
+</mapper>

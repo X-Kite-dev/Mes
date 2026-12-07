@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.kitex.mom.mes.mapper.MesSuccessorOrderMapper">
+    <select id="taskCodes" resultType="string">
+        SELECT t.code
+        FROM mom_mes.mes_task t
+        JOIN mom_mes.mes_task_execution_segment s
+          ON s.tenant_id = t.tenant_id AND s.factory_code = t.factory_code
+         AND s.task_code = t.code AND s.del_flag = '0'
+        JOIN mom_mes.mes_produce_task p
+          ON p.tenant_id = s.tenant_id AND p.factory_code = s.factory_code
+         AND p.task_code = s.task_code AND p.code = s.produce_task_code AND p.del_flag = '0'
+        WHERE t.tenant_id = #{tenant} AND t.factory_code = #{q.factoryCode} AND t.del_flag = '0'
+          AND t.mat_code = #{q.productCode} AND t.code &lt;&gt; #{q.originalTaskCode}
+          AND s.device_code = #{q.deviceCode} AND s.segment_type = 'RUN' AND s.sample_eligible IS TRUE
+          AND s.status &lt;&gt; 'CANCELLED' AND s.process_code = #{q.processCode}
+          AND p.source_route_node_code = #{q.routeNodeCode} AND p.route_code = #{q.processCode}
+        <if test="q.exactTaskCode != null and q.exactTaskCode != ''">
+            AND t.code = #{q.exactTaskCode}
+        </if>
+        <if test="q.keyword != null and q.keyword != ''">
+            AND strpos(lower(t.code), lower(#{q.keyword})) &gt; 0
+        </if>
+        GROUP BY t.code
+        HAVING count(*) = sum(CASE WHEN s.status = 'CLOSED' AND s.start_time &gt;= #{q.observedFrom}
+                                        AND s.end_time &gt; s.start_time AND s.end_time &lt;= localtimestamp
+                                   THEN 1 ELSE 0 END)
+        ORDER BY min(s.start_time), t.code
+        LIMIT 6 OFFSET #{offset}
+    </select>
+</mapper>

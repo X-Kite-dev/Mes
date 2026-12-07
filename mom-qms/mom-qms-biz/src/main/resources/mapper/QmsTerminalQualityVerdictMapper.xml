@@ -1,0 +1,265 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.kitex.mom.qms.mapper.QmsTerminalQualityVerdictMapper">
+	<select id="available" resultType="java.lang.Boolean" useCache="false">
+		WITH required_tables(schema_name, table_name) AS (
+			VALUES ('mom_mes', 'mes_task_report'), ('mom_mes', 'mes_production_output_birth'),
+			       ('mom_mes', 'mes_inspection_gen_record'), ('mom_mes', 'mes_qms_inspection_command'),
+			       ('mom_mes', 'mes_inspection_event_state'), ('mom_mes', 'mes_inspection_event_application'),
+			       ('mom_mes', 'mes_inspection_event_inbox'), ('mom_mes', 'mes_quality_stock_proof'),
+			       ('mom_mes', 'mes_disposition_return_hold'), ('mom_mes', 'mes_inspection_revision_admission'),
+			       ('mom_mes', 'mes_inspection_revision_cancel'), ('mom_mes', 'mes_inspection_revision_resolution'),
+			       ('mom_qms', 'qms_inspection_procedure_task'), ('mom_qms', 'qms_inspection_event'),
+			       ('mom_qms', 'qms_quantity_first_seal_537'), ('mom_qms', 'qms_quantity_first_decision_537'),
+			       ('mom_qms', 'qms_quantity_merged_seal_541'), ('mom_qms', 'qms_quantity_merged_decision_541')
+		), tables AS (
+			SELECT n.oid AS schema_id, c.oid
+			FROM required_tables r
+			LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = r.schema_name
+			LEFT JOIN pg_catalog.pg_class c ON (c.relnamespace, c.relname) = (n.oid, r.table_name)
+			 AND c.relkind IN ('r', 'p')
+		), functions AS (
+			SELECT pg_catalog.to_regprocedure(signature) AS oid
+			FROM (VALUES ('mom_qms.quantity_first_pass_current_537(bigint,text,bigint)'),
+			             ('mom_qms.merged_quantity_report_541(bigint,text,bigint)')) AS required(signature)
+		)
+		SELECT CASE WHEN EXISTS (SELECT 1 FROM tables WHERE oid IS NULL)
+		                   OR EXISTS (SELECT 1 FROM functions WHERE oid IS NULL) THEN NULL
+		            ELSE (SELECT bool_and(pg_catalog.has_schema_privilege(schema_id, 'USAGE')
+		                        AND pg_catalog.has_table_privilege(oid, 'SELECT')) FROM tables)
+		              AND (SELECT bool_and(pg_catalog.has_function_privilege(oid, 'EXECUTE')) FROM functions) END
+	</select>
+
+	<select id="findOriginalVerdicts" resultType="com.kitex.mom.qms.mapper.QmsTerminalQualityVerdictMapper$Verdict" useCache="false">
+		WITH requested AS (
+			<choose>
+				<when test="reportIds != null and reportIds.size &gt; 0">
+					SELECT DISTINCT v.id FROM (VALUES
+					<foreach collection="reportIds" item="id" separator=",">
+						(CAST(#{id} AS bigint))
+					</foreach>
+					) AS v(id) WHERE v.id &gt; 0
+				</when>
+				<otherwise>SELECT CAST(NULL AS bigint) AS id WHERE FALSE</otherwise>
+			</choose>
+		), originals AS (
+			SELECT r.id, r.tenant_id, r.factory_code, r.task_code, r.produce_task_code, r.arrange_code,
+			       r.mat_code, r.report_unit, r.report_mode, r.transfer_code, r.report_num, r.effective_report_num, r.corrected_report_num,
+			       r.status, r.execution_kind, r.correction_permit_id, r.route_return_id,
+			       r.quality_quantity_status, r.quality_pending_num, r.quality_released_num, r.quality_rejected_num,
+			       b.facts AS birth
+			FROM requested k
+			JOIN mom_mes.mes_task_report r
+			  ON (r.tenant_id, r.factory_code, r.id) = (#{tenant}, #{factory}, k.id) AND r.del_flag = '0'
+			LEFT JOIN mom_mes.mes_production_output_birth b
+			  ON (b.tenant_id, b.factory_code, b.source_id, b.output_kind) = (r.tenant_id, r.factory_code, r.id, 'GOOD')
+		), whole_reports AS (
+			SELECT o.*
+			FROM originals o
+			WHERE (o.status, o.execution_kind) = ('EFFECTIVE', 'NORMAL')
+			  AND o.report_mode IN ('QUANTITY', 'TRANSFER_CARD', 'PACKAGE_QUANTITY')
+			  AND o.report_num &gt; 0 AND o.effective_report_num = o.report_num AND o.corrected_report_num = 0
+			  AND o.correction_permit_id IS NULL AND o.route_return_id IS NULL
+			  AND NULLIF(btrim(o.report_unit), '') IS NOT NULL
+			  AND o.birth @&gt; jsonb_build_object('id', o.id, 'tenant_id', o.tenant_id, 'factory_code', o.factory_code,
+			      'task_code', o.task_code, 'produce_task_code', o.produce_task_code, 'arrange_code', o.arrange_code,
+			      'mat_code', o.mat_code, 'report_unit', o.report_unit, 'report_mode', o.report_mode,
+			      'report_num', o.report_num, 'execution_kind', 'NORMAL', 'status', 'EFFECTIVE', 'del_flag', '0')
+			  AND (o.report_mode = 'QUANTITY' OR (nullif(btrim(o.transfer_code), '') IS NOT NULL
+			       AND o.birth-&gt;&gt;'transfer_code' = o.transfer_code))
+		), inspections AS (
+			<!-- 保留两条现有全检原件的唯一性检查。仅用其证明原量经过全检。 -->
+			SELECT r.id AS report_id, s.task_id, s.record_id::text, s.stage,
+			       s.source_request_id, s.qms_fingerprint, d.event_id,
+			       d.passed_quantity AS passed, d.failed_quantity AS failed,
+			       mom_qms.quantity_first_pass_current_537(r.tenant_id, r.factory_code, s.task_id) AS current_source
+			FROM whole_reports r
+			JOIN mom_qms.qms_quantity_first_seal_537 s
+			  ON (s.tenant_id, s.factory_code, s.report_id, s.order_code, s.operation_code, s.unit, s.quantity)
+			   = (r.tenant_id, r.factory_code, r.id, r.task_code, r.produce_task_code, r.report_unit, r.report_num)
+			LEFT JOIN mom_qms.qms_quantity_first_decision_537 d
+			  ON (d.tenant_id, d.factory_code, d.task_id) = (s.tenant_id, s.factory_code, s.task_id)
+			WHERE r.report_mode = 'QUANTITY'
+			UNION ALL
+			SELECT r.id, m.task_id, origin.fact-&gt;&gt;'recordId', s.manifest-&gt;&gt;'stage',
+			       m.source_request_id, s.manifest-&gt;&gt;'sourceFingerprint', d.event_id, m.passed, m.failed, m.current
+			FROM whole_reports r
+			JOIN LATERAL mom_qms.merged_quantity_report_541(r.tenant_id, r.factory_code, r.id) m
+			  ON (m.report_id, m.unit, m.quantity) = (r.id, r.report_unit, r.report_num)
+			JOIN mom_qms.qms_quantity_merged_seal_541 s
+			  ON (s.tenant_id, s.factory_code, s.task_id) = (r.tenant_id, r.factory_code, m.task_id)
+			 AND (s.manifest-&gt;&gt;'orderCode', s.manifest-&gt;&gt;'operationCode') = (r.task_code, r.produce_task_code)
+			JOIN LATERAL jsonb_array_elements(s.manifest-&gt;'origins') AS origin(fact)
+			  ON origin.fact-&gt;&gt;'reportId' = r.id::text
+			LEFT JOIN mom_qms.qms_quantity_merged_decision_541 d
+			  ON (d.tenant_id, d.factory_code, d.task_id, d.report_id) = (s.tenant_id, s.factory_code, s.task_id, r.id)
+			<!-- 542 通过 current 重验实际原卡或原箱和原报工份额，识别结果还须匹配冻结送检清单。 -->
+			WHERE (r.report_mode = 'QUANTITY' AND NOT jsonb_exists(origin.fact, 'reportMode'))
+			   OR (r.report_mode IN ('TRANSFER_CARD', 'PACKAGE_QUANTITY')
+			       AND (origin.fact-&gt;&gt;'reportMode', origin.fact-&gt;&gt;'identifier',
+			            origin.fact#&gt;&gt;'{carrierProof,reportMode}', origin.fact#&gt;&gt;'{carrierProof,identifier}')
+			           = (r.report_mode, r.transfer_code, r.report_mode, r.transfer_code))
+		), unique_inspections AS (
+			SELECT * FROM (SELECT i.*, count(*) OVER (PARTITION BY i.report_id) AS source_count FROM inspections i) i
+			WHERE i.source_count = 1 AND i.stage IN ('FIRST', 'MIDDLE', 'LAST')
+		), birth_quality AS (
+			SELECT r.id AS report_id, CASE
+			    WHEN octet_length(r.birth-&gt;&gt;'quality_evidence_snapshot') BETWEEN 2 AND 1048576
+			     AND r.birth-&gt;&gt;'quality_evidence_fingerprint'
+			         = encode(sha256(convert_to(r.birth-&gt;&gt;'quality_evidence_snapshot', 'UTF8')), 'hex')
+			    THEN (r.birth-&gt;&gt;'quality_evidence_snapshot')::jsonb END AS evidence
+			FROM whole_reports r
+		), original_stages AS (
+			SELECT i.report_id
+			FROM unique_inspections i
+			JOIN whole_reports r ON r.id = i.report_id
+			JOIN birth_quality b ON b.report_id = r.id
+			CROSS JOIN LATERAL (
+				SELECT (b.evidence#&gt;&gt;'{tasks,0,inspectionId}', b.evidence#&gt;&gt;'{tasks,0,recordId}',
+				        b.evidence#&gt;&gt;'{tasks,0,sourceRequestId}', b.evidence#&gt;&gt;'{tasks,0,inspectionType}',
+				        b.evidence#&gt;&gt;'{tasks,0,taskCode}', b.evidence#&gt;&gt;'{tasks,0,produceTaskCode}')
+				       = (i.task_id::text, i.record_id, i.source_request_id, i.stage, r.task_code, r.produce_task_code) AS same_task,
+				       CASE WHEN jsonb_typeof(b.evidence-&gt;'tasks') = 'array'
+				            THEN jsonb_array_length(b.evidence-&gt;'tasks') END AS task_count
+			) t
+			WHERE b.evidence-&gt;&gt;'version' IN ('MES_QMS_EVIDENCE_V1', 'MES_QMS_EVIDENCE_V2')
+			  AND b.evidence-&gt;&gt;'phase' = 'REPORT' AND b.evidence-&gt;&gt;'gateMode' IN ('BLOCK', 'WARN')
+			  AND (
+				<!-- 新原件记全部应检阶段。LAST 尚未生成时也保留阶段。 -->
+				(b.evidence-&gt;'applicableStages' = jsonb_build_array(i.stage)
+				  AND (t.task_count = 0 OR (t.task_count = 1 AND t.same_task)))
+				<!-- 历史出生只有当时已通过且唯一实际任务时，才能证明没有遗漏阶段。 -->
+				OR (NOT jsonb_exists(b.evidence, 'applicableStages') AND b.evidence-&gt;'passed' = 'true'::jsonb
+				    AND t.task_count = 1 AND t.same_task)
+			  )
+		), results AS (
+			SELECT r.id AS report_id, a.id AS application_id
+			FROM whole_reports r
+			JOIN unique_inspections i ON i.report_id = r.id AND i.current_source
+			 AND i.passed = r.report_num AND i.failed = 0
+			JOIN original_stages original ON original.report_id = r.id
+			JOIN mom_qms.qms_inspection_procedure_task t
+			  ON (t.tenant_id, t.factory_code, t.id, t.order_no, t.source_task_code, t.mat_code)
+			   = (r.tenant_id, r.factory_code, i.task_id, r.task_code, r.produce_task_code, r.mat_code)
+			 AND (t.source_request_id, t.source_request_fingerprint, t.label_type, t.status, t.result, t.del_flag)
+			   = (i.source_request_id, i.qms_fingerprint, i.stage, 'FINISHED', 'QUALIFIED', '0')
+			JOIN mom_qms.qms_inspection_event e
+			  ON (e.tenant_id, e.factory_code, e.id, e.task_id, e.inspection_type, e.event_type)
+			   = (r.tenant_id, r.factory_code, i.event_id, t.id, 'PROCEDURE', 'RESULT')
+			 AND e.payload::jsonb @&gt; jsonb_build_object('qualified', true, 'source',
+			     jsonb_build_object('orderNo', r.task_code, 'sourceTaskCode', r.produce_task_code, 'matCode', r.mat_code,
+			         'labelType', i.stage, 'sourceRequestId', i.source_request_id, 'sourceRequestFingerprint', i.qms_fingerprint,
+			         'num', t.num, 'inspectionNum', t.num, 'status', 'FINISHED', 'result', 'QUALIFIED'))
+			 AND e.fingerprint = encode(sha256(convert_to(e.payload, 'UTF8')), 'hex')
+			JOIN mom_mes.mes_inspection_event_application a
+			  ON (a.tenant_id, a.factory_code, a.id, a.inspection_id, a.sequence_no, a.event_fingerprint)
+			   = (e.tenant_id, e.factory_code, e.id, e.task_id, e.sequence_no, e.fingerprint)
+			 AND a.gen_record_id::text = i.record_id AND a.applied_at &gt;= e.occurred_at
+			 AND a.decision_fingerprint = encode(sha256(convert_to(a.decision_snapshot, 'UTF8')), 'hex')
+			JOIN mom_mes.mes_inspection_gen_record g
+			  ON (g.tenant_id, g.factory_code, g.id, g.inspection_id, g.task_code, g.produce_task_code)
+			   = (r.tenant_id, r.factory_code, a.gen_record_id, i.task_id, r.task_code, r.produce_task_code)
+			 AND (g.source_request_id, g.inspection_type, g.gen_flag, g.del_flag) = (i.source_request_id, i.stage, '1', '0')
+			 AND g.quality_event_managed
+			JOIN mom_mes.mes_qms_inspection_command c
+			  ON (c.tenant_id, c.factory_code, c.source_task_code, c.request_id, c.qms_task_id)
+			   = (g.tenant_id, g.factory_code, g.produce_task_code, g.source_request_id, g.inspection_id)
+			 AND (c.status, c.del_flag, c.command_fingerprint) = ('QMS_CONFIRMED', '0', i.qms_fingerprint)
+			JOIN mom_mes.mes_inspection_event_state s
+			  ON (s.tenant_id, s.factory_code, s.id, s.inspection_id, s.task_code, s.produce_task_code)
+			   = (g.tenant_id, g.factory_code, g.id, g.inspection_id, g.task_code, g.produce_task_code)
+			 AND (s.last_event_id, s.last_sequence, s.last_fingerprint, s.status) = (e.id, e.sequence_no, e.fingerprint, 'ACTIVE')
+			JOIN mom_mes.mes_inspection_event_inbox b
+			  ON (b.tenant_id, b.factory_code, b.id, b.gen_record_id, b.task_id, b.sequence_no)
+			   = (e.tenant_id, e.factory_code, e.id, g.id, e.task_id, e.sequence_no)
+			 AND (b.payload, b.fingerprint, b.event_type) = (e.payload, e.fingerprint, e.event_type)
+			CROSS JOIN LATERAL (SELECT a.decision_snapshot::jsonb AS receipt) snapshot
+			WHERE (r.quality_quantity_status, r.quality_released_num, r.quality_pending_num, r.quality_rejected_num)
+			    = ('RELEASED', r.report_num, 0, 0)
+			  AND snapshot.receipt @&gt; jsonb_build_object('schemaVersion', 1, 'eventId', e.id::text,
+			      'genRecordId', g.id::text, 'eventFingerprint', e.fingerprint,
+			      'decision', jsonb_build_object('phase', 'ALL', 'allowed', true, 'passed', true))
+			  AND CASE WHEN jsonb_typeof(snapshot.receipt#&gt;'{decision,items}') = 'array'
+			           THEN jsonb_array_length(snapshot.receipt#&gt;'{decision,items}') = 1 ELSE FALSE END
+			  AND (snapshot.receipt#&gt;&gt;'{decision,items,0,inspectionId}', snapshot.receipt#&gt;&gt;'{decision,items,0,recordId}',
+			       snapshot.receipt#&gt;&gt;'{decision,items,0,sourceRequestId}', snapshot.receipt#&gt;&gt;'{decision,items,0,inspectionType}',
+			       snapshot.receipt#&gt;&gt;'{decision,items,0,inspectionResult}', snapshot.receipt#&gt;&gt;'{decision,items,0,gateStatus}',
+			       snapshot.receipt#&gt;&gt;'{decision,items,0,qualityEventId}', snapshot.receipt#&gt;&gt;'{decision,items,0,qualityEventFingerprint}')
+			    = (i.task_id::text, i.record_id, i.source_request_id, i.stage, 'QUALIFIED', 'PASSED', e.id::text, e.fingerprint)
+			  AND NOT EXISTS (
+			      SELECT 1 FROM mom_qms.qms_inspection_event later
+			      WHERE (later.tenant_id, later.factory_code, later.task_id, later.inspection_type)
+			          = (e.tenant_id, e.factory_code, e.task_id, 'PROCEDURE')
+			        AND (later.sequence_no &gt; e.sequence_no OR later.event_type IN ('CANCELED', 'DISPOSITION', 'DISP_RETURN', 'EXEMPTION')))
+			  AND NOT EXISTS (
+			      SELECT 1 FROM mom_mes.mes_inspection_event_inbox later
+			      WHERE (later.tenant_id, later.factory_code, later.gen_record_id, later.task_id)
+			          = (e.tenant_id, e.factory_code, g.id, e.task_id)
+			        AND (later.sequence_no &gt; e.sequence_no OR later.event_type IN ('CANCELED', 'DISPOSITION', 'DISP_RETURN', 'EXEMPTION')))
+			  AND NOT EXISTS (
+			      SELECT 1 FROM mom_mes.mes_inspection_gen_record other
+			      WHERE (other.tenant_id, other.factory_code, other.task_code, other.produce_task_code, other.del_flag)
+			          = (g.tenant_id, g.factory_code, g.task_code, g.produce_task_code, '0') AND other.id &lt;&gt; g.id)
+			  AND NOT EXISTS (
+			      SELECT 1 FROM mom_mes.mes_disposition_return_hold h
+			      WHERE (h.tenant_id, h.factory_code, h.task_code, h.phase) = (r.tenant_id, r.factory_code, r.task_code, 'HELD'))
+			  AND NOT EXISTS (
+			      SELECT 1 FROM mom_mes.mes_inspection_revision_admission p
+			      WHERE (p.tenant_id, p.factory_code, p.task_code) = (r.tenant_id, r.factory_code, r.task_code)
+			        AND NOT EXISTS (
+			            SELECT 1 FROM mom_mes.mes_inspection_revision_cancel x
+			            WHERE (x.tenant_id, x.factory_code, x.id, x.task_code, x.produce_task_code, x.inspection_id,
+			                   x.intent_fingerprint, x.intent)
+			                = (p.tenant_id, p.factory_code, p.id, p.task_code, p.produce_task_code, p.inspection_id,
+			                   p.intent_fingerprint, p.intent))
+			        AND NOT EXISTS (
+			            SELECT 1 FROM mom_mes.mes_inspection_revision_resolution x
+			            WHERE (x.tenant_id, x.factory_code, x.id, x.task_code, x.produce_task_code, x.inspection_id, x.intent_fingerprint)
+			                = (p.tenant_id, p.factory_code, p.id, p.task_code, p.produce_task_code, p.inspection_id, p.intent_fingerprint)
+			              AND x.fingerprint = encode(sha256(convert_to(x.payload, 'UTF8')), 'hex')
+			              AND x.receipt_fingerprint = encode(sha256(convert_to(x.receipt, 'UTF8')), 'hex')))
+			  <!-- 原单库存放行凭证须与同一应用一起提交，逐份合计必须是完整原量。 -->
+			  AND snapshot.receipt-&gt;'stockEffectCount' = (
+			      SELECT to_jsonb(count(*)) FROM mom_mes.mes_quality_stock_proof p
+			      WHERE (p.tenant_id, p.factory_code, p.inspection_event_id) = (r.tenant_id, r.factory_code, a.id))
+			  AND r.report_num = (
+			      SELECT sum(p.quantity)
+			      FROM mom_mes.mes_quality_stock_proof p
+			      WHERE (p.tenant_id, p.factory_code, p.inspection_event_id, p.source_report_id)
+			          = (r.tenant_id, r.factory_code, a.id, r.id)
+			      HAVING count(*) = count(DISTINCT p.result_stock_id)
+			         AND bool_and(((p.produce_task_code, p.mat_code, p.mat_unit, p.proof_version,
+			                        p.before_inspection_status, p.after_inspection_status, p.after_lock_status, p.del_flag)
+			              = (r.produce_task_code, r.mat_code, r.report_unit, 'QUALITY_STOCK_V1', 'PENDING', 'RELEASED', '0', '0')
+			              AND p.quantity &gt; 0 AND p.quantity = p.result_after_num
+			              AND (r.report_mode = 'QUANTITY' OR p.mat_barcode = r.transfer_code)) IS TRUE))
+		), verified AS (
+			SELECT report_id, min(application_id) AS application_id FROM results GROUP BY report_id HAVING count(*) = 1
+		)
+		SELECT k.id::text AS report_id,
+		       CASE WHEN v.application_id IS NOT NULL THEN 'QUALIFIED'
+		            WHEN s.report_id IS NOT NULL AND i.current_source AND i.event_id IS NULL THEN 'PENDING'
+		            WHEN s.report_id IS NOT NULL AND i.current_source AND o.quality_pending_num &gt; 0
+		                 AND i.passed = o.report_num AND i.failed = 0 THEN 'PENDING'
+		            ELSE 'UNVERIFIED' END AS state,
+		       o.report_unit AS unit, CASE WHEN v.application_id IS NOT NULL THEN o.report_num END AS quantity,
+		       i.task_id::text AS inspection_task_id, i.event_id::text AS inspection_event_id,
+		       v.application_id::text AS mes_application_id,
+		       CASE WHEN v.application_id IS NOT NULL THEN NULL
+		            WHEN o.id IS NULL THEN '未找到当前工厂内的原报工'
+		            WHEN r.id IS NULL THEN '原报工已变更或缺少整笔原量及原卡箱证据'
+		            WHEN i.task_id IS NULL OR i.current_source IS NOT TRUE THEN '缺唯一、仍有效的原报工全检份额'
+		            WHEN s.report_id IS NULL THEN '原报工冻结应检阶段不可核对、涉及多阶段或与实际检验不一致'
+		            WHEN i.event_id IS NULL THEN '全检依据尚无正式检验结果'
+		            WHEN i.passed IS DISTINCT FROM o.report_num OR i.failed IS DISTINCT FROM 0 THEN '缺整笔原量全检合格的判定'
+		            ELSE '缺当前正式结果、MES原量应用凭证，或存在后续待处置事项' END AS issue,
+		       i.stage AS inspection_stage
+		FROM requested k
+		LEFT JOIN originals o ON o.id = k.id
+		LEFT JOIN whole_reports r ON r.id = k.id
+		LEFT JOIN unique_inspections i ON i.report_id = k.id
+		LEFT JOIN original_stages s ON s.report_id = k.id
+		LEFT JOIN verified v ON v.report_id = k.id
+		ORDER BY k.id
+	</select>
+</mapper>

@@ -1,0 +1,153 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.kitex.mom.mes.mapper.MesReworkPlanReviewMapper">
+    <select id="rows" resultType="com.kitex.mom.mes.agent.dto.MesReworkPlanPage$Row">
+        WITH page AS (
+            SELECT e.id, e.tenant_id, e.factory_code, e.mes_task_id, e.mes_task_code, e.source_issue_id,
+                   e.source_issue_no, e.quantity_delta AS sent, rw.id AS rework_id, rw.code AS rework_code,
+                   rw.rework_request_id, rw.source_inspection_type, rw.source_inspection_task_id,
+                   rw.reinspection_task_id, rw.rework_callback_status, rw.finish_time,
+                   coalesce((to_jsonb(rw)-&gt;&gt;'completion_version')::integer, 0) AS completion_version
+            FROM mom_mes.mes_aps_source_quantity_event e
+            JOIN mom_mes.mes_task src ON src.id = e.mes_task_id AND src.code = e.mes_task_code
+                AND src.tenant_id = e.tenant_id AND src.factory_code = e.factory_code AND src.del_flag = '0'
+            JOIN mom_mes.mes_task rw ON rw.tenant_id = e.tenant_id AND rw.factory_code = e.factory_code
+                AND rw.del_flag = '0' AND rw.resource_type = 'REWORK' AND rw.source_task_code = src.code
+                AND rw.rework_request_id = e.source_reference AND e.request_id = concat('REWORK-CREATED:', rw.rework_request_id)
+            WHERE e.tenant_id = #{tenant} AND e.factory_code = #{q.factoryCode} AND e.del_flag = '0'
+              AND e.event_kind = 'REWORK_CREATED' AND src.mat_code = #{q.productCode}
+              AND e.source_issue_no = #{q.planNo}
+              AND (e.source_issue_id = #{q.planId} OR (e.source_issue_id IS NULL
+                   AND nullif(trim(src.aps_batch_no), '') IS NULL AND src.plan_no = e.source_issue_no))
+            <if test="q.before != null">AND e.id &lt; #{q.before}</if>
+            ORDER BY e.id DESC LIMIT 7
+        ), current_round AS (
+            SELECT p.*,
+            <!-- 重报完工的计划原号可能已按长度摘要化，只认当前完工发送原件对应的正向分录。 -->
+            <choose>
+                <when test="capability.inverseInstalled and capability.successorInstalled">
+                    o.source_event_id AS current_event_id,
+                    CASE WHEN o.status = 'RECEIVED' AND p.rework_callback_status = 'SUCCEEDED'
+                            AND p.reinspection_task_id &gt; 0
+                         THEN concat('REWORK-REINSPECTION:', epoch.completion_request_id)
+                    END AS reinspection_source_request_id,
+                </when>
+                <otherwise>
+                    NULL::bigint AS current_event_id, NULL::text AS reinspection_source_request_id,
+                </otherwise>
+            </choose>
+                CASE WHEN p.completion_version = 0 THEN NULL
+                <if test="capability.inverseInstalled and capability.successorInstalled">
+                     WHEN o.status IS NOT NULL THEN o.status
+                </if>
+                <if test="capability.inverseInstalled">
+                     WHEN p.finish_time IS NULL AND p.reinspection_task_id IS NULL AND EXISTS (
+                         SELECT 1
+                         FROM mom_mes.mes_aps_source_quantity_event f
+                         JOIN mom_mes.mes_piece_rework_plan_inverse inverse
+                           ON inverse.positive_event_id = f.id AND inverse.tenant_id = f.tenant_id
+                          AND inverse.factory_code = f.factory_code AND inverse.source_task_id = f.mes_task_id
+                          AND inverse.issue_id = #{q.planId} AND inverse.issue_no = f.source_issue_no
+                          AND inverse.quantity_delta = -1
+                         <if test="capability.successorInstalled">
+                         LEFT JOIN mom_mes.mes_piece_rework_successor_plan_outbox previous
+                           ON previous.source_event_id = f.id AND previous.tenant_id = f.tenant_id
+                          AND previous.factory_code = f.factory_code AND previous.rework_task_id = p.rework_id
+                          AND previous.plan_request_id = f.request_id AND previous.issue_id = inverse.issue_id
+                          AND previous.issue_no = f.source_issue_no AND previous.product_code = #{q.productCode}
+                          AND previous.completion_version = p.completion_version - 1
+                         </if>
+                         WHERE f.tenant_id = p.tenant_id AND f.factory_code = p.factory_code AND f.del_flag = '0'
+                           AND f.mes_task_id = p.mes_task_id AND f.mes_task_code = p.mes_task_code
+                           AND f.source_issue_no = p.source_issue_no
+                           AND f.source_issue_id IS NOT DISTINCT FROM p.source_issue_id
+                           AND f.event_kind = 'REWORK_COMPLETED' AND f.source_reference = p.rework_code
+                           AND f.quantity_delta = 1
+                           AND ((p.completion_version = 1
+                                 AND f.request_id = concat('REWORK-COMPLETED:', p.rework_request_id))
+                               <if test="capability.successorInstalled">
+                                OR (p.completion_version &gt; 1 AND previous.source_event_id IS NOT NULL)
+                               </if>
+                           )
+                     ) THEN 'WITHDRAWN'
+                </if>
+                     ELSE 'UNVERIFIED'
+                END AS plan_sync_state
+            FROM page p
+            <if test="capability.inverseInstalled and capability.successorInstalled">
+            LEFT JOIN (
+                mom_mes.mes_piece_rework_successor_plan_outbox o
+                JOIN mom_mes.mes_piece_rework_epoch_outbox epoch
+                  ON epoch.tenant_id = o.tenant_id AND epoch.factory_code = o.factory_code
+                 AND epoch.plan_outbox_id = o.id AND epoch.rework_report_id = o.report_id
+                 AND epoch.rework_task_id = o.rework_task_id AND epoch.completion_version = o.completion_version
+                 AND epoch.completion_request_id = concat('PIECE-RW-FINISH:', o.report_id, ':V', o.completion_version)
+                JOIN mom_mes.mes_aps_source_quantity_event e
+                  ON e.id = o.source_event_id AND e.tenant_id = o.tenant_id AND e.factory_code = o.factory_code
+                 AND e.request_id = o.plan_request_id AND e.source_issue_no = o.issue_no
+                 AND e.event_kind = 'REWORK_COMPLETED' AND e.del_flag = '0' AND e.quantity_delta = 1
+            ) ON o.tenant_id = p.tenant_id AND o.factory_code = p.factory_code AND o.rework_task_id = p.rework_id
+               AND o.completion_version = p.completion_version AND o.issue_id = #{q.planId} AND o.issue_no = p.source_issue_no
+               AND o.product_code = #{q.productCode} AND e.source_issue_id IS NOT DISTINCT FROM p.source_issue_id
+               AND epoch.case_request_id = p.rework_request_id AND epoch.mes_task_code = p.rework_code
+               AND e.mes_task_id = p.mes_task_id AND e.mes_task_code = p.mes_task_code AND e.source_reference = p.rework_code
+               AND ((o.status IN ('PENDING', 'RETRY_WAIT') AND o.positive_receipt_id IS NULL AND o.received_at IS NULL)
+                    OR (o.status = 'RECEIVED' AND o.positive_receipt_id &gt; 0 AND o.received_at IS NOT NULL))
+               AND NOT EXISTS (
+                   SELECT 1 FROM mom_mes.mes_piece_rework_plan_inverse inverse
+                   WHERE inverse.positive_event_id = e.id AND inverse.tenant_id = p.tenant_id
+                     AND inverse.factory_code = p.factory_code AND inverse.source_task_id = p.mes_task_id
+                     AND inverse.issue_id = o.issue_id AND inverse.issue_no = o.issue_no AND inverse.quantity_delta = -1
+               )
+            </if>
+        )
+        SELECT p.id::text AS event_id, p.mes_task_code AS source_task_code, p.rework_id::text AS rework_id,
+               p.rework_code, p.rework_request_id AS request_id, p.source_inspection_type AS inspection_type,
+               p.source_inspection_task_id::text AS inspection_id,
+               CASE WHEN p.completion_version = 0 OR p.reinspection_source_request_id IS NOT NULL
+                    THEN p.reinspection_task_id::text END AS reinspection_id,
+               p.finish_time AS finished_at, p.sent::text,
+               CASE WHEN p.plan_sync_state IS DISTINCT FROM 'UNVERIFIED' THEN amounts.completed::text END AS completed,
+               CASE WHEN p.plan_sync_state IS DISTINCT FROM 'UNVERIFIED' THEN amounts.released::text END AS released,
+               CASE WHEN p.plan_sync_state IS DISTINCT FROM 'UNVERIFIED' THEN amounts.rejected::text END AS rejected,
+               CASE WHEN p.plan_sync_state IS DISTINCT FROM 'UNVERIFIED'
+                    AND p.sent &gt; 0 AND amounts.completed BETWEEN 0 AND p.sent
+                    AND amounts.released &gt;= 0 AND amounts.rejected &gt;= 0
+                    AND amounts.released + amounts.rejected &lt;= amounts.completed
+                    THEN (amounts.completed - amounts.released - amounts.rejected)::text END AS awaiting_inspection,
+               p.completion_version, p.plan_sync_state, p.reinspection_source_request_id
+        FROM current_round p
+        CROSS JOIN LATERAL (
+            SELECT coalesce(sum(f.quantity_delta) FILTER (WHERE f.event_kind = 'REWORK_COMPLETED'), 0) AS completed,
+                   coalesce(sum(f.quantity_delta) FILTER (WHERE f.event_kind = 'REWORK_QUALIFIED'), 0) AS released,
+                   coalesce(sum(f.quantity_delta) FILTER (WHERE f.event_kind = 'REWORK_REJECTED'), 0) AS rejected
+            FROM mom_mes.mes_aps_source_quantity_event f
+            WHERE f.tenant_id = p.tenant_id AND f.factory_code = p.factory_code AND f.del_flag = '0'
+              AND f.mes_task_id = p.mes_task_id AND f.mes_task_code = p.mes_task_code
+              AND f.source_issue_no = p.source_issue_no AND f.source_issue_id IS NOT DISTINCT FROM p.source_issue_id
+              AND ((f.event_kind = 'REWORK_COMPLETED' AND f.source_reference = p.rework_code
+                    AND ((p.completion_version = 0 AND f.request_id = concat('REWORK-COMPLETED:', p.rework_request_id))
+                         OR f.id = p.current_event_id))
+                   OR (f.event_kind IN ('REWORK_QUALIFIED', 'REWORK_REJECTED')
+                       AND (p.completion_version = 0 OR p.reinspection_source_request_id IS NOT NULL)
+                       AND f.source_reference = p.reinspection_task_id::text
+                       AND f.request_id ~ ':[0-9]+([.][0-9]+)?$'
+                       AND regexp_replace(f.request_id, ':[0-9]+([.][0-9]+)?$', '') =
+                           concat(replace(f.event_kind, '_', '-'), ':',
+                               CASE WHEN p.completion_version = 0 THEN p.rework_request_id
+                                    WHEN p.reinspection_source_request_id IS NOT NULL
+                                    THEN concat('PIECE-RW-INSPECTION:', p.rework_id, ':V', p.completion_version)
+                               END)))
+              <if test="capability.inverseInstalled">
+              AND NOT EXISTS (
+                  SELECT 1 FROM mom_mes.mes_piece_rework_plan_inverse inverse
+                  WHERE inverse.positive_event_id = f.id AND inverse.tenant_id = f.tenant_id
+                    AND inverse.factory_code = f.factory_code AND inverse.source_task_id = f.mes_task_id
+                    AND inverse.issue_id = #{q.planId} AND inverse.issue_no = f.source_issue_no
+                    AND inverse.quantity_delta = -1
+              )
+              </if>
+        ) amounts
+        ORDER BY p.id DESC
+    </select>
+</mapper>

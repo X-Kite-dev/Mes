@@ -1,0 +1,164 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.kitex.mom.mes.mapper.MesDispatchTimeEvidenceMapper">
+	<resultMap id="setup" type="com.kitex.mom.mes.mapper.MesDispatchTimeEvidenceMapper$Setup">
+		<constructor>
+			<idArg column="id" javaType="java.lang.String"/>
+			<arg column="start_time" javaType="java.time.LocalDateTime"/>
+			<arg column="end_time" javaType="java.time.LocalDateTime"/>
+			<arg column="state" javaType="java.lang.String"/>
+			<arg column="eligible" javaType="_boolean"/>
+			<arg column="verified_cancellation" javaType="_boolean"/>
+		</constructor>
+	</resultMap>
+	<resultMap id="output" type="com.kitex.mom.mes.mapper.MesDispatchTimeEvidenceMapper$Output">
+		<constructor>
+			<idArg column="id" javaType="java.lang.String"/>
+			<arg column="report_time" javaType="java.time.LocalDateTime"/>
+			<arg column="material" javaType="java.lang.String"/>
+			<arg column="unit" javaType="java.lang.String"/>
+			<arg column="kind" javaType="java.lang.String"/>
+			<arg column="effective_quantity" javaType="java.math.BigDecimal"/>
+		</constructor>
+	</resultMap>
+	<sql id="arrangeScope">
+		a.id = #{arrangeId} AND a.tenant_id = #{tenant} AND a.factory_code = #{factory} AND a.del_flag = '0'
+	</sql>
+	<select id="setupLedgerInstalled" resultType="boolean" useCache="false">
+		SELECT COALESCE(
+			has_table_privilege(to_regclass('mom_mes.mes_labor_command_515'), 'SELECT')
+			AND has_function_privilege(to_regprocedure('mom_mes.labor_setup_eligible_515(bigint)'), 'EXECUTE'), FALSE)
+	</select>
+	<!-- 同一组织的原派工主键已能确定准备段归属。冗余来源字段不一致时仍披露该段，但不计入对照。 -->
+	<select id="setups" resultMap="setup" useCache="false">
+		SELECT s.id::text AS id, s.start_time, s.end_time, s.status AS state,
+			CASE WHEN (s.arrange_code, s.task_code, s.produce_task_code) = (a.code, a.task_code, a.produce_task_code)
+				THEN mom_mes.labor_setup_eligible_515(s.id) ELSE FALSE END AS eligible,
+			CASE WHEN (s.arrange_code, s.task_code, s.produce_task_code) = (a.code, a.task_code, a.produce_task_code)
+				AND s.status = 'CANCELLED' AND s.close_reason = 'SETUP_CANCEL' AND s.sample_eligible IS FALSE
+				AND isfinite(s.start_time) AND isfinite(s.end_time) AND s.end_time &gt;= s.start_time
+				THEN COALESCE(s.duration_seconds = trunc(extract(epoch FROM s.end_time - s.start_time)), FALSE) AND EXISTS (
+					SELECT 1 FROM mom_mes.mes_labor_command_515 started
+					WHERE (started.segment_id, started.arrange_id, started.tenant_id, started.factory_code)
+						= (s.id, s.arrange_id, s.tenant_id, s.factory_code) AND started.action = 'BEGIN_SETUP'
+				) AND EXISTS (
+					SELECT 1 FROM mom_mes.mes_labor_command_515 cancelled
+					WHERE (cancelled.segment_id, cancelled.arrange_id, cancelled.tenant_id, cancelled.factory_code)
+						= (s.id, s.arrange_id, s.tenant_id, s.factory_code) AND cancelled.action = 'CANCEL_SETUP'
+						AND cancelled.reason = s.exclusion_reason
+				) ELSE FALSE END AS verified_cancellation
+		FROM mom_mes.mes_task_arrange a
+		JOIN mom_mes.mes_task_execution_segment s ON s.arrange_id = a.id
+			AND s.tenant_id = a.tenant_id AND s.factory_code = a.factory_code AND s.del_flag = '0'
+		WHERE <include refid="arrangeScope"/> AND s.segment_type = 'SETUP'
+		ORDER BY s.id
+		LIMIT 20001
+	</select>
+	<!-- 主报工以编码组合留存来源，须和原报工历史页一样验证三级编码的唯一性。 -->
+	<sql id="uniqueOutputScope">
+		SELECT a.tenant_id, a.factory_code, a.task_code, a.produce_task_code, a.code
+		FROM mom_mes.mes_task_arrange a
+		WHERE <include refid="arrangeScope"/>
+			AND (SELECT COUNT(*) FROM mom_mes.mes_task t
+				WHERE t.tenant_id = a.tenant_id AND t.factory_code = a.factory_code AND t.del_flag = '0'
+					AND t.code = a.task_code) = 1
+			AND (SELECT COUNT(*) FROM mom_mes.mes_produce_task p
+				WHERE p.tenant_id = a.tenant_id AND p.factory_code = a.factory_code AND p.del_flag = '0'
+					AND p.task_code = a.task_code AND p.code = a.produce_task_code) = 1
+			AND (SELECT COUNT(*) FROM mom_mes.mes_task_arrange other
+				WHERE other.tenant_id = a.tenant_id AND other.factory_code = a.factory_code AND other.del_flag = '0'
+					AND other.task_code = a.task_code AND other.produce_task_code = a.produce_task_code
+					AND other.code = a.code) = 1
+	</sql>
+	<select id="outputSourceUnique" resultType="boolean" useCache="false">
+		SELECT EXISTS (<include refid="uniqueOutputScope"/>)
+	</select>
+	<!-- 沿用历史原报工的有效量公式，以当前快照的纠正余额核算原报工时刻对应的产出。 -->
+	<select id="outputs" resultMap="output" useCache="false">
+		WITH reports AS (
+			SELECT r.id, r.report_time, r.mat_code, r.report_unit, r.route_return_id,
+				<include refid="com.kitex.mom.mes.mapper.MesDispatchHistoryMapper.dispatchReportQuantities"/>
+			FROM (<include refid="uniqueOutputScope"/>) a
+			JOIN mom_mes.mes_task_report r ON r.tenant_id = a.tenant_id AND r.factory_code = a.factory_code
+				AND r.task_code = a.task_code AND r.produce_task_code = a.produce_task_code
+				AND r.arrange_code = a.code AND r.del_flag = '0'
+		)
+		SELECT id::text AS id, report_time, mat_code AS material, report_unit AS unit,
+			CASE WHEN kind = 'ROUTE_RETURN' AND route_return_id IS NOT NULL THEN 'ROUTE_RETURN'
+				 WHEN kind = 'NORMAL' AND route_return_id IS NULL THEN 'NORMAL'
+				 ELSE 'UNKNOWN' END AS kind,
+			CASE WHEN effective &lt; 'Infinity'::numeric THEN effective END AS effective_quantity
+		FROM reports
+		ORDER BY reports.id
+		LIMIT 20001
+	</select>
+	<!-- 以组织和派工主键取全量 RUN，编码冲突不能在关联时静默跳过。 -->
+	<select id="processingRuns" resultType="com.kitex.mom.mes.dto.MesProductionTimeDTO$Fact" useCache="false">
+		SELECT 'RUN_SEGMENT' AS source_type, s.id::text AS source_id,
+			s.task_code, s.produce_task_code, s.arrange_code, 'RUN' AS kind,
+			s.start_time, s.end_time, s.status AS state,
+			COALESCE(s.sample_eligible AND s.close_reason IS DISTINCT FROM 'LEGACY_GAP'
+				AND (s.arrange_code, s.task_code, s.produce_task_code) = (a.code, a.task_code, a.produce_task_code)
+				AND s.duration_seconds = trunc(extract(epoch FROM (s.end_time - s.start_time))), FALSE) AS eligible
+		FROM mom_mes.mes_task_arrange a
+		JOIN mom_mes.mes_task_execution_segment s
+			ON (s.tenant_id, s.factory_code, s.arrange_id) = (a.tenant_id, a.factory_code, a.id)
+			AND s.del_flag = '0' AND s.segment_type = 'RUN'
+		WHERE <include refid="arrangeScope"/>
+		ORDER BY s.id
+		LIMIT 20001
+	</select>
+	<!-- 状态事件永久保留当时的 RUN 快照。核两端同工厂、同派工和动作，不能用数据库观察时刻代替原作业端点。 -->
+	<select id="processingPauses" resultType="com.kitex.mom.mes.dto.MesProductionTimeDTO$Fact" useCache="false">
+		SELECT 'PAUSE_EVENT' AS source_type, p.id::text AS source_id,
+			a.task_code, a.produce_task_code, a.code AS arrange_code, 'PAUSE' AS kind,
+			closed_run.end_time AS start_time, resumed_run.start_time AS end_time, 'CLOSED' AS state,
+			COALESCE(
+				p.previous_status = 'PRODUCT' AND p.event_kind = 'STATE_CHANGE' AND p.proven
+				AND n.previous_status = 'PAUSE' AND n.status = 'PRODUCT' AND n.event_kind = 'STATE_CHANGE' AND n.proven
+				AND n.event_time &gt;= p.event_time AND p.segment_id &lt;&gt; n.segment_id
+				AND (p.tenant_id, p.factory_code, p.arrange_code, p.task_code, p.produce_task_code)
+					= (a.tenant_id, a.factory_code, a.code, a.task_code, a.produce_task_code)
+				AND (n.tenant_id, n.factory_code, n.arrange_code, n.task_code, n.produce_task_code)
+					= (a.tenant_id, a.factory_code, a.code, a.task_code, a.produce_task_code)
+				AND (closed_run.arrange_code, closed_run.task_code, closed_run.produce_task_code)
+					= (a.code, a.task_code, a.produce_task_code)
+				AND (resumed_run.arrange_code, resumed_run.task_code, resumed_run.produce_task_code)
+					= (a.code, a.task_code, a.produce_task_code)
+				AND (p.state_json::jsonb -&gt; 'segmentSnapshot') @&gt; jsonb_build_object(
+					'id', closed_run.id, 'segment_type', 'RUN', 'status', 'CLOSED', 'end_time', closed_run.end_time)
+				AND (n.state_json::jsonb -&gt; 'segmentSnapshot') @&gt; jsonb_build_object(
+					'id', resumed_run.id, 'segment_type', 'RUN', 'status', 'OPEN', 'start_time', resumed_run.start_time)
+				AND closed_run.end_time IS NOT NULL AND resumed_run.start_time IS NOT NULL,
+				FALSE) AS eligible
+		FROM mom_mes.mes_task_arrange a
+		JOIN mom_mes.mes_arrange_timing_event p ON p.arrange_id = a.id AND p.status = 'PAUSE' AND p.del_flag = '0'
+		LEFT JOIN mom_mes.mes_arrange_timing_event n ON n.arrange_id = a.id AND n.del_flag = '0'
+			AND n.event_version = p.event_version::bigint + 1
+		LEFT JOIN mom_mes.mes_task_execution_segment closed_run ON closed_run.id = p.segment_id
+			AND (closed_run.tenant_id, closed_run.factory_code, closed_run.arrange_id) = (a.tenant_id, a.factory_code, a.id)
+			AND closed_run.del_flag = '0' AND closed_run.segment_type = 'RUN' AND closed_run.status = 'CLOSED'
+		LEFT JOIN mom_mes.mes_task_execution_segment resumed_run ON resumed_run.id = n.segment_id
+			AND (resumed_run.tenant_id, resumed_run.factory_code, resumed_run.arrange_id) = (a.tenant_id, a.factory_code, a.id)
+			AND resumed_run.del_flag = '0' AND resumed_run.segment_type = 'RUN' AND resumed_run.status = 'CLOSED'
+		WHERE <include refid="arrangeScope"/>
+		ORDER BY p.event_version
+		LIMIT 20001
+	</select>
+	<!-- 已批准历史记录仍按原段主键核对。原申报 JSON 未分类时，取消段的人时也不能作加工依据。 -->
+	<select id="pendingLabor" resultType="boolean" useCache="false">
+		SELECT EXISTS (
+			SELECT 1
+			FROM mom_mes.mes_task_arrange a
+			JOIN mom_mes.mes_labor_entry l ON l.arrange_id = a.id
+				AND l.tenant_id = a.tenant_id AND l.factory_code = a.factory_code AND l.del_flag = '0'
+			WHERE <include refid="arrangeScope"/>
+				AND (l.status IN ('PENDING', 'VOID_PENDING') OR (l.status = 'APPROVED' AND EXISTS (
+					SELECT 1 FROM mom_mes.mes_task_execution_segment s
+					WHERE (s.id, s.arrange_id, s.tenant_id, s.factory_code)
+						= (l.segment_id, l.arrange_id, l.tenant_id, l.factory_code)
+						AND s.segment_type = 'SETUP' AND s.status = 'CANCELLED'
+				)))
+		)
+	</select>
+</mapper>

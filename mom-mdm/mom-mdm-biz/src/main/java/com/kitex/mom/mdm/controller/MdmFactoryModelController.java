@@ -134,6 +134,18 @@ public class MdmFactoryModelController {
         return R.ok(nodes);
     }
 
+    /**
+     * 查询当前登录用户可选择的实际工厂。
+     *
+     * @return 当前租户内已授权的启用工厂
+     */
+    @Operation(summary = "查询当前用户可选工厂")
+    @GetMapping("/selectable-factories")
+    @PreAuthorize("isAuthenticated()")
+    public R<List<MdmFactoryModelTreeVO>> getSelectableFactories() {
+        return R.ok(factoryModelService.getSelectableFactories());
+    }
+
     /** 查询当前实名用户有权访问的工厂下的启用节点，用于跨域校验工位。 */
     @Operation(summary = "查询当前授权工厂的启用节点")
     @GetMapping("/by-type/scoped")

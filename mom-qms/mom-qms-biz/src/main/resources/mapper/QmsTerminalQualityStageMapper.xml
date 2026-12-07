@@ -1,0 +1,546 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.kitex.mom.qms.mapper.QmsTerminalQualityStageMapper">
+	<resultMap id="stageFact" type="com.kitex.mom.qms.mapper.QmsTerminalQualityStageMapper$Fact">
+		<constructor>
+			<arg column="report_id" javaType="java.lang.String"/>
+			<arg column="stage" javaType="java.lang.String"/>
+			<arg column="record_count" javaType="_int"/>
+			<arg column="stage_issue" javaType="java.lang.String"/>
+			<arg column="task_id" javaType="java.lang.String"/>
+			<arg column="source_request_id" javaType="java.lang.String"/>
+			<arg column="qms_status" javaType="java.lang.String"/>
+			<arg column="qms_result" javaType="java.lang.String"/>
+			<arg column="state" javaType="java.lang.String"/>
+			<arg column="reason" javaType="java.lang.String"/>
+			<arg column="event_id" javaType="java.lang.String"/>
+			<arg column="event_type" javaType="java.lang.String"/>
+			<arg column="occurred_at" javaType="java.time.OffsetDateTime"/>
+			<arg column="application_id" javaType="java.lang.String"/>
+			<arg column="whole_released" javaType="java.math.BigDecimal"/>
+			<arg column="sampled_release" javaType="_boolean"/>
+			<arg column="released_parts" javaType="java.lang.String"/>
+			<arg column="disposition_pending" javaType="java.math.BigDecimal"/>
+			<arg column="disposition_rejected" javaType="java.math.BigDecimal"/>
+		</constructor>
+	</resultMap>
+
+	<select id="available" resultType="boolean" useCache="false">
+		SELECT NOT EXISTS (
+			SELECT 1 FROM (VALUES
+				('mom_mes','mes_task'), ('mom_mes','mes_produce_task'), ('mom_mes','mes_task_arrange'),
+				('mom_mes','mes_task_report'), ('mom_mes','mes_production_output_birth'),
+				('mom_mes','mes_inspection_gen_record'), ('mom_mes','mes_qms_inspection_command'),
+				('mom_mes','mes_inspection_event_state'), ('mom_mes','mes_inspection_event_application'),
+				('mom_mes','mes_inspection_event_inbox'), ('mom_mes','mes_disposition_return_hold'),
+				('mom_mes','mes_inspection_revision_admission'), ('mom_mes','mes_inspection_revision_cancel'),
+				('mom_mes','mes_inspection_revision_resolution'), ('mom_qms','qms_inspection_procedure_task'),
+				('mom_qms','qms_inspection_event'), ('mom_qms','qms_report_handover')
+			) required(schema_name,table_name)
+			LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = required.schema_name
+			LEFT JOIN pg_catalog.pg_class c ON (c.relnamespace,c.relname) = (n.oid,required.table_name)
+				AND c.relkind IN ('r','p') AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
+			WHERE coalesce(pg_catalog.has_schema_privilege(n.oid,'USAGE') AND pg_catalog.has_table_privilege(c.oid,'SELECT'),false) = false
+		)
+	</select>
+
+	<select id="wholeEvidenceAvailable" resultType="boolean" useCache="false">
+		SELECT NOT EXISTS (
+			SELECT 1 FROM (VALUES ('mom_qms','qms_quantity_whole_stage_scope_554'),
+				('mom_qms','qms_quantity_whole_stage_pass_554'), ('mom_mes','mes_quality_stock_proof')) required(schema_name,table_name)
+			LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = required.schema_name
+			LEFT JOIN pg_catalog.pg_class c ON (c.relnamespace,c.relname) = (n.oid,required.table_name)
+				AND c.relkind IN ('r','p') AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
+			WHERE NOT coalesce(pg_catalog.has_schema_privilege(n.oid,'USAGE')
+				AND pg_catalog.has_table_privilege(c.oid,'SELECT'),false)
+		) AND (SELECT count(DISTINCT t.tgrelid) FROM pg_catalog.pg_trigger t
+			WHERE t.tgrelid IN (pg_catalog.to_regclass('mom_qms.qms_quantity_whole_stage_scope_554'),
+					pg_catalog.to_regclass('mom_qms.qms_quantity_whole_stage_pass_554'))
+				AND t.tgfoid = pg_catalog.to_regprocedure('mom_qms.quantity_whole_stage_immutable_554()')
+				AND t.tgtype = 58 AND t.tgenabled = 'A') = 2
+	</select>
+
+	<select id="samplingEvidenceAvailable" resultType="boolean" useCache="false">
+		SELECT NOT EXISTS (
+			SELECT 1 FROM (VALUES ('mom_qms','qms_quantity_sample_stage_scope_561'),
+				('mom_qms','qms_quantity_sample_stage_pass_561'), ('mom_mes','mes_quality_stock_proof')) required(schema_name,table_name)
+			LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = required.schema_name
+			LEFT JOIN pg_catalog.pg_class c ON (c.relnamespace,c.relname) = (n.oid,required.table_name)
+				AND c.relkind IN ('r','p') AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
+			WHERE NOT coalesce(pg_catalog.has_schema_privilege(n.oid,'USAGE')
+				AND pg_catalog.has_table_privilege(c.oid,'SELECT'),false)
+		) AND (SELECT count(DISTINCT t.tgrelid) FROM pg_catalog.pg_trigger t
+			WHERE t.tgrelid IN (pg_catalog.to_regclass('mom_qms.qms_quantity_sample_stage_scope_561'),
+					pg_catalog.to_regclass('mom_qms.qms_quantity_sample_stage_pass_561'))
+				AND t.tgfoid = pg_catalog.to_regprocedure('mom_qms.quantity_sample_stage_immutable_561()')
+				AND NOT t.tgisinternal AND t.tgtype = 58 AND t.tgqual IS NULL AND t.tgenabled = 'A') = 2
+	</select>
+
+	<select id="lateLastVersion" resultType="int" useCache="false">
+		WITH available AS (
+			SELECT coalesce(pg_catalog.has_function_privilege(pg_catalog.to_regprocedure(
+				'mom_qms.quantity_late_last_source_551(bigint,text,bigint,bigint,bigint,text,boolean)'), 'EXECUTE'),false)
+				AND NOT EXISTS (
+				SELECT 1 FROM (VALUES ('mom_mes.mes_outsource_report_use_521'), ('mom_mes.mes_report_command'),
+					('mom_qms.qms_inspection_basis')) required(table_name)
+				LEFT JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(required.table_name)
+					AND c.relkind IN ('r','p') AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
+				WHERE coalesce(pg_catalog.has_table_privilege(c.oid,'SELECT'),false) = false
+				) AS source_551,
+				coalesce(pg_catalog.has_function_privilege(pg_catalog.to_regprocedure('mom_qms.quantity_late_last_ready_551()'),
+					'EXECUTE'),false)
+				AND coalesce(pg_catalog.has_function_privilege(pg_catalog.to_regprocedure(
+					'mom_qms.quantity_late_last_source_552(bigint,text,bigint,bigint,bigint,text,boolean)'), 'EXECUTE'),false) AS source_552
+		)
+		SELECT CASE WHEN source_551 AND source_552 THEN 552 WHEN source_551 THEN 551 ELSE 0 END FROM available
+	</select>
+
+	<select id="partialDispositionAvailable" resultType="boolean" useCache="false">
+		SELECT coalesce(pg_catalog.has_function_privilege(pg_catalog.to_regprocedure(
+			'mom_qms.terminal_disposition_net_562(bigint,text,bigint,bigint,bigint,bigint)'), 'EXECUTE'), false)
+	</select>
+
+	<select id="findStages" resultMap="stageFact" useCache="false">
+		WITH requested(id) AS (
+			<choose>
+				<when test="reportIds != null and reportIds.size &gt; 0">
+					SELECT DISTINCT v.id FROM (VALUES
+						<foreach collection="reportIds" item="id" separator=",">(CAST(#{id} AS bigint))</foreach>
+					) v(id) WHERE v.id &gt; 0
+				</when>
+				<otherwise>SELECT NULL::bigint WHERE false</otherwise>
+			</choose>
+		), terminal AS (
+			SELECT t.tenant_id,t.factory_code,t.id AS order_id,t.code AS order_code,t.mat_code,
+				p.code AS operation_code,p.route_code,p.source_route_node_code
+			FROM mom_mes.mes_task t
+			JOIN mom_mes.mes_produce_task p ON (p.tenant_id,p.factory_code,p.task_code,p.id,p.last_route,p.del_flag)
+				= (t.tenant_id,t.factory_code,t.code,#{operationId},true,'0')
+			WHERE (t.tenant_id,t.factory_code,t.id,t.del_flag) = (#{tenant},#{factory},#{orderId},'0')
+				AND t.resource_type IS DISTINCT FROM 'REWORK' AND nullif(btrim(p.source_route_node_code),'') IS NOT NULL
+				AND (SELECT count(*) FROM requested) BETWEEN 1 AND 500
+				AND NOT EXISTS (
+					SELECT 1 FROM mom_mes.mes_produce_task other
+					WHERE (other.tenant_id,other.factory_code,other.task_code,other.last_route,other.del_flag)
+						= (t.tenant_id,t.factory_code,t.code,true,'0') AND other.id != p.id
+				)
+		), origins AS MATERIALIZED (
+			SELECT t.*,r.id AS report_id,a.id AS arrange_id,r.report_unit,r.report_num,
+				r.report_mode,r.transfer_code,r.quality_quantity_status,r.quality_released_num,r.quality_pending_num,r.quality_rejected_num,
+				b.facts-&gt;&gt;'transfer_code' AS origin_identifier,
+				b.facts-&gt;&gt;'quality_evidence_fingerprint' AS origin_fingerprint,
+				frozen.evidence
+			FROM requested k CROSS JOIN terminal t
+			JOIN mom_mes.mes_task_report r
+				ON (r.tenant_id,r.factory_code,r.id,r.task_code,r.produce_task_code,r.mat_code,r.report_unit,r.status,r.execution_kind,r.del_flag)
+					= (t.tenant_id,t.factory_code,k.id,t.order_code,t.operation_code,t.mat_code,#{unit},'EFFECTIVE','NORMAL','0')
+			JOIN mom_mes.mes_production_output_birth b
+				ON (b.tenant_id,b.factory_code,b.source_id,b.output_kind) = (r.tenant_id,r.factory_code,r.id,'GOOD')
+			JOIN LATERAL (
+				SELECT min(x.id) AS id
+				FROM mom_mes.mes_task_arrange x
+				WHERE (x.tenant_id,x.factory_code,x.task_code,x.produce_task_code,x.code,x.mat_code,x.source_route_node_code,x.del_flag)
+					= (r.tenant_id,r.factory_code,r.task_code,r.produce_task_code,r.arrange_code,r.mat_code,t.source_route_node_code,'0')
+				HAVING count(*) = 1
+			) a ON true
+			CROSS JOIN LATERAL (
+				SELECT CASE WHEN octet_length(b.facts-&gt;&gt;'quality_evidence_snapshot') BETWEEN 2 AND 1048576
+					AND b.facts-&gt;&gt;'quality_evidence_fingerprint'
+						= encode(sha256(convert_to(b.facts-&gt;&gt;'quality_evidence_snapshot','UTF8')),'hex')
+					THEN (b.facts-&gt;&gt;'quality_evidence_snapshot')::jsonb END AS evidence
+			) frozen
+			WHERE r.report_mode IN ('QUANTITY','TRANSFER_CARD','PACKAGE_QUANTITY')
+				AND r.report_num &gt; 0 AND r.report_num &lt; 'Infinity'::numeric
+				AND r.effective_report_num = r.report_num AND r.corrected_report_num = 0
+				AND r.correction_permit_id IS NULL AND r.route_return_id IS NULL AND r.reverse_request_id IS NULL
+				AND b.facts @&gt; jsonb_build_object('id',r.id,'tenant_id',r.tenant_id,'factory_code',r.factory_code,
+					'task_code',r.task_code,'produce_task_code',r.produce_task_code,'arrange_code',r.arrange_code,'mat_code',r.mat_code,
+					'report_unit',r.report_unit,'report_mode',r.report_mode,'report_num',r.report_num,'request_id',r.request_id,
+					'execution_kind','NORMAL','status','EFFECTIVE','del_flag','0')
+				AND frozen.evidence-&gt;&gt;'version' IN ('MES_QMS_EVIDENCE_V1','MES_QMS_EVIDENCE_V2')
+				AND frozen.evidence-&gt;&gt;'phase' = 'REPORT'
+				AND CASE WHEN jsonb_typeof(frozen.evidence-&gt;'applicableStages') = 'array'
+						AND jsonb_typeof(frozen.evidence-&gt;'tasks') = 'array'
+					THEN jsonb_array_length(frozen.evidence-&gt;'applicableStages') BETWEEN 0 AND 3
+						AND jsonb_array_length(frozen.evidence-&gt;'tasks') &lt;= 1000 ELSE false END
+				AND (
+					(frozen.evidence-&gt;'applicableStages' = '[]'::jsonb AND frozen.evidence-&gt;'tasks' = '[]'::jsonb
+						AND frozen.evidence-&gt;&gt;'gateMode' = 'NONE' AND frozen.evidence-&gt;'passed' = 'true'::jsonb
+						AND b.facts-&gt;&gt;'quality_quantity_status' = 'NOT_REQUIRED')
+					OR (frozen.evidence-&gt;'applicableStages' != '[]'::jsonb AND frozen.evidence-&gt;&gt;'gateMode' IN ('BLOCK','WARN'))
+				)
+				AND NOT EXISTS (
+					SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(frozen.evidence-&gt;'applicableStages') = 'array'
+						THEN frozen.evidence-&gt;'applicableStages' ELSE '[]'::jsonb END) stage(value)
+					GROUP BY stage.value HAVING count(*) != 1 OR (stage.value IN ('FIRST','MIDDLE','LAST')) IS NOT TRUE
+				)
+		), stage_roster AS (
+			SELECT o.*, f.stage, f.position, spell.record_count, coalesce(spell.pending_patrol,false) AS pending_patrol,
+				coalesce(spell.malformed,false) AS malformed
+			FROM origins o
+			LEFT JOIN LATERAL jsonb_array_elements_text(o.evidence-&gt;'applicableStages') WITH ORDINALITY f(stage,position) ON true
+			LEFT JOIN LATERAL (
+				SELECT count(*) FILTER (WHERE g.inspection_type = f.stage)::int AS record_count,
+					bool_or(g.inspection_type = f.stage AND (g.next_time IS NOT NULL OR nullif(btrim(g.next_shift),'') IS NOT NULL)) AS pending_patrol,
+					bool_or(g.inspection_type IS NULL OR g.inspection_type NOT IN ('FIRST','MIDDLE','LAST')
+						OR g.task_code IS DISTINCT FROM o.order_code) AS malformed
+				FROM mom_mes.mes_inspection_gen_record g
+				WHERE (g.tenant_id,g.factory_code,g.produce_task_code,g.del_flag) = (o.tenant_id,o.factory_code,o.operation_code,'0')
+			) spell ON f.stage IS NOT NULL
+		), linked_tasks AS MATERIALIZED (
+			SELECT o.*,g.id AS record_id,g.quality_event_managed,q.id AS task_id,q.source_request_id,
+				q.source_request_fingerprint,q.status AS qms_status,q.result AS qms_result
+			FROM stage_roster o
+			JOIN mom_mes.mes_inspection_gen_record g
+				ON (g.tenant_id,g.factory_code,g.task_code,g.produce_task_code,g.inspection_type,g.gen_flag,g.del_flag)
+					= (o.tenant_id,o.factory_code,o.order_code,o.operation_code,o.stage,'1','0')
+			JOIN mom_mes.mes_qms_inspection_command c
+				ON (c.tenant_id,c.factory_code,c.source_task_code,c.request_id,c.qms_task_id,c.status,c.del_flag)
+					= (g.tenant_id,g.factory_code,g.produce_task_code,g.source_request_id,g.inspection_id,'QMS_CONFIRMED','0')
+				AND c.command_fingerprint = encode(sha256(convert_to(c.command_snapshot,'UTF8')),'hex')
+			JOIN mom_qms.qms_inspection_procedure_task q
+				ON (q.tenant_id,q.factory_code,q.id,q.order_no,q.order_id::text,q.source_task_code,q.process_code,q.mat_code,
+					q.label_type,q.source_request_id,q.source_request_fingerprint,q.del_flag)
+					= (g.tenant_id,g.factory_code,g.inspection_id,o.order_code,o.order_id::text,o.operation_code,o.route_code,o.mat_code,
+						o.stage,g.source_request_id,c.command_fingerprint,'0')
+			WHERE (
+				<!-- 出生时引用的是质检任务，份额经实送或正式检验另核。 -->
+				EXISTS (
+					SELECT 1 FROM jsonb_array_elements(o.evidence-&gt;'tasks') x
+					WHERE (x-&gt;&gt;'recordId',x-&gt;&gt;'inspectionId',x-&gt;&gt;'sourceRequestId',
+						x-&gt;&gt;'taskCode',x-&gt;&gt;'produceTaskCode',x-&gt;&gt;'inspectionType')
+						= (g.id::text,q.id::text,g.source_request_id,o.order_code,o.operation_code,o.stage)
+				)
+				OR o.report_num = (
+					SELECT sum(CASE WHEN h.original_version IS NULL THEN h.quantity ELSE -h.quantity END)
+					FROM mom_qms.qms_report_handover h
+					WHERE (h.tenant_id,h.factory_code,h.task_id,h.report_id)
+						= (o.tenant_id,o.factory_code,q.id,o.report_id)
+					HAVING bool_and(((h.arrange_id,h.record_id,h.source_request_id,h.stage,h.unit,h.qms_fingerprint)
+						= (o.arrange_id,g.id,q.source_request_id,o.stage,o.report_unit,q.source_request_fingerprint)) IS TRUE)
+				)
+				<choose>
+					<when test="lateLastVersion == 552">
+						OR CASE WHEN o.stage = 'LAST' THEN coalesce(
+							mom_qms.quantity_late_last_source_552(
+								o.tenant_id,o.factory_code,o.report_id,o.arrange_id,q.id,q.source_request_id,false),
+							mom_qms.quantity_late_last_source_551(
+								o.tenant_id,o.factory_code,o.report_id,o.arrange_id,q.id,q.source_request_id,false)
+						) IS NOT NULL ELSE false END
+					</when>
+					<when test="lateLastVersion == 551">
+						OR CASE WHEN o.stage = 'LAST' THEN mom_qms.quantity_late_last_source_551(
+							o.tenant_id,o.factory_code,o.report_id,o.arrange_id,q.id,q.source_request_id,false
+						) IS NOT NULL ELSE false END
+					</when>
+				</choose>
+				<if test="partialDisposition">
+					<!-- 后生成任务也可凭同一报工实际放行原件建立归属，单有部分实送量不够。 -->
+					OR CASE WHEN g.quality_event_managed AND o.quality_released_num &gt;= 0 THEN
+						mom_qms.terminal_disposition_net_562(o.tenant_id,o.factory_code,o.report_id,q.id,g.id,(
+							SELECT CASE WHEN e0.event_type IN ('DISPOSITION','DISP_RETURN') THEN e0.id END
+							FROM mom_qms.qms_inspection_event e0
+							WHERE (e0.tenant_id,e0.factory_code,e0.task_id,e0.inspection_type)
+								= (o.tenant_id,o.factory_code,q.id,'PROCEDURE')
+							ORDER BY e0.sequence_no DESC LIMIT 1
+						)) IS NOT NULL ELSE false END
+				</if>
+			)
+		), current_tasks AS (
+			SELECT t.*, e.id AS event_id,e.event_type,e.occurred_at,e.fingerprint AS event_fingerprint,
+				a.id AS application_id,a.applied_at,a.decision_snapshot::jsonb AS application,
+				CASE
+					WHEN later.conflict OR s.status = 'CONFLICT' OR held.active THEN 'UNVERIFIED'
+					WHEN latest.id IS NOT NULL AND e.id IS NULL THEN 'UNVERIFIED'
+					WHEN e.id IS NOT NULL AND e.event_type = 'CANCELED' THEN 'CANCELED'
+					WHEN t.qms_status IN ('WAIT','RUNNING') AND nullif(btrim(t.qms_result),'') IS NULL
+						AND (e.event_type IN ('CREATE','APPEND') OR e.id IS NULL) THEN 'PENDING_RESULT'
+					WHEN e.event_type IN ('RESULT','EXEMPTION','DISPOSITION','DISP_RETURN')
+						AND t.quality_event_managed AND a.id IS NOT NULL THEN 'APPLIED'
+					WHEN e.event_type IN ('RESULT','EXEMPTION','DISPOSITION','DISP_RETURN')
+						AND t.quality_event_managed AND (s.id IS NULL OR (s.status = 'ACTIVE' AND s.last_sequence &lt; e.sequence_no))
+						THEN 'PENDING_APPLICATION'
+					ELSE 'UNVERIFIED'
+				END AS task_state,
+				CASE
+					WHEN held.active THEN '原检验处于修订或实物保全'
+					WHEN later.conflict OR s.status = 'CONFLICT' THEN 'MES 和 QMS 当前事件顺序或身份不一致'
+					WHEN e.id IS NULL AND latest.id IS NOT NULL THEN 'QMS 原事件和当前任务状态不能核对'
+					WHEN e.id IS NULL THEN '尚无可核当前原事件'
+					WHEN e.event_type = 'CANCELED' THEN '当前正式原事件已作废'
+					WHEN e.event_type IN ('CREATE','APPEND') THEN '尚未提交正式检验结论'
+					WHEN a.id IS NULL THEN '尚未核到同一事件的 MES 实际应用'
+				END AS task_reason
+			FROM linked_tasks t
+			LEFT JOIN LATERAL (
+				SELECT e0.* FROM mom_qms.qms_inspection_event e0
+				WHERE (e0.tenant_id,e0.factory_code,e0.task_id,e0.inspection_type)
+					= (t.tenant_id,t.factory_code,t.task_id,'PROCEDURE')
+				ORDER BY e0.sequence_no DESC LIMIT 1
+			) latest ON true
+			LEFT JOIN mom_qms.qms_inspection_event e ON e.id = latest.id
+				AND e.fingerprint = encode(sha256(convert_to(e.payload,'UTF8')),'hex')
+				AND (e.payload::jsonb#&gt;&gt;'{source,orderNo}',e.payload::jsonb#&gt;&gt;'{source,sourceTaskCode}',
+					e.payload::jsonb#&gt;&gt;'{source,labelType}',e.payload::jsonb#&gt;&gt;'{source,sourceRequestId}',
+					e.payload::jsonb#&gt;&gt;'{source,sourceRequestFingerprint}')
+					= (t.order_code,t.operation_code,t.stage,t.source_request_id,t.source_request_fingerprint)
+				AND (
+					(e.payload::jsonb#&gt;&gt;'{source,status}',e.payload::jsonb#&gt;&gt;'{source,result}')
+						IS NOT DISTINCT FROM (t.qms_status,t.qms_result)
+					<!-- 首次暂存会将原任务从待检推进到检验中，尚未形成新的正式事件。 -->
+					OR (e.event_type IN ('CREATE','APPEND')
+						AND e.payload::jsonb#&gt;&gt;'{source,status}' = 'WAIT' AND t.qms_status = 'RUNNING'
+						AND nullif(btrim(e.payload::jsonb#&gt;&gt;'{source,result}'),'') IS NULL
+						AND nullif(btrim(t.qms_result),'') IS NULL)
+				)
+			LEFT JOIN mom_mes.mes_inspection_event_state s
+				ON (s.tenant_id,s.factory_code,s.id,s.inspection_id,s.task_code,s.produce_task_code)
+					= (t.tenant_id,t.factory_code,t.record_id,t.task_id,t.order_code,t.operation_code)
+			LEFT JOIN mom_mes.mes_inspection_event_inbox i
+				ON (i.tenant_id,i.factory_code,i.id,i.gen_record_id,i.task_id,i.sequence_no,i.fingerprint,i.payload,i.event_type)
+					= (t.tenant_id,t.factory_code,e.id,t.record_id,t.task_id,e.sequence_no,e.fingerprint,e.payload,e.event_type)
+			LEFT JOIN mom_mes.mes_inspection_event_application a
+				ON (a.tenant_id,a.factory_code,a.id,a.gen_record_id,a.inspection_id,a.sequence_no,a.event_fingerprint)
+					= (i.tenant_id,i.factory_code,i.id,i.gen_record_id,i.task_id,i.sequence_no,i.fingerprint)
+				AND (s.last_event_id,s.last_sequence,s.last_fingerprint,s.status) = (e.id,e.sequence_no,e.fingerprint,'ACTIVE')
+				AND a.decision_fingerprint = encode(sha256(convert_to(a.decision_snapshot,'UTF8')),'hex')
+				AND (a.decision_snapshot::jsonb-&gt;&gt;'eventId',a.decision_snapshot::jsonb-&gt;&gt;'genRecordId',
+					a.decision_snapshot::jsonb-&gt;&gt;'eventFingerprint') = (e.id::text,t.record_id::text,e.fingerprint)
+			CROSS JOIN LATERAL (
+				SELECT EXISTS (
+					SELECT 1 FROM mom_mes.mes_inspection_event_inbox following
+					WHERE (following.tenant_id,following.factory_code,following.gen_record_id,following.task_id)
+						= (t.tenant_id,t.factory_code,t.record_id,t.task_id)
+						AND (latest.id IS NULL OR following.sequence_no &gt; latest.sequence_no
+							OR following.sequence_no = latest.sequence_no
+								AND (following.id,following.fingerprint,following.payload) IS DISTINCT FROM (latest.id,latest.fingerprint,latest.payload))
+				) OR coalesce(s.last_sequence &gt; latest.sequence_no,false)
+					OR (coalesce(s.last_sequence,0) &gt; 0 AND latest.id IS NULL) AS conflict
+			) later
+			CROSS JOIN LATERAL (
+				SELECT EXISTS (
+					SELECT 1 FROM mom_mes.mes_disposition_return_hold h
+					WHERE (h.tenant_id,h.factory_code,h.task_code,h.phase) = (t.tenant_id,t.factory_code,t.order_code,'HELD')
+				) OR EXISTS (
+					SELECT 1 FROM mom_mes.mes_inspection_revision_admission r
+					WHERE (r.tenant_id,r.factory_code,r.task_code,r.produce_task_code,r.inspection_id)
+						= (t.tenant_id,t.factory_code,t.order_code,t.operation_code,t.task_id)
+						AND NOT EXISTS (
+							SELECT 1 FROM mom_mes.mes_inspection_revision_cancel c
+							WHERE (c.tenant_id,c.factory_code,c.id,c.task_code,c.produce_task_code,c.inspection_id,c.intent_fingerprint,c.intent)
+								= (r.tenant_id,r.factory_code,r.id,r.task_code,r.produce_task_code,r.inspection_id,r.intent_fingerprint,r.intent)
+						)
+						AND NOT EXISTS (
+							SELECT 1 FROM mom_mes.mes_inspection_revision_resolution rr
+							WHERE (rr.tenant_id,rr.factory_code,rr.id,rr.task_code,rr.produce_task_code,rr.inspection_id,rr.intent_fingerprint)
+								= (r.tenant_id,r.factory_code,r.id,r.task_code,r.produce_task_code,r.inspection_id,r.intent_fingerprint)
+								AND rr.fingerprint = encode(sha256(convert_to(rr.payload,'UTF8')),'hex')
+								AND rr.receipt_fingerprint = encode(sha256(convert_to(rr.receipt,'UTF8')),'hex')
+						)
+				) AS active
+			) held
+		)
+		<if test="wholeEvidence or samplingEvidence or partialDisposition">
+			, stage_expected AS (
+				SELECT r.report_id,sum(r.record_count) AS expected,count(*) AS phases
+				FROM stage_roster r GROUP BY r.report_id
+				HAVING count(*) BETWEEN 1 AND 3 AND count(*) = count(DISTINCT r.stage)
+					AND bool_and((r.record_count &gt; 0 AND NOT r.malformed AND NOT r.pending_patrol
+						AND (r.stage = 'MIDDLE' OR r.record_count = 1)) IS TRUE)
+			)
+		</if>
+		<if test="wholeEvidence or samplingEvidence">
+			, stage_proofs AS (
+				<if test="wholeEvidence">
+					SELECT h.tenant_id,h.factory_code,h.task_id,h.unit,h.node_code,h.origins,q.event_id,q.event_fingerprint,false AS sampled
+					FROM mom_qms.qms_quantity_whole_stage_scope_554 h
+					JOIN mom_qms.qms_quantity_whole_stage_pass_554 q USING (tenant_id,factory_code,task_id)
+				</if>
+				<if test="wholeEvidence and samplingEvidence">UNION ALL</if>
+				<if test="samplingEvidence">
+					SELECT h.tenant_id,h.factory_code,h.task_id,h.unit,h.node_code,h.origins,q.event_id,q.event_fingerprint,true AS sampled
+					FROM mom_qms.qms_quantity_sample_stage_scope_561 h
+					JOIN mom_qms.qms_quantity_sample_stage_pass_561 q USING (tenant_id,factory_code,task_id)
+				</if>
+			), whole_stages AS MATERIALIZED (
+				<!-- 完整实送、实际采样和原事件全部核实。抽样接收沿同一原量保存独立分类。 -->
+				SELECT t.*,h.sampled,jsonb_build_object('inspectionId',t.task_id,'recordId',t.record_id,
+					'sourceRequestId',t.source_request_id,'inspectionType',t.stage,'inspectionResult','QUALIFIED',
+					'gateStatus','PASSED','qualityEventId',t.event_id,'qualityEventFingerprint',t.event_fingerprint,
+					'qualityEventState','ACTIVE') AS decision_item
+				FROM current_tasks t
+				JOIN stage_proofs h
+					ON (h.tenant_id,h.factory_code,h.task_id,h.unit,h.node_code,h.event_id,h.event_fingerprint)
+					 = (t.tenant_id,t.factory_code,t.task_id,t.report_unit,t.source_route_node_code,t.event_id,t.event_fingerprint)
+				WHERE (t.task_state,t.event_type,t.qms_status,t.qms_result) = ('APPLIED','RESULT','FINISHED','QUALIFIED')
+					AND t.applied_at &gt;= t.occurred_at
+					AND (t.report_mode = 'QUANTITY' OR (nullif(btrim(t.transfer_code),'') IS NOT NULL
+						AND t.transfer_code = t.origin_identifier))
+					AND t.application @&gt; jsonb_build_object('schemaVersion',1,'decision',jsonb_build_object('phase','ALL'))
+					AND EXISTS (
+						SELECT 1 FROM jsonb_array_elements(h.origins) o(value)
+						WHERE o.value @&gt; jsonb_build_object('reportId',t.report_id::text,'arrangeId',t.arrange_id::text,
+							'recordId',t.record_id::text,'quantity',t.report_num,'mesFingerprint',t.origin_fingerprint)
+					)
+			), stage_proved AS (
+				SELECT w.report_id,count(*) AS tasks,bool_or(w.sampled) AS sampled,jsonb_agg(w.decision_item) AS decision_items
+				FROM whole_stages w GROUP BY w.report_id
+				HAVING count(*) = count(DISTINCT w.task_id) AND count(*) = count(DISTINCT w.record_id)
+			), release_candidates AS (
+				SELECT w.report_id,w.task_id,w.report_num,proved.sampled
+				FROM whole_stages w
+				JOIN stage_expected expected ON expected.report_id = w.report_id
+				JOIN stage_proved proved ON (proved.report_id,proved.tasks) = (w.report_id,expected.expected)
+				WHERE (w.quality_quantity_status,w.quality_released_num,w.quality_pending_num,w.quality_rejected_num)
+						= ('RELEASED',w.report_num,0,0)
+					AND (expected.phases &gt; 1 OR proved.sampled)
+					AND NOT EXISTS (
+						SELECT 1 FROM whole_stages later WHERE later.report_id = w.report_id AND later.applied_at &gt; w.applied_at
+					)
+					AND NOT EXISTS (
+						SELECT 1 FROM mom_mes.mes_inspection_gen_record g
+						WHERE (g.tenant_id,g.factory_code,g.produce_task_code,g.del_flag)
+							= (w.tenant_id,w.factory_code,w.operation_code,'0')
+							AND NOT EXISTS (SELECT 1 FROM whole_stages stage WHERE stage.report_id = w.report_id AND stage.record_id = g.id)
+					)
+					AND NOT EXISTS (
+						SELECT 1 FROM jsonb_array_elements(w.evidence-&gt;'tasks') saved(value)
+						WHERE NOT EXISTS (
+							SELECT 1 FROM whole_stages known WHERE known.report_id = w.report_id
+								AND (known.record_id::text,known.task_id::text,known.source_request_id,known.stage,known.order_code,known.operation_code)
+									= (saved.value-&gt;&gt;'recordId',saved.value-&gt;&gt;'inspectionId',saved.value-&gt;&gt;'sourceRequestId',
+										saved.value-&gt;&gt;'inspectionType',saved.value-&gt;&gt;'taskCode',saved.value-&gt;&gt;'produceTaskCode')
+						)
+					)
+					AND w.application-&gt;'decision' @&gt; jsonb_build_object('allowed',true,'passed',true)
+					AND CASE WHEN jsonb_typeof(w.application#&gt;'{decision,items}') = 'array'
+						THEN jsonb_array_length(w.application#&gt;'{decision,items}') = proved.tasks
+							AND w.application#&gt;'{decision,items}' @&gt; proved.decision_items ELSE false END
+					AND w.application-&gt;'stockEffectCount' = (
+						SELECT to_jsonb(count(*)) FROM mom_mes.mes_quality_stock_proof p
+						WHERE (p.tenant_id,p.factory_code,p.inspection_event_id) = (w.tenant_id,w.factory_code,w.application_id)
+					)
+					AND w.report_num = (
+						SELECT sum(p.quantity) FROM mom_mes.mes_quality_stock_proof p
+						WHERE (p.tenant_id,p.factory_code,p.inspection_event_id,p.source_report_id)
+							= (w.tenant_id,w.factory_code,w.application_id,w.report_id)
+						HAVING count(*) = count(DISTINCT p.result_stock_id)
+							AND bool_and(((p.produce_task_code,p.mat_code,p.mat_unit,p.proof_version,p.before_inspection_status,
+									p.after_inspection_status,p.after_lock_status,p.del_flag)
+								= (w.operation_code,w.mat_code,w.report_unit,'QUALITY_STOCK_V1','PENDING','RELEASED','0','0')
+								AND p.quantity &gt; 0 AND p.quantity = p.result_after_num
+								AND (w.report_mode = 'QUANTITY' OR p.mat_barcode = w.transfer_code)) IS TRUE)
+					)
+			), whole_release AS (
+				SELECT c.report_id,min(c.task_id) AS task_id,min(c.report_num) AS quantity,bool_or(c.sampled) AS sampled
+				FROM release_candidates c GROUP BY c.report_id HAVING count(*) = 1
+			)
+		</if>
+		<if test="partialDisposition">
+			, disposition_stage_roster AS (
+				SELECT t.report_id,e.expected
+				FROM current_tasks t
+				JOIN stage_expected e ON e.report_id = t.report_id
+				GROUP BY t.report_id,e.expected
+				HAVING count(*) = e.expected AND count(*) = count(DISTINCT t.record_id)
+					AND count(*) = count(DISTINCT t.task_id)
+					AND bool_and((t.task_state = 'APPLIED' AND t.applied_at &gt;= t.occurred_at) IS TRUE)
+			), disposition_candidates AS MATERIALIZED (
+				SELECT t.tenant_id,t.factory_code,t.report_id,t.task_id,t.record_id,e.expected,
+					t.quality_pending_num,t.quality_rejected_num,
+					mom_qms.terminal_disposition_net_562(t.tenant_id,t.factory_code,t.report_id,t.task_id,
+						t.record_id,t.event_id) AS parts
+				FROM current_tasks t
+				JOIN disposition_stage_roster e ON e.report_id = t.report_id
+				WHERE t.event_type IN ('DISPOSITION','DISP_RETURN') AND t.quality_released_num &gt;= 0
+					AND NOT EXISTS (
+						SELECT 1 FROM mom_mes.mes_inspection_gen_record g
+						WHERE (g.tenant_id,g.factory_code,g.produce_task_code,g.del_flag)
+							= (t.tenant_id,t.factory_code,t.operation_code,'0')
+						AND NOT EXISTS (
+							SELECT 1 FROM current_tasks linked WHERE linked.report_id = t.report_id AND linked.record_id = g.id
+						)
+					)
+					AND NOT EXISTS (
+						SELECT 1 FROM jsonb_array_elements(t.evidence-&gt;'tasks') saved(value)
+						WHERE NOT EXISTS (
+							SELECT 1 FROM current_tasks linked
+							WHERE linked.report_id = t.report_id
+								AND (linked.record_id::text,linked.task_id::text,linked.source_request_id,linked.stage,
+									linked.order_code,linked.operation_code)
+								= (saved.value-&gt;&gt;'recordId',saved.value-&gt;&gt;'inspectionId',saved.value-&gt;&gt;'sourceRequestId',
+									saved.value-&gt;&gt;'inspectionType',saved.value-&gt;&gt;'taskCode',saved.value-&gt;&gt;'produceTaskCode')
+						)
+					)
+			), disposition_release AS (
+				SELECT d.*,count(*) OVER (PARTITION BY d.report_id) AS candidates
+				FROM disposition_candidates d
+				WHERE d.parts IS NOT NULL AND NOT EXISTS (
+					<!-- 每笔仍有效的放行应用须包含其他应检任务的当前原事件。后件可能改变门禁却未撤回原库账。 -->
+					SELECT 1 FROM jsonb_array_elements(d.parts) part(value)
+					WHERE NOT EXISTS (
+						SELECT 1 FROM mom_mes.mes_inspection_event_application a
+						WHERE (a.tenant_id,a.factory_code,a.gen_record_id,a.inspection_id,a.id)
+							= (d.tenant_id,d.factory_code,d.record_id,d.task_id,(part.value-&gt;&gt;'eventId')::bigint)
+							AND a.decision_snapshot::jsonb#&gt;&gt;'{decision,phase}' = 'ALL'
+							AND CASE WHEN jsonb_typeof(a.decision_snapshot::jsonb#&gt;'{decision,items}') = 'array'
+								THEN jsonb_array_length(a.decision_snapshot::jsonb#&gt;'{decision,items}') = d.expected
+									AND NOT EXISTS (
+										SELECT 1 FROM current_tasks sibling
+										WHERE sibling.report_id = d.report_id AND sibling.task_id &lt;&gt; d.task_id
+											AND 1 &lt;&gt; (
+												SELECT count(*) FROM jsonb_array_elements(a.decision_snapshot::jsonb#&gt;'{decision,items}') item(value)
+												WHERE (item.value-&gt;&gt;'inspectionId',item.value-&gt;&gt;'recordId',
+													item.value-&gt;&gt;'inspectionType',item.value-&gt;&gt;'sourceRequestId',
+													item.value-&gt;&gt;'qualityEventId',item.value-&gt;&gt;'qualityEventFingerprint',item.value-&gt;&gt;'qualityEventState')
+													= (sibling.task_id::text,sibling.record_id::text,sibling.stage,sibling.source_request_id,
+														sibling.event_id::text,sibling.event_fingerprint,'ACTIVE')
+											)
+									)
+								ELSE false END
+					)
+				)
+			)
+		</if>
+		SELECT o.report_id::text,o.stage,coalesce(o.record_count,0) AS record_count,
+			CASE
+				WHEN o.malformed THEN '原工序存在阶段或工单归属待核的报检记录'
+				WHEN o.stage IN ('FIRST','LAST') AND o.record_count &gt; 1 THEN '同一阶段存在多个报检候选'
+				WHEN o.stage = 'MIDDLE' AND o.pending_patrol THEN '中检仍有计划记录，完整任务范围待核'
+				WHEN EXISTS (
+					SELECT 1 FROM jsonb_array_elements(o.evidence-&gt;'tasks') saved
+					WHERE saved-&gt;&gt;'inspectionType' = o.stage AND NOT EXISTS (
+						SELECT 1 FROM linked_tasks known
+						WHERE known.report_id = o.report_id AND known.stage = o.stage
+							AND (known.record_id::text,known.task_id::text,known.source_request_id)
+								= (saved-&gt;&gt;'recordId',saved-&gt;&gt;'inspectionId',saved-&gt;&gt;'sourceRequestId')
+					)
+				) THEN '有原出生阶段任务无法核对当前归属'
+			END AS stage_issue,
+			t.task_id::text,t.source_request_id,t.qms_status,t.qms_result,t.task_state AS state,t.task_reason AS reason,
+			t.event_id::text,t.event_type,t.occurred_at,
+			CASE WHEN t.task_state IN ('APPLIED','CANCELED') THEN t.application_id::text END AS application_id,
+			<choose>
+				<when test="wholeEvidence or samplingEvidence">r.quantity AS whole_released,coalesce(r.sampled,false) AS sampled_release</when>
+				<otherwise>NULL::numeric AS whole_released,false AS sampled_release</otherwise>
+			</choose>
+			<choose>
+				<when test="partialDisposition">
+					,d.parts::text AS released_parts,d.quality_pending_num AS disposition_pending,
+					d.quality_rejected_num AS disposition_rejected
+				</when>
+				<otherwise>
+					,NULL::text AS released_parts,NULL::numeric AS disposition_pending,NULL::numeric AS disposition_rejected
+				</otherwise>
+			</choose>
+		FROM stage_roster o
+		LEFT JOIN current_tasks t ON (t.report_id,t.stage) = (o.report_id,o.stage)
+		<if test="wholeEvidence or samplingEvidence">
+			LEFT JOIN whole_release r ON (r.report_id,r.task_id) = (t.report_id,t.task_id)
+		</if>
+		<if test="partialDisposition">
+			LEFT JOIN disposition_release d ON (d.report_id,d.task_id,d.candidates) = (t.report_id,t.task_id,1)
+		</if>
+		ORDER BY o.report_id,o.position,t.record_id
+	</select>
+</mapper>
